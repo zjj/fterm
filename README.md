@@ -1,6 +1,12 @@
 # fterm
 
+<img src="assets/fterm.png" alt="fterm 应用图标" width="128">
+
 fterm 是一款面向 macOS 的本地终端。它使用 WarpUI 构建界面，以 Alacritty 作为终端核心。启动后直接进入本地 Shell，无需登录，也没有 AI Agent、云服务或遥测。
+
+## 为什么叫 fterm？
+
+`f` 取自玛丽·雪莱的《科学怪人》（*Frankenstein*），`term` 是 *terminal*（终端）的缩写。这个名字是对小说的致敬：fterm 把 WarpUI 的界面和 Alacritty 的终端核心「缝合」在一起，做成一个新的 macOS 终端。
 
 ## 功能
 
