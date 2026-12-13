@@ -16,8 +16,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use warpui::{
-    AppContext, Entity, SingletonEntity, ViewContext, color::ColorU, elements::*,
-    text_layout::ClipConfig,
+    AppContext, Entity, SingletonEntity, ViewContext, assets::asset_cache::AssetSource,
+    color::ColorU, elements::*, text_layout::ClipConfig,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -717,16 +717,46 @@ impl Workspace {
                 }
             }
             Page::About => {
-                col.add_child(
+                let mut identity = Flex::column()
+                    .with_main_axis_size(MainAxisSize::Min)
+                    .with_spacing(4.);
+                identity.add_child(
                     SavePosition::new(text(env!("CARGO_PKG_NAME"), 24., c.fg), "about_title")
                         .for_single_frame()
                         .finish(),
                 );
-                col.add_child(text(
+                identity.add_child(text(
                     concat!("Version ", env!("CARGO_PKG_VERSION")),
                     13.,
                     c.muted,
                 ));
+                let icon = Image::new(
+                    AssetSource::Bundled {
+                        path: crate::about::ICON_PATH,
+                    },
+                    CacheOption::BySize,
+                )
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(14.)))
+                .on_load_failure(text("Icon unavailable", 11., c.muted))
+                .finish();
+                col.add_child(
+                    Flex::row()
+                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                        .with_spacing(16.)
+                        .with_child(
+                            SavePosition::new(
+                                ConstrainedBox::new(icon)
+                                    .with_width(64.)
+                                    .with_height(64.)
+                                    .finish(),
+                                "about_icon",
+                            )
+                            .for_single_frame()
+                            .finish(),
+                        )
+                        .with_child(identity.finish())
+                        .finish(),
+                );
                 col.add_child(text(crate::about::DESCRIPTION, 14., c.fg));
                 for line in crate::about::DETAILS {
                     col.add_child(text(line, 13., c.muted));

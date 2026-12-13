@@ -1,3 +1,5 @@
+pub const ICON_PATH: &str = "fterm.png";
+pub const ICON_BYTES: &[u8] = include_bytes!("../assets/fterm.png");
 pub const DESCRIPTION: &str = "A local terminal workspace for macOS.";
 pub const DETAILS: &[&str] = &[
     "A nod to Mary Shelley's Frankenstein:",
@@ -56,7 +58,7 @@ fn show_panel() {
     let build_number = NSString::from_str("");
     let contents = NSString::from_str(&format!("{DESCRIPTION}\n{}", DETAILS.join("\n")));
     let credits = NSAttributedString::initWithString(NSAttributedString::alloc(), &contents);
-    let data = NSData::with_bytes(include_bytes!("../assets/fterm.png"));
+    let data = NSData::with_bytes(ICON_BYTES);
     let icon = NSImage::initWithData(NSImage::alloc(), &data).expect("valid embedded app icon");
 
     // Each value matches the AppKit type required by its option key.

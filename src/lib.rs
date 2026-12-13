@@ -51,6 +51,9 @@ fn delete_grapheme(input: &mut String) {
 }
 impl AssetProvider for Assets {
     fn get(&self, path: &str) -> anyhow::Result<Cow<'_, [u8]>> {
+        if path == about::ICON_PATH {
+            return Ok(Cow::Borrowed(about::ICON_BYTES));
+        }
         macro_rules! icons {
             ($($name:literal),*)=>{match path {
                 $($name=>include_bytes!(concat!("../vendor/warp/app/assets/bundled/svg/",$name)) as &[u8],)*

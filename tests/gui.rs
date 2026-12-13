@@ -529,11 +529,29 @@ fn main() -> anyhow::Result<()> {
             wait().await;
             app.update(|ctx|choose(ctx,size_window,"nav_about"));
             wait().await;
-            app.update(|ctx|{
-                assert!(ctx.element_position_by_id_at_last_frame(size_window,"about_title").is_some());
+            let (tx,rx)=async_channel::bounded(1);
+            let (icon,scale)=app.update(|ctx|{
+                let title=ctx.element_position_by_id_at_last_frame(size_window,"about_title").unwrap();
+                let icon=ctx.element_position_by_id_at_last_frame(size_window,"about_icon").unwrap();
+                assert!(icon.origin_x()+icon.width()<title.origin_x());
                 assert!(ctx.element_position_by_id_at_last_frame(size_window,"reset_settings").is_none());
-                choose(ctx,size_window,"nav_theme");
+                let platform=ctx.windows().platform_window(size_window).unwrap();
+                let native=platform.as_ctx();
+                native.request_frame_capture(Box::new(move |frame|tx.try_send(frame).unwrap()));
+                (icon,native.backing_scale_factor())
             });
+            wait().await;
+            let mut frame=rx.try_recv().expect("About drawable");
+            frame.ensure_rgba();
+            let left=((icon.origin_x()+12.)*scale) as usize*4;
+            let right_edge=((icon.origin_x()+icon.width()-12.)*scale) as usize*4;
+            let colors=frame.data.chunks_exact(frame.width as usize*4)
+                .skip(((icon.origin_y()+12.)*scale) as usize)
+                .take(((icon.height()-24.)*scale) as usize)
+                .flat_map(|row|row[left..right_edge].chunks_exact(4).map(|p|[p[0],p[1],p[2]]))
+                .collect::<std::collections::HashSet<_>>();
+            assert!(colors.len()>32,"About icon did not render");
+            app.update(|ctx|choose(ctx,size_window,"nav_theme"));
             assert_eq!(std::fs::read(&settings_path).unwrap(),before_zoom);
             wait().await;
             app.update(|ctx|choose(ctx,size_window,"Warp Light"));
