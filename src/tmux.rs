@@ -28,6 +28,32 @@ pub(super) fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) const GROUP_SEPARATOR: &str = " :: ";
+
+pub(super) fn split_title(name: &str) -> (Option<&str>, &str) {
+    match name.split_once(GROUP_SEPARATOR) {
+        Some((group, title)) if !group.trim().is_empty() && !title.trim().is_empty() => {
+            (Some(group), title)
+        }
+        _ => (None, name),
+    }
+}
+
+pub(super) fn window_name_arg(name: &str) -> String {
+    // The control command parser handles quotes and variables before tmux expands formats.
+    let mut arg = String::from("\"");
+    for ch in name.chars() {
+        match ch {
+            '"' | '\\' | '$' => arg.push('\\'),
+            '#' => arg.push('#'),
+            _ => (),
+        }
+        arg.push(ch);
+    }
+    arg.push('"');
+    arg
+}
+
 fn session_record(record: &str) -> Result<(u64, String)> {
     let (id, name) = record
         .split_once(' ')
@@ -63,7 +89,8 @@ fn list_sessions(socket: &str) -> Result<Vec<(u64, String)>> {
 }
 const PANES: &str = concat!(
     "list-panes -s -F \"#{window_id} #{window_active} #{pane_id} #{pane_active} ",
-    "#{window_visible_layout} #{pane_width} #{pane_height} #{pane_pid}|#{s|[[:cntrl:]]| |g:window_name}\"",
+    "#{window_visible_layout} #{pane_width} #{pane_height} #{pane_pid} ",
+    "#{automatic-rename}|#{window_name}\"",
 );
 const SCREEN: &str = concat!(
     "#{cursor_x} #{cursor_y} #{alternate_on} #{cursor_flag} #{bracket_paste_flag} ",
@@ -147,8 +174,14 @@ pub(super) struct Window {
     pub focused: u64,
     pub layout: Layout,
     pub encoded: String,
-    pub title: String,
+    pub title: WindowTitle,
     pub panes: Vec<Pane>,
+}
+
+#[derive(Debug)]
+pub(super) struct WindowTitle {
+    pub text: String,
+    pub automatic: bool,
 }
 
 #[derive(Debug)]
@@ -576,6 +609,24 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn only_first_spaced_separator_groups_a_window() {
+        assert_eq!(
+            split_title("支付 :: API :: 日志"),
+            (Some("支付"), "API :: 日志")
+        );
+        for name in [
+            "模块::函数",
+            "支付 ::",
+            " :: API",
+            "支付 :: ",
+            "a:: b",
+            "/tmp/foo",
+        ] {
+            assert_eq!(split_title(name), (None, name));
+        }
+    }
+
     struct Socket(String);
 
     impl Socket {
@@ -715,10 +766,16 @@ mod tests {
             _ => None,
         });
 
+        let title = "项目 | \"A\" $HOME #{pid};";
         commands
-            .send(format!("new-window -a -t @{first_window}"))
+            .send(format!(
+                "new-window -a -t @{first_window} -n {}",
+                window_name_arg(title)
+            ))
             .unwrap();
         let windows = layout_when(&updates, |windows| windows.len() == 2 && !windows[0].active);
+        assert_eq!(windows[1].title.text, title);
+        assert!(!windows[1].title.automatic);
         let id = windows[1].id;
         let pane = windows[1].focused;
         commands
@@ -779,6 +836,7 @@ mod tests {
             Client::connect(&socket.0, Target::Open(DEFAULT_SESSION.into()), None);
         let restored = layout_when(&updates, |windows| windows.len() == 2);
         assert_eq!(restored[0].panes[0].pid, pid);
+        assert_eq!(restored[1].title.text, title);
         assert_eq!(restored[1].encoded, resized[1].encoded);
         until(&updates, |update| match update {
             Update::Output(id, data) if id == first_pane => {
@@ -816,7 +874,18 @@ fn windows(lines: &[Vec<u8>]) -> Result<Vec<Window>> {
         let line = std::str::from_utf8(line)?;
         let (fields, title) = line.split_once('|').context("Missing tmux window name")?;
         let fields: Vec<_> = fields.split_ascii_whitespace().collect();
-        let [window, active, id, focused, layout, width, height, pid] = fields.as_slice() else {
+        let [
+            window,
+            active,
+            id,
+            focused,
+            layout,
+            width,
+            height,
+            pid,
+            automatic,
+        ] = fields.as_slice()
+        else {
             bail!("Incomplete tmux pane record");
         };
         let window_id = prefixed(window, '@')?;
@@ -832,7 +901,10 @@ fn windows(lines: &[Vec<u8>]) -> Result<Vec<Window>> {
                 focused: id,
                 layout: Layout::parse(layout)?,
                 encoded: (*layout).into(),
-                title: title.into(),
+                title: WindowTitle {
+                    text: title.into(),
+                    automatic: *automatic == "1",
+                },
                 panes: vec![],
             });
             i

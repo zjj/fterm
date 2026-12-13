@@ -23,6 +23,9 @@ impl DropTargetData for Target {
 pub(super) enum Menu {
     Sessions,
     NewTmux,
+    NewTab(Vector2F),
+    NameTab(Vector2F),
+    NameGroup(u64),
     Confirm(crate::workspace::Close, usize, usize),
     Settings,
     View,
@@ -101,7 +104,7 @@ impl Pane {
 }
 
 pub struct Panel {
-    pub session_name: String,
+    pub name_input: String,
     pub session_error: Option<String>,
     session_button: MouseStateHandle,
     sessions: Vec<(u64, String, MouseStateHandle)>,
@@ -127,7 +130,7 @@ pub struct Panel {
 impl Default for Panel {
     fn default() -> Self {
         Self {
-            session_name: String::new(),
+            name_input: String::new(),
             session_error: None,
             session_button: Default::default(),
             sessions: Vec::new(),
@@ -190,6 +193,12 @@ impl Panel {
     }
     pub(super) fn selecting_session(&self) -> bool {
         matches!(self.menu, Some(Menu::Sessions | Menu::NewTmux))
+    }
+    pub(super) fn naming(&self) -> bool {
+        matches!(
+            self.menu,
+            Some(Menu::NewTmux | Menu::NameTab(_) | Menu::NameGroup(_))
+        )
     }
     pub fn input(&mut self) -> Option<&mut String> {
         self.edit.as_mut().map(|(_, s)| s)
@@ -254,8 +263,41 @@ impl Workspace {
         });
     }
 
-    pub(super) fn create_tmux(&mut self, ctx: &mut warpui::ViewContext<Self>) {
-        let name = self.panel.session_name.trim();
+    pub(super) fn submit_name(&mut self, ctx: &mut warpui::ViewContext<Self>) {
+        let name = self.panel.name_input.trim();
+        if let Some(Menu::NameGroup(id)) = self.panel.menu {
+            let Some(i) = self.index(id) else {
+                self.panel.cancel();
+                return;
+            };
+            if name.is_empty()
+                || name.contains(tmux::GROUP_SEPARATOR)
+                || name.chars().any(char::is_control)
+            {
+                self.panel.session_error = Some("Enter a group without ' :: '.".into());
+                return;
+            }
+            let name = name.to_owned();
+            let title = self.tabs[i].title().to_owned();
+            self.marked.clear();
+            self.panel.cancel();
+            self.rename_tmux_window(id, Some(&name), &title);
+            return;
+        }
+        if matches!(self.panel.menu, Some(Menu::NameTab(_))) {
+            if name.is_empty() || name.chars().any(char::is_control) {
+                self.panel.session_error = Some("Enter a single-line tab name.".into());
+                return;
+            }
+            let name = name.to_owned();
+            self.marked.clear();
+            self.panel.cancel();
+            self.add_tab(None, Some(&name));
+            return;
+        }
+        if !matches!(self.panel.menu, Some(Menu::NewTmux)) {
+            return;
+        }
         if let Err(err) = tmux::validate_name(name) {
             self.panel.session_error = Some(err.to_string());
             return;
@@ -275,7 +317,7 @@ impl Workspace {
         self.switch_tmux(target, ctx);
     }
 
-    fn session_menu(&self, editing: bool) -> Box<dyn Element> {
+    fn creation_menu(&self, menu: Menu) -> Box<dyn Element> {
         let mut col = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
@@ -291,12 +333,22 @@ impl Workspace {
                 .finish()
         };
         let mouse = &self.panel.menu_items;
-        if editing {
-            col.add_child(label("New tmux session name".into()));
+        if self.panel.naming() {
+            let tmux = matches!(menu, Menu::NewTmux);
+            col.add_child(label(
+                if tmux {
+                    "New tmux session name"
+                } else if matches!(menu, Menu::NameGroup(_)) {
+                    "New group name"
+                } else {
+                    "New tab name"
+                }
+                .into(),
+            ));
             col.add_child(
                 Container::new(
                     Text::new_inline(
-                        format!("{}{}│", self.panel.session_name, self.marked),
+                        format!("{}{}│", self.panel.name_input, self.marked),
                         self.ui,
                         13.,
                     )
@@ -311,14 +363,30 @@ impl Workspace {
             col.add_child(item(
                 &mouse[0],
                 "Create    ↩".into(),
-                Action::CreateTmux,
-                "tmux_create",
+                Action::SubmitName,
+                if tmux {
+                    "tmux_create"
+                } else {
+                    "named_tab_create"
+                },
             ));
             col.add_child(item(
                 &mouse[1],
                 "Cancel    Esc".into(),
                 Action::Dismiss,
-                "tmux_cancel",
+                if tmux {
+                    "tmux_cancel"
+                } else {
+                    "named_tab_cancel"
+                },
+            ));
+        } else if let Menu::NewTab(pos) = menu {
+            col.add_child(item(&mouse[0], "New Tab".into(), Action::Add, "new_tab"));
+            col.add_child(item(
+                &mouse[1],
+                "New Tab with Name…".into(),
+                Action::Menu(Menu::NameTab(pos)),
+                "new_tab_with_name",
             ));
         } else {
             col.add_child(item(
@@ -401,7 +469,9 @@ impl Workspace {
                 "new_tmux",
             ));
         }
-        if let Some(error) = &self.panel.session_error {
+        if !matches!(menu, Menu::NewTab(_))
+            && let Some(error) = &self.panel.session_error
+        {
             col.add_child(label(error.clone()));
         }
         col.finish()
@@ -474,6 +544,25 @@ impl Workspace {
         }
         if let Some((target, text)) = self.panel.edit.take() {
             let name = (!text.trim().is_empty()).then(|| text.trim().to_owned());
+            if self.tmux.is_some() {
+                match target {
+                    Target::Tab(id) => {
+                        if let Some(i) = self.index(id)
+                            && let Some(title) = name
+                        {
+                            let group = self.group_name(self.tabs[i].group).map(str::to_owned);
+                            self.rename_tmux_window(id, group.as_deref(), &title);
+                        }
+                    }
+                    Target::Group(id) => {
+                        if let Some(name) = name {
+                            self.regroup_tmux(id, Some(&name));
+                        }
+                    }
+                    Target::End => (),
+                }
+                return;
+            }
             match target {
                 Target::Tab(id) => {
                     if let Some(i) = self.index(id) {
@@ -500,6 +589,12 @@ impl Workspace {
             }
             Action::NewGroup(id) => {
                 let Some(i) = self.index(id) else { return };
+                if self.tmux.is_some() {
+                    self.panel.name_input.clear();
+                    self.panel.session_error = None;
+                    self.panel.menu = Some(Menu::NameGroup(id));
+                    return;
+                }
                 let group = TabGroup::new();
                 let target = Target::Group(group.id);
                 if let Some(previous) = self.tabs[i].group {
@@ -523,6 +618,10 @@ impl Workspace {
                 self.panel.edit = Some((target, String::new()));
             }
             Action::Ungroup(id) => {
+                if self.tmux.is_some() {
+                    self.regroup_tmux(id, None);
+                    return;
+                }
                 for t in &mut self.tabs {
                     if t.group == Some(id) {
                         t.group = None;
@@ -535,7 +634,10 @@ impl Workspace {
             Action::ViewPanes(value) => self.panel.view_panes = value,
             Action::Reset(id) => {
                 if let Some(i) = self.index(id) {
-                    self.tabs[i].name = None;
+                    let tab = &mut self.tabs[i];
+                    if tab.name.take().is_none() && tab.manual_title().is_some() {
+                        self.tmux_command(format!("set-option -w -t @{id} automatic-rename on"));
+                    }
                 }
             }
             Action::Move(id, target) => self.move_tab(id, target),
@@ -1025,13 +1127,23 @@ impl Workspace {
         };
         let (body, position) = match menu {
             Menu::Sessions | Menu::NewTmux => (
-                self.session_menu(matches!(menu, Menu::NewTmux)),
+                self.creation_menu(menu),
                 OffsetPositioning::offset_from_save_position_element(
                     "session_switcher",
                     vec2f(0., 4.),
                     PositionedElementOffsetBounds::WindowByPosition,
                     PositionedElementAnchor::BottomLeft,
                     ChildAnchor::TopLeft,
+                ),
+            ),
+            Menu::NewTab(pos) | Menu::NameTab(pos) => (self.creation_menu(menu), at(pos)),
+            Menu::NameGroup(_) => (
+                self.creation_menu(menu),
+                OffsetPositioning::offset_from_parent(
+                    vec2f(0., 0.),
+                    ParentOffsetBounds::WindowByPosition,
+                    ParentAnchor::Center,
+                    ChildAnchor::Center,
                 ),
             ),
             Menu::Confirm(target, count, busy) => {
@@ -1153,21 +1265,17 @@ impl Workspace {
                 last = None;
             }
             let pane = t.focused();
-            let primary = if t.name.is_some() || pane.field(self.panel.primary).is_none() {
+            let primary = if t.manual_title().is_some() || pane.field(self.panel.primary).is_none()
+            {
                 Field::Command
             } else {
                 self.panel.primary
             };
-            let mut title = t
-                .name
-                .clone()
-                .or_else(|| {
-                    (primary == Field::Command)
-                        .then(|| t.tmux_title.clone())
-                        .flatten()
-                })
-                .or_else(|| pane.field(primary))
-                .unwrap_or_default();
+            let mut title = if primary == Field::Command {
+                t.title().to_owned()
+            } else {
+                pane.field(primary).unwrap_or_default()
+            };
             if t.panes.len() > 1 {
                 title = format!("{}  ·  {title}", t.panes.len());
             }
@@ -1245,6 +1353,7 @@ impl Workspace {
                 .finish()
         })
         .on_double_click(|ctx, _, _| ctx.dispatch_typed_action(Action::Add))
+        .on_right_click(|ctx, _, pos| ctx.dispatch_typed_action(Action::Menu(Menu::NewTab(pos))))
         .with_defer_events_to_children()
         .finish();
         layout::resizable_panel(

@@ -83,7 +83,7 @@ enum Target {
 enum Action {
     SelectLocal,
     OpenTmux(tmux::Target),
-    CreateTmux,
+    SubmitName,
     ConfirmClose,
     Settings,
     Apply(Preferences),
@@ -172,7 +172,7 @@ struct Tab {
     id: u64,
     root: PaneNode,
     tmux_layout: Option<(tmux::Layout, String)>,
-    tmux_title: Option<String>,
+    tmux_title: Option<tmux::WindowTitle>,
     panes: Vec<Pane>,
     focused: u64,
     name: Option<String>,
@@ -191,10 +191,19 @@ impl Tab {
     fn focused(&self) -> &Pane {
         self.pane(self.focused)
     }
+    fn manual_title(&self) -> Option<&str> {
+        self.name.as_deref().or_else(|| {
+            self.tmux_title
+                .as_ref()
+                .filter(|title| !title.automatic)
+                .map(|title| title.text.as_str())
+        })
+    }
+
     fn title(&self) -> &str {
         self.name
             .as_deref()
-            .or(self.tmux_title.as_deref())
+            .or_else(|| self.tmux_title.as_ref().map(|title| title.text.as_str()))
             .unwrap_or(&self.focused().title)
     }
 }
@@ -253,7 +262,7 @@ struct TerminalView {
 }
 
 pub fn open(ctx: &mut AppContext, shell: Option<tty::Shell>, hold: bool) {
-    open_window(ctx, shell, hold, None, None);
+    open_window(ctx, shell, hold, false, None);
 }
 
 pub use workspace::{reopen, save as save_workspace};
@@ -272,7 +281,7 @@ fn open_window(
     ctx: &mut AppContext,
     shell: Option<tty::Shell>,
     hold: bool,
-    saved: Option<workspace::Window>,
+    hidden: bool,
     target: Option<tmux::Target>,
 ) -> warpui::WindowId {
     ensure_settings(ctx);
@@ -358,23 +367,11 @@ fn open_window(
             error: None,
             hold,
         };
-        let restore_target = saved
-            .as_ref()
-            .and_then(|saved| saved.tmux_session.clone())
-            .map(tmux::Target::Restore);
-        if let Some(saved) = saved {
-            if let Err(err) = workspace.restore(saved) {
-                workspace.tabs.clear();
-                workspace.groups.clear();
-                workspace.persistent = false;
-                workspace.add(None);
-                workspace.settings_warning = Some(format!("Workspace restore failed: {err}"));
-            }
-        } else if target.is_none() {
-            workspace.add(shell);
-        }
-        if let Some(target) = target.or(restore_target) {
+        workspace.panel.hidden = hidden;
+        if let Some(target) = target {
             workspace.switch_tmux(target, ctx);
+        } else {
+            workspace.add(shell);
         }
         ctx.spawn_stream_local(
             rx,
@@ -499,22 +496,16 @@ impl Workspace {
     }
 
     fn local_tabs(&self) -> &[Tab] {
-        self.local_layout().0
+        if self.source == 0 {
+            &self.tabs
+        } else {
+            self.parked.get(&0).map_or(&[], |local| &local.tabs)
+        }
     }
 
     fn confirmed_tmux_name(&self) -> Option<&str> {
         let tmux = self.tmux.as_ref()?;
         tmux.session.map(|_| tmux.name.as_str())
-    }
-
-    fn local_layout(&self) -> (&[Tab], &[Group], u64) {
-        if self.source == 0 {
-            (&self.tabs, &self.groups, self.active)
-        } else if let Some(local) = self.parked.get(&0) {
-            (&local.tabs, &local.groups, local.active)
-        } else {
-            (&[], &[], 0)
-        }
     }
 
     fn tmux_command(&mut self, command: String) -> bool {
@@ -594,7 +585,31 @@ impl Workspace {
             .or_else(|| windows.first())
             .map(|w| w.id);
         let mut preceding = None;
-        for window in windows {
+        for mut window in windows {
+            let (group_name, title) = tmux::split_title(&window.title.text);
+            let group = group_name.map(|name| {
+                if let Some(group) = self
+                    .groups
+                    .iter()
+                    .find(|g| g.data.name.as_deref() == Some(name))
+                {
+                    return group.data.id;
+                }
+                let data = TabGroup {
+                    name: Some(name.into()),
+                    ..TabGroup::new()
+                };
+                let id = data.id;
+                self.groups.push(Group {
+                    data,
+                    mouse: Default::default(),
+                    menu_mouse: Default::default(),
+                });
+                id
+            });
+            if group.is_some() {
+                window.title.text = title.to_owned();
+            }
             let window_panes = window
                 .panes
                 .iter()
@@ -625,6 +640,7 @@ impl Workspace {
                 tab.root.update_tmux(&window.layout);
                 tab.tmux_layout = Some((window.layout, window.encoded));
                 tab.tmux_title = Some(window.title);
+                tab.group = group;
                 tab.focused = window.focused;
                 tab.panes = window_panes;
             } else {
@@ -639,7 +655,7 @@ impl Workspace {
                         panes: window_panes,
                         focused: window.focused,
                         name: None,
-                        group: None,
+                        group,
                         mouse: Default::default(),
                         drag: Default::default(),
                     },
@@ -647,6 +663,16 @@ impl Workspace {
             }
             preceding = Some(window.id);
         }
+        // Windows in a named group need not be adjacent in tmux.
+        let mut first = HashMap::new();
+        let mut positions = HashMap::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let position = tab
+                .group
+                .map_or(index, |id| *first.entry(id).or_insert(index));
+            positions.insert(tab.id, position);
+        }
+        self.tabs.sort_by_key(|tab| positions[&tab.id]);
         self.prune();
         if foreground
             && let Some(Menu::Item(Target::Tab(id), _)) = self.panel.menu
@@ -657,7 +683,7 @@ impl Workspace {
         if let Some(id) = active
             && (self.active != id || self.current_pane().map(|pane| pane.id) != previous)
         {
-            if foreground && !self.panel.selecting_session() {
+            if foreground && !self.panel.selecting_session() && !self.panel.naming() {
                 self.select(id);
             } else {
                 self.active = id;
@@ -714,6 +740,66 @@ impl Workspace {
             .find(|g| g.data.id == id)
             .map(|g| &mut g.data)
     }
+    fn group_name(&self, group: Option<TabGroupId>) -> Option<&str> {
+        let id = group?;
+        self.groups
+            .iter()
+            .find(|g| g.data.id == id)?
+            .data
+            .name
+            .as_deref()
+    }
+
+    fn rename_tmux_window(&mut self, id: u64, group: Option<&str>, title: &str) -> bool {
+        if title.trim().is_empty()
+            || title.chars().any(char::is_control)
+            || group.is_some_and(|g| {
+                g.trim().is_empty()
+                    || g.contains(tmux::GROUP_SEPARATOR)
+                    || g.chars().any(char::is_control)
+            })
+        {
+            self.error = Some("Use a single-line name without ' :: ' in the group name.".into());
+            return false;
+        }
+        let name = match group {
+            Some(group) => format!("{group}{}{title}", tmux::GROUP_SEPARATOR),
+            None => title.to_owned(),
+        };
+        self.tmux_command(format!(
+            "rename-window -t @{id} {}",
+            tmux::window_name_arg(&name)
+        ))
+    }
+
+    fn can_ungroup_tmux(&mut self, group: TabGroupId, tab: Option<u64>) -> bool {
+        if self.tabs.iter().any(|t| {
+            t.group == Some(group)
+                && tab.is_none_or(|id| t.id == id)
+                && tmux::split_title(t.title()).0.is_some()
+        }) {
+            self.error = Some("Remove ' :: ' from the tab title before ungrouping.".into());
+            return false;
+        }
+        true
+    }
+
+    fn regroup_tmux(&mut self, id: TabGroupId, name: Option<&str>) {
+        if name.is_none() && !self.can_ungroup_tmux(id, None) {
+            return;
+        }
+        let members: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|t| t.group == Some(id))
+            .map(|t| (t.id, t.title().to_owned()))
+            .collect();
+        for (id, title) in members {
+            if !self.rename_tmux_window(id, name, &title) {
+                break;
+            }
+        }
+    }
     fn select(&mut self, id: u64) {
         self.find = None;
         let Some(i) = self.index(id) else { return };
@@ -748,13 +834,6 @@ impl Workspace {
             .current_pane()
             .and_then(|t| t.session.directory().or_else(|| t.directory.clone()))
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-        self.start_in(shell, working_directory)
-    }
-    fn start_in(
-        &mut self,
-        shell: Option<tty::Shell>,
-        working_directory: Option<PathBuf>,
-    ) -> Option<Pane> {
         let id = self.next;
         let explicit_command = shell.is_some();
         let size = self.current_pane().map_or_else(
@@ -805,12 +884,28 @@ impl Workspace {
         })
     }
     fn add(&mut self, shell: Option<tty::Shell>) {
+        self.add_tab(shell, None);
+    }
+
+    fn add_tab(&mut self, shell: Option<tty::Shell>, name: Option<&str>) {
         if self.tmux.is_some() {
             if let Some(tab) = self.current() {
-                self.tmux_command(format!(
-                    "new-window -a -t @{} -c '#{{pane_current_path}}'",
-                    tab.id
-                ));
+                let mut command =
+                    format!("new-window -a -t @{} -c '#{{pane_current_path}}'", tab.id);
+                if let Some(name) = name {
+                    command.push_str(" -n ");
+                    let grouped;
+                    let name = if let Some(group) = self.group_name(tab.group)
+                        && tmux::split_title(name).0.is_none()
+                    {
+                        grouped = format!("{group}{}{name}", tmux::GROUP_SEPARATOR);
+                        &grouped
+                    } else {
+                        name
+                    };
+                    command.push_str(&tmux::window_name_arg(name));
+                }
+                self.tmux_command(command);
             }
             return;
         }
@@ -829,7 +924,7 @@ impl Workspace {
                 tmux_title: None,
                 focused: id,
                 panes: vec![pane],
-                name: None,
+                name: name.map(str::to_owned),
                 group,
                 mouse: Default::default(),
                 drag: Default::default(),
@@ -931,7 +1026,21 @@ impl Workspace {
             }
             Target::End => (self.tabs.len(), None),
         };
+        if self.tmux.is_some()
+            && group.is_none()
+            && let Some(old) = self.tabs[from].group
+            && !self.can_ungroup_tmux(old, Some(id))
+        {
+            return;
+        }
         let mut tab = self.tabs.remove(from);
+        if self.tmux.is_some() && tab.group != group {
+            let name = self.group_name(group).map(str::to_owned);
+            if !self.rename_tmux_window(id, name.as_deref(), tab.title()) {
+                self.tabs.insert(from, tab);
+                return;
+            }
+        }
         tab.group = group;
         self.tabs.insert(at - usize::from(from < at), tab);
         self.prune();
@@ -994,17 +1103,17 @@ impl Workspace {
         }
     }
     fn key(&mut self, k: &Keystroke, sequence: Option<&String>, ctx: &mut ViewContext<Self>) {
-        if matches!(self.panel.menu, Some(Menu::NewTmux)) {
+        if self.panel.naming() {
             match k.key.as_str() {
                 "escape" => {
                     self.marked.clear();
                     self.panel.cancel();
                 }
-                "enter" | "numpadenter" => self.create_tmux(ctx),
-                "backspace" => delete_grapheme(&mut self.panel.session_name),
+                "enter" | "numpadenter" => self.submit_name(ctx),
+                "backspace" => delete_grapheme(&mut self.panel.name_input),
                 "v" if k.cmd => self
                     .panel
-                    .session_name
+                    .name_input
                     .push_str(ctx.clipboard().read().plain_text.trim()),
                 _ => (),
             }
@@ -1253,12 +1362,12 @@ impl TypedActionView for Workspace {
                 self.marked.clear();
                 self.show_sessions(ctx);
             }
-            Action::Menu(Menu::NewTmux) => {
-                self.panel.session_name.clear();
+            Action::Menu(menu @ (Menu::NewTmux | Menu::NameTab(_))) => {
+                self.panel.name_input.clear();
                 self.panel.session_error = None;
-                self.panel.menu = Some(Menu::NewTmux);
+                self.panel.menu = Some(menu);
             }
-            Action::CreateTmux => self.create_tmux(ctx),
+            Action::SubmitName => self.submit_name(ctx),
             Action::SelectLocal => self.switch_local(),
             Action::OpenTmux(ref target) => {
                 self.switch_tmux(target.clone(), ctx);
@@ -1291,8 +1400,8 @@ impl TypedActionView for Workspace {
             }
             Action::Text(ref text) => {
                 self.marked.clear();
-                if matches!(self.panel.menu, Some(Menu::NewTmux)) {
-                    self.panel.session_name.push_str(text);
+                if self.panel.naming() {
+                    self.panel.name_input.push_str(text);
                     self.panel.session_error = None;
                 } else if matches!(self.panel.menu, Some(Menu::Settings)) {
                     if let Some((_, input)) = &mut self.settings.edit {
@@ -1426,7 +1535,10 @@ impl TypedActionView for Workspace {
                     self.finish_close(target, ctx);
                 }
             }
-            Action::Add => self.add(None),
+            Action::Add => {
+                self.panel.cancel();
+                self.add(None);
+            }
             Action::Toggle => self.toggle(),
             _ => {
                 self.find = None;
@@ -1488,7 +1600,7 @@ pub fn run() -> anyhow::Result<()> {
     );
     app_builder().run(move |ctx| {
         if let Some(name) = tmux_name {
-            open_window(ctx, None, false, None, Some(tmux::Target::Open(name)));
+            open_window(ctx, None, false, false, Some(tmux::Target::Open(name)));
         } else if shell.is_some() {
             open(ctx, shell, hold);
         } else {
