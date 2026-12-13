@@ -1,34 +1,36 @@
 # fterm
 
-<img src="assets/fterm.png" alt="fterm 应用图标" width="128">
+English | [简体中文](README.zh-CN.md)
 
-fterm 是一款面向 macOS 和 Linux（原生 Wayland）的本地终端，使用 WarpUI 构建界面，以 Alacritty 作为终端核心。默认打开本地 Shell，也可在同一窗口中使用 tmux 会话。无需登录，没有 AI Agent、云服务或遥测。
+<img src="assets/fterm.png" alt="fterm app icon" width="128">
 
-## 为什么叫 fterm？
+fterm is a local terminal for macOS and Linux (native Wayland). It uses WarpUI for the interface and Alacritty for the terminal core. It opens a local shell by default and can also use tmux sessions in the same window. No sign-in, AI agents, cloud services, or telemetry.
 
-`f` 取自玛丽·雪莱的《科学怪人》（*Frankenstein*），`term` 是 *terminal*（终端）的缩写。这个名字是对小说的致敬：fterm 把 WarpUI 的界面和 Alacritty 的终端核心「缝合」在一起。
+## Why fterm?
 
-## 功能
+The `f` comes from Mary Shelley's *Frankenstein*, and `term` is short for *terminal*. The name is a nod to the novel: fterm stitches WarpUI's interface together with Alacritty's terminal core.
 
-- **纵向标签**：在可折叠的侧栏中搜索、分组和拖拽排序，右键可新建命名标签。
-- **嵌套分屏**：每个窗格运行独立的 Shell，可拖动分隔线调整大小。
-- **终端查找**：在当前窗格的屏幕内容和滚动历史中搜索。
-- **实验性 tmux 模式**：在同一窗口中切换多个会话，使用 fterm 的原生侧栏、标签和分屏，不显示嵌套的 tmux 界面。
-- **本地设置**：可配置主题、等宽字体、字号和启动 Shell。应用自身无需联网运行。
+## Features
 
-## tmux 模式（实验性）
+- **Vertical tabs**: Search, group, and drag tabs to reorder them in a collapsible sidebar. Use the context menu to create a named tab.
+- **Nested splits**: Each pane runs its own shell. Drag the dividers to resize panes.
+- **Terminal search**: Search the active pane's screen contents and scrollback.
+- **Experimental tmux mode**: Switch between sessions in the same window using fterm's own sidebar, tabs, and splits, without a nested tmux interface.
+- **Local settings**: Choose a theme, monospace font, font size, and startup shell. The app itself works offline.
 
-安装 tmux 3.8 后，点击侧栏顶部的会话选择器，选择 **New tmux Session…**。也可以在这里切换到其他 tmux 会话或 **Local Terminal**，无需打开新窗口。Ubuntu 24.04 自带的 tmux 3.4 缺少此模式依赖的 `capture-pane -L`。
+## tmux mode (experimental)
 
-| tmux | fterm 中的对应项 |
+Install tmux 3.8, then open the session selector at the top of the sidebar and choose **New tmux Session…**. Use the same menu to switch to another tmux session or back to **Local Terminal** without opening a new window. The tmux 3.4 package shipped with Ubuntu 24.04 lacks `capture-pane -L`, which this mode requires.
+
+| tmux | In fterm |
 | --- | --- |
-| Session（会话） | 侧栏选择器中的一项；切换会话会切换整组标签 |
-| Window（窗口） | 一个侧栏标签，例如 `API (5 panes)` |
-| Pane（窗格） | 标签内的一个分屏窗格 |
+| Session | An entry in the sidebar selector; switching sessions changes the entire set of tabs |
+| Window | A sidebar tab, such as `API (5 panes)` |
+| Pane | A split pane within a tab |
 
-tmux 窗口名 `项目 :: API` 会显示为「项目」组下的 `API` 标签，只识别第一个两侧带空格的 ` :: `。把标签拖到另一个组的标题上，会更新 tmux 窗口名，重连时按名称恢复分组。
+A tmux window named `Project :: API` appears as the `API` tab in the `Project` group. Only the first ` :: ` separator, with spaces on both sides, is recognized. Dragging a tab onto another group's header updates the tmux window name. On reconnect, fterm restores groups from those names.
 
-fterm 使用独立的 `fterm` socket，不影响默认 tmux server。可从命令行创建、列出或连接会话：
+fterm uses a dedicated `fterm` socket and leaves the default tmux server alone. You can create, list, or attach to sessions from the command line:
 
 ```sh
 fterm --tmux "Project A"
@@ -36,14 +38,14 @@ tmux -L fterm list-sessions
 tmux -L fterm attach -t '=Project A'
 ```
 
-退出 fterm 只断开连接，不结束 tmux 会话。下次启动会尝试重连退出时正在使用的会话；如果会话已不存在（例如系统重启后），就打开一个新的本地终端。本地终端的标签、分组、分屏和工作目录不会跨重启恢复，Shell 自己的命令历史不受影响。
+Quitting fterm disconnects from tmux without ending its sessions. On the next launch, fterm tries to reconnect to the session that was active when you quit. If the session no longer exists (for example, after a system reboot), fterm opens a new local terminal. Local terminal tabs, groups, splits, and working directories are not restored across app launches. Your shell's own command history is unaffected.
 
-## 从源码运行
+## Build and run from source
 
-两个平台都需要 Rust，首次构建需要下载 Cargo 依赖。
+Both platforms require Rust. The first build downloads Cargo dependencies.
 
-- **macOS**：需要完整的 Xcode 和 Metal Toolchain。
-- **Linux**：需要原生 Wayland 会话（不支持 X11/XWayland）、支持 EGL 离屏上下文的 OpenGL 驱动，以及 WarpUI 使用的 Vulkan 或 OpenGL ES 驱动。字体从系统 Fontconfig 自动发现，使用已安装的无衬线和等宽字体，不需要单独设置 `FONTCONFIG_FILE`。以 Debian/Ubuntu 为例：
+- **macOS**: Requires the full Xcode installation and the Metal Toolchain.
+- **Linux**: Requires a native Wayland session (no X11 or XWayland), an OpenGL driver that supports offscreen EGL contexts, and a Vulkan or OpenGL ES driver for WarpUI. Fonts are discovered through system Fontconfig. fterm uses the installed sans-serif and monospace fonts without requiring a separate `FONTCONFIG_FILE` setting. On Debian or Ubuntu, for example:
 
   ```sh
   sudo apt install build-essential cmake pkg-config libclang-dev libfontconfig1-dev \
@@ -51,46 +53,46 @@ tmux -L fterm attach -t '=Project A'
     libgles2 libvulkan1 mesa-vulkan-drivers
   ```
 
-  Linux 的系统剪贴板沿用 WarpUI，需要合成器支持 Wayland 的 `ext-data-control` 或 `wlr-data-control`。
+  On Linux, fterm uses WarpUI's system clipboard integration, which requires compositor support for Wayland's `ext-data-control` or `wlr-data-control`.
 
-在仓库根目录执行：
+From the repository root, run:
 
 ```sh
 make
 ./target/debug/fterm
 ```
 
-Linux Wayland 下，可用 `./target/debug/fterm --borderless` 启动，不显示原生标题栏，也不进入全屏。同一次启动打开的所有窗口均生效；合成器绘制的边框和焦点高亮仍由合成器配置。
+On Linux Wayland, launch with `./target/debug/fterm --borderless` to hide the native title bar without entering fullscreen. This applies to every window opened during that run. Compositor-drawn borders and focus highlights are still controlled by the compositor.
 
-| 命令 | 用途 |
+| Command | Purpose |
 | --- | --- |
-| `make test` | 运行库测试 |
-| `make test-gui` | 运行当前平台的 GUI 测试（需要 macOS 图形会话或原生 Wayland 会话） |
-| `make release` | 构建优化版本 |
-| `make bundle` | macOS：构建并打包 `.app`，完成后输出应用路径 |
-| `make dmg` | macOS：构建安装镜像 `target/fterm.dmg`，打开后可将 fterm 拖到「应用程序」 |
+| `make test` | Run library tests |
+| `make test-gui` | Run GUI tests for the current platform (requires a macOS graphical session or a native Wayland session) |
+| `make release` | Build an optimized binary |
+| `make bundle` | macOS: build the `.app` bundle and print its path |
+| `make dmg` | macOS: create `target/fterm.dmg`; open it and drag fterm to Applications to install |
 
-默认使用 ad hoc 签名打包应用。若要在 App Store 之外公开分发，请运行 `make dmg SIGN_IDENTITY='Developer ID Application: 证书名称 (TEAMID)'`，为应用和 DMG 签名，再手动提交 Apple 公证。
+By default, the app is packaged with ad hoc signing. To distribute it publicly outside the App Store, run `make dmg SIGN_IDENTITY='Developer ID Application: Certificate Name (TEAMID)'` to sign both the app and the DMG, then submit them to Apple for notarization manually.
 
-## 常用快捷键
+## Common keyboard shortcuts
 
-| 操作 | macOS | Linux |
+| Action | macOS | Linux |
 | --- | --- | --- |
-| 新建窗口 / 标签 | `⌘N` / `⌘T` | `Ctrl+Shift+N` / `Ctrl+Shift+T` |
-| 向右 / 向下分屏 | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+Alt+D` |
-| 关闭当前窗格 | `⌘W` | `Ctrl+Shift+W` |
-| 在当前窗格中查找 | `⌘F` | `Ctrl+Shift+F` |
-| 打开设置 | `⌘,` | `Ctrl+Shift+,` |
-| 复制 / 粘贴 | `⌘C` / `⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
+| New window / tab | `⌘N` / `⌘T` | `Ctrl+Shift+N` / `Ctrl+Shift+T` |
+| Split right / down | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+Alt+D` |
+| Close the active pane | `⌘W` | `Ctrl+Shift+W` |
+| Search the active pane | `⌘F` | `Ctrl+Shift+F` |
+| Open Settings | `⌘,` | `Ctrl+Shift+,` |
+| Copy / paste | `⌘C` / `⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 
-终端里双击选词，双击后拖动可按词扩选，再用快捷键或右键 **Copy** 复制。若 Vim 等程序接管了鼠标，按住 `Shift` 双击可在 fterm 内选词。
+Double-click in the terminal to select a word, or double-click and drag to extend the selection by whole words. Use the keyboard shortcut or choose **Copy** from the context menu to copy it. If a program such as Vim has captured the mouse, hold `Shift` while double-clicking to select a word in fterm.
 
-两个平台都可用 `Ctrl+B` 再按方向键切换 tmux 窗格，或再按 `%` / `"` 向右 / 向下分屏。
+On both platforms, press `Ctrl+B` followed by an arrow key to switch tmux panes, or press `Ctrl+B` followed by `%` or `"` to split right or down, respectively.
 
-从 **Settings → About** 或 macOS 菜单栏的 **fterm → About fterm** 可查看版本和许可证。更多交互与实现细节见 [SPEC.md](SPEC.md)。
+See **Settings → About**, or **fterm → About fterm** in the macOS menu bar, for the version and license. For more details on behavior and implementation, see the [specification (in Chinese)](SPEC.md).
 
-## 许可证
+## License
 
-fterm 以 [AGPL-3.0-only](LICENSE) 发布，因为它不只使用 WarpUI，还直接编译了 [Warp 应用源码](vendor/warp/app/src/)中的纵向标签布局、标签分组、分屏树和 ANSI 调色板。构建也会引入 [sum_tree](vendor/warp/crates/sum_tree/Cargo.toml) 等继承 [Warp 工作区 AGPL-3.0-only 许可](vendor/warp/Cargo.toml)的依赖。因此，虽然 WarpUI 本身使用 MIT 许可，包含这些 AGPL 代码的完整应用不能仅按 MIT 许可分发。`-only` 表示适用 AGPL 第 3 版，不包含自动采用后续版本的许可。
+fterm is released under the [AGPL-3.0-only](LICENSE) license. It uses more than WarpUI: it also compiles the vertical tab layout, tab grouping, split tree, and ANSI palettes directly from the [Warp application source](vendor/warp/app/src/). The build includes dependencies such as [sum_tree](vendor/warp/crates/sum_tree/Cargo.toml) that inherit the [Warp workspace's AGPL-3.0-only license](vendor/warp/Cargo.toml). Although WarpUI itself is MIT-licensed, the complete app includes AGPL code and cannot be distributed under MIT alone. The `-only` suffix means version 3 applies, with no automatic option to use a later version.
 
-第三方组件保留各自的许可证，包括 [WarpUI（MIT）](vendor/warp/LICENSE-MIT) 和 [Alacritty（Apache-2.0 / MIT）](vendor/alacritty/)。分发二进制时，请按 AGPL 要求向接收者提供对应源码，并保留第三方许可声明。
+Third-party components retain their respective licenses, including [WarpUI (MIT)](vendor/warp/LICENSE-MIT) and [Alacritty (Apache-2.0 / MIT)](vendor/alacritty/). When distributing binaries, provide recipients with the corresponding source code as required by the AGPL and retain third-party license notices.

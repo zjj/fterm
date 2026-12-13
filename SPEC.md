@@ -29,7 +29,7 @@
 | 鼠标取词 | 单击拖动按字符选区；左键双击按 Alacritty 的语义边界选词，双击后拖动按词扩选。只选择，不自动修改剪贴板；用复制快捷键或选区内右键 Copy 复制。程序接管鼠标时按住 Shift 双击可在 fterm 内取词。 |
 | 右键 | 标签和组在点击位置弹出菜单，不改变布局。终端选区内提供 Copy，其他位置提供 Select all（含滚动历史），均提供 Paste 和 Paste on right-click 开关。程序请求鼠标上报时优先转发；Shift + 右键强制打开本地菜单。Esc 或点击外部关闭。 |
 
-上表使用 macOS 键位。Linux 的应用快捷键使用 `Ctrl+Shift`，向下分屏和反向查找额外加 `Alt`；单独的 `Ctrl` 组合（包括 `Ctrl+C` 和 `Ctrl+D`）仍由终端接收。常用键位见 [README.md](./README.md#常用快捷键)。
+上表使用 macOS 键位。Linux 的应用快捷键使用 `Ctrl+Shift`，向下分屏和反向查找额外加 `Alt`；单独的 `Ctrl` 组合（包括 `Ctrl+C` 和 `Ctrl+D`）仍由终端接收。常用键位见 [README.zh-CN.md](./README.zh-CN.md#常用快捷键)。
 
 ### 工作区恢复
 
@@ -140,6 +140,6 @@ make bundle     # 发布构建并打包
 make dmg        # 生成 target/fterm.dmg
 ```
 
-也可以直接运行 `cargo build --locked`。WarpUI 在 macOS 通过 `xcrun` 获取 SDK 和 Clang 头文件，不从 `PATH` 上的其他 Clang 安装搜索头文件；Linux 的构建和运行依赖见 [README.md](./README.md#从源码运行)。
+也可以直接运行 `cargo build --locked`。WarpUI 在 macOS 通过 `xcrun` 获取 SDK 和 Clang 头文件，不从 `PATH` 上的其他 Clang 安装搜索头文件；Linux 的构建和运行依赖见 [README.zh-CN.md](./README.zh-CN.md#从源码运行)。
 
 GUI 测试需要 macOS 图形会话或原生 Wayland 会话，会打开真实窗口和本地 shell。macOS 打包脚本从 [1024×1024 图标](./assets/fterm.png) 生成标准和 Retina 图标，输出临时目录中的签名包 `fterm.app`，不覆盖现有版本。
