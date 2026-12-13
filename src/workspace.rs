@@ -31,6 +31,8 @@ pub(super) struct Window {
     tabs: Vec<SavedTab>,
     active: usize,
     hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tmux_session: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,8 +62,13 @@ impl Window {
                     root: Layout::capture(&t.root, t),
                 })
                 .collect(),
-            active: tabs.iter().position(|tab| tab.id == active).unwrap(),
+            active: if tabs.is_empty() {
+                0
+            } else {
+                tabs.iter().position(|tab| tab.id == active).unwrap()
+            },
             hidden: w.panel.hidden,
+            tmux_session: w.confirmed_tmux_name().map(str::to_owned),
         }
     }
 }
@@ -114,9 +121,11 @@ impl Workspace {
                 drag: Default::default(),
             });
         }
-        self.active = self.tabs[saved.active].id;
+        if let Some(tab) = self.tabs.get(saved.active) {
+            self.active = tab.id;
+            self.panel.reveal(self.active);
+        }
         self.panel.hidden = saved.hidden;
-        self.panel.reveal(self.active);
         Ok(())
     }
 
@@ -173,7 +182,17 @@ fn validate(snapshot: &Snapshot) -> Result<()> {
     ensure!(snapshot.version == 1, "Unsupported workspace version");
     let mut total = 0;
     for window in &snapshot.windows {
-        ensure!(window.active < window.tabs.len(), "Invalid active tab");
+        if let Some(session) = &window.tmux_session {
+            ensure!(
+                !session.is_empty() && !session.chars().any(char::is_control),
+                "Invalid saved tmux session"
+            );
+        }
+        ensure!(
+            window.active < window.tabs.len()
+                || (window.tabs.is_empty() && window.active == 0 && window.tmux_session.is_some()),
+            "Invalid active tab"
+        );
         for tab in &window.tabs {
             let count = tab.root.count()?;
             total += count;
@@ -185,6 +204,23 @@ fn validate(snapshot: &Snapshot) -> Result<()> {
     }
     ensure!(total <= 256, "Workspace exceeds 256 panes");
     Ok(())
+}
+
+#[test]
+fn tmux_only_window_can_be_saved_without_a_local_tab() {
+    let mut snapshot = Snapshot {
+        version: 1,
+        windows: vec![Window {
+            groups: vec![],
+            tabs: vec![],
+            active: 0,
+            hidden: true,
+            tmux_session: Some("项目 A".into()),
+        }],
+    };
+    assert!(validate(&snapshot).is_ok());
+    snapshot.windows[0].tmux_session = None;
+    assert!(validate(&snapshot).is_err());
 }
 
 pub fn reopen(ctx: &mut AppContext, hold: bool) {
@@ -217,7 +253,7 @@ pub fn save(ctx: &AppContext) -> Result<()> {
             let w = handle.as_ref(ctx);
             if w.persistent {
                 persistent = true;
-                if !w.local_tabs().is_empty() {
+                if !w.local_tabs().is_empty() || w.confirmed_tmux_name().is_some() {
                     windows.push(Window::capture(w));
                 }
             }
@@ -268,7 +304,7 @@ fn approve(ctx: &mut AppContext, window: Option<WindowId>, system: bool) -> Appr
         return ApproveTerminateResult::Terminate;
     }
     let mut info = format!(
-        "{count} pane(s), {busy} with active or unknown jobs. Running processes may stop. Only the layout can be restored on restart."
+        "{count} local pane(s), {busy} with active or unknown jobs. Only the local layout can be restored; tmux sessions stay running."
     );
     if let Some(e) = save_error {
         info.push_str(&format!("\nWorkspace was not saved: {e}"));

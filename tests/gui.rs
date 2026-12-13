@@ -911,8 +911,55 @@ fn main() -> anyhow::Result<()> {
                     app.update(|ctx| {
                         assert_eq!(ctx.window_ids().count(), 1);
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_1").is_some());
+                        fterm::save_workspace(ctx).unwrap();
+                        let saved: serde_json::Value = serde_json::from_slice(
+                            &std::fs::read(settings_path.with_file_name("workspace.json")).unwrap(),
+                        ).unwrap();
+                        assert!(saved["windows"][0]["tmux_session"].is_null(), "inactive tmux session was saved as active");
+                        choose(ctx, window, "session_switcher");
                     });
                     println!("Session switcher: local terminal, native tmux tabs and splits, and two named sessions in one window passed");
+                    wait().await;
+                    app.update(|ctx| choose(ctx, window, "tmux_session_0"));
+                    wait().await;
+                    tmux_text(&["rename-session", "-t", "=fterm", "restored project"]);
+                    tmux_text(&["split-window", "-d", "-h", "-t", "%0"]);
+                    wait().await;
+                    app.update(|ctx| {
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_6").is_some());
+                        fterm::save_workspace(ctx).unwrap();
+                        ctx.windows().close_window(window, TerminationMode::ForceTerminate);
+                    });
+                    wait().await;
+                    assert!(tmux_text(&["list-clients"]).is_empty());
+                    let restored = app.update(|ctx| {
+                        assert_eq!(ctx.window_ids().count(), 0);
+                        fterm::reopen(ctx, false);
+                        ctx.window_ids().next().unwrap()
+                    });
+                    wait().await;
+                    app.update(|ctx| {
+                        assert_eq!(ctx.window_ids().count(), 1);
+                        assert!(ctx.element_position_by_id_at_last_frame(restored, "pane_0").is_some());
+                        assert!(ctx.element_position_by_id_at_last_frame(restored, "pane_6").is_some());
+                        ctx.windows().close_window(restored, TerminationMode::ForceTerminate);
+                    });
+                    assert_eq!(tmux_text(&["display-message", "-p", "-t", "%0", "#{pane_pid}"]), pid);
+                    tmux_text(&["new-session", "-d", "-s", "restored project backup"]);
+                    tmux_text(&["kill-session", "-t", "=restored project"]);
+                    wait().await;
+                    let fallback = app.update(|ctx| {
+                        fterm::reopen(ctx, false);
+                        ctx.window_ids().next().unwrap()
+                    });
+                    wait().await;
+                    app.update(|ctx| {
+                        assert_eq!(ctx.window_ids().count(), 1);
+                        assert!(ctx.element_position_by_id_at_last_frame(fallback, "pane_1").is_some());
+                        assert!(ctx.element_position_by_id_at_last_frame(fallback, "pane_7").is_none());
+                    });
+                    assert_eq!(tmux_text(&["list-sessions", "-F", "#{session_name}"]).trim(), "restored project backup");
+                    println!("Window restore: exact tmux session reattached with the same PID and layout; missing session returned to local");
                 }
                 let index = menu.indexOfItemWithTitle(&NSString::from_str("About fterm"));
                 assert!(index >= 0, "missing About fterm menu item");

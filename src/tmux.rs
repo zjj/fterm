@@ -15,6 +15,7 @@ pub(super) enum Target {
     Open(String),
     Create(String),
     Attach(u64),
+    Restore(String),
 }
 
 pub(super) fn validate_name(name: &str) -> Result<()> {
@@ -317,8 +318,11 @@ fn with_binary<T>(mut run: impl FnMut(&str) -> std::io::Result<T>) -> Result<T> 
 fn spawn(socket: &str, mut target: Target, shell: Option<&str>) -> Result<Child> {
     if let Target::Open(name) | Target::Create(name) = &mut target {
         validate_name(name)?;
-        // tmux expands formats and parses trailing command separators even in argv.
+        // new-session expands tmux formats even in argv.
         *name = name.replace('#', "##");
+    }
+    if let Target::Open(name) | Target::Create(name) | Target::Restore(name) = &mut target {
+        // tmux parses trailing command separators even in argv.
         if name.ends_with(';') {
             name.insert(name.len() - 1, '\\');
         }
@@ -330,6 +334,7 @@ fn spawn(socket: &str, mut target: Target, shell: Option<&str>) -> Result<Child>
             Target::Open(name) => command.args(["new-session", "-A", "-s", name]),
             Target::Create(name) => command.args(["new-session", "-s", name]),
             Target::Attach(id) => command.args(["attach-session", "-t", &format!("${id}")]),
+            Target::Restore(name) => command.args(["attach-session", "-t", &format!("={name}")]),
         };
         if let Some(shell) = shell {
             command.arg(shell);

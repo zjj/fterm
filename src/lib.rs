@@ -329,7 +329,7 @@ fn open_window(
             },
         );
         let mut workspace = Workspace {
-            persistent: target.is_none() && shell.is_none(),
+            persistent: shell.is_none(),
             tmux: None,
             source: 0,
             next_source: 1,
@@ -358,9 +358,11 @@ fn open_window(
             error: None,
             hold,
         };
-        if let Some(target) = target {
-            workspace.switch_tmux(target, ctx);
-        } else if let Some(saved) = saved {
+        let restore_target = saved
+            .as_ref()
+            .and_then(|saved| saved.tmux_session.clone())
+            .map(tmux::Target::Restore);
+        if let Some(saved) = saved {
             if let Err(err) = workspace.restore(saved) {
                 workspace.tabs.clear();
                 workspace.groups.clear();
@@ -368,8 +370,11 @@ fn open_window(
                 workspace.add(None);
                 workspace.settings_warning = Some(format!("Workspace restore failed: {err}"));
             }
-        } else {
+        } else if target.is_none() {
             workspace.add(shell);
+        }
+        if let Some(target) = target.or(restore_target) {
+            workspace.switch_tmux(target, ctx);
         }
         ctx.spawn_stream_local(
             rx,
@@ -454,7 +459,9 @@ impl Workspace {
             }
         }
         let name = match &target {
-            tmux::Target::Open(name) | tmux::Target::Create(name) => name.clone(),
+            tmux::Target::Open(name) | tmux::Target::Create(name) | tmux::Target::Restore(name) => {
+                name.clone()
+            }
             tmux::Target::Attach(_) => "Connecting…".into(),
         };
         let (client, updates) = tmux::Client::start(target);
@@ -493,6 +500,11 @@ impl Workspace {
 
     fn local_tabs(&self) -> &[Tab] {
         self.local_layout().0
+    }
+
+    fn confirmed_tmux_name(&self) -> Option<&str> {
+        let tmux = self.tmux.as_ref()?;
+        tmux.session.map(|_| tmux.name.as_str())
     }
 
     fn local_layout(&self) -> (&[Tab], &[Group], u64) {
