@@ -1,0 +1,47 @@
+# fterm
+
+fterm 是一款面向 macOS 的本地终端。它使用 WarpUI 构建界面，以 Alacritty 作为终端核心。启动后直接进入本地 Shell，无需登录，也没有 AI Agent、云服务或遥测。
+
+## 功能
+
+- **纵向标签**：在可折叠的侧栏中搜索、分组和拖拽排序。
+- **嵌套分屏**：每个窗格运行独立的 Shell，可拖动分隔线调整大小。
+- **终端查找**：在当前窗格的屏幕内容和滚动历史中搜索。
+- **工作区恢复**：正常退出后可恢复标签、分组、分屏布局和工作目录，不恢复进程或终端输出。
+- **本地设置**：可配置主题、等宽字体、字号和启动 Shell。应用自身无需联网运行。
+
+## 从源码运行
+
+需要 macOS、Rust、完整的 Xcode 和 Metal Toolchain。首次构建需要下载 Cargo 依赖。
+
+在仓库根目录执行：
+
+```sh
+make
+./target/debug/fterm
+```
+
+| 命令 | 用途 |
+| --- | --- |
+| `make test` | 运行库测试 |
+| `make test-gui` | 运行 GUI 测试（需要 macOS 图形会话） |
+| `make release` | 构建优化版本 |
+| `make bundle` | 构建并打包 `.app`，完成后输出应用路径 |
+
+`make bundle` 使用 ad hoc 签名，不会提交 Apple 公证。若要在 App Store 之外公开分发，请使用 Developer ID 签名并完成 Apple 公证。
+
+## 常用快捷键
+
+| 快捷键 | 操作 |
+| --- | --- |
+| `⌘N` / `⌘T` | 新建窗口 / 标签 |
+| `⌘D` / `⌘⇧D` | 向右 / 向下分屏 |
+| `⌘W` | 关闭当前窗格 |
+| `⌘F` | 在当前窗格中查找 |
+| `⌘,` | 打开设置 |
+
+从 macOS 菜单栏选择 **fterm → About fterm** 可查看版本和许可证。更多交互与实现细节见 [SPEC.md](SPEC.md)。
+
+## 许可证
+
+fterm 以 [AGPL-3.0-only](LICENSE) 发布。仓库中随附的第三方组件保留各自的许可证，包括 [WarpUI（MIT）](vendor/warp/LICENSE-MIT) 和 [Alacritty（Apache-2.0 / MIT）](vendor/alacritty/)。分发二进制时，请按 AGPL 要求向接收者提供对应源码，并保留第三方许可声明。

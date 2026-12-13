@@ -1,7 +1,10 @@
 pub const DESCRIPTION: &str = "A local terminal workspace for macOS.";
-pub const CREDITS: &str = "Built with WarpUI and Alacritty.";
-pub const LICENSE: &str = concat!("License: ", env!("CARGO_PKG_LICENSE"));
-pub const PRIVACY: &str = "Works offline. No accounts, cloud services, or telemetry.";
+pub const DETAILS: &[&str] = &[
+    "A nod to Mary Shelley's Frankenstein:",
+    "fterm stitches WarpUI's interface to Alacritty's terminal core.",
+    concat!("License: ", env!("CARGO_PKG_LICENSE")),
+    "Works offline. No accounts, cloud services, or telemetry.",
+];
 
 #[cfg(target_os = "macos")]
 pub fn install_menu(builder: &mut warpui::platform::AppBuilder) {
@@ -51,7 +54,7 @@ fn show_panel() {
     let name = NSString::from_str(env!("CARGO_PKG_NAME"));
     let version = NSString::from_str(env!("CARGO_PKG_VERSION"));
     let build_number = NSString::from_str("");
-    let contents = NSString::from_str(&[DESCRIPTION, CREDITS, LICENSE, PRIVACY].join("\n"));
+    let contents = NSString::from_str(&format!("{DESCRIPTION}\n{}", DETAILS.join("\n")));
     let credits = NSAttributedString::initWithString(NSAttributedString::alloc(), &contents);
     let data = NSData::with_bytes(include_bytes!("../assets/fterm.png"));
     let icon = NSImage::initWithData(NSImage::alloc(), &data).expect("valid embedded app icon");

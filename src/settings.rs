@@ -728,11 +728,7 @@ impl Workspace {
                     c.muted,
                 ));
                 col.add_child(text(crate::about::DESCRIPTION, 14., c.fg));
-                for line in [
-                    crate::about::CREDITS,
-                    crate::about::LICENSE,
-                    crate::about::PRIVACY,
-                ] {
+                for line in crate::about::DETAILS {
                     col.add_child(text(line, 13., c.muted));
                 }
             }
