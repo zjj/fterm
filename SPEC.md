@@ -26,6 +26,7 @@
 | 新标签目录 | macOS 用 Alacritty 的进程查询、Linux 用 `/proc/<pid>/cwd` 读取前台进程目录；取不到时沿用上次已知目录或用户主目录。不要把终端标题当作文件路径。 |
 | 侧栏工具 | 搜索当前窗口的标题和目录，Return 切到首项，Esc 退出搜索。文件夹按钮将当前标签放入新组。拖拽以鼠标松开的位置为准：放到其他标签或组标题可移动，放到列表下方可移出组。 |
 | View options | 搜索框右侧按钮打开 Warp 浮层。Tabs 展示标签和当前窗格信息，Panes 额外列出可点击的子窗格。Compact 可选主标题与一项附加信息；Expanded 展示其余可用信息。Command 使用终端动态标题，Working Directory 使用前台目录，Branch 用本地 Git 查询，缺少分支时标题回退到终端标题。可开启悬停详情。 |
+| 鼠标取词 | 单击拖动按字符选区；左键双击按 Alacritty 的语义边界选词，双击后拖动按词扩选。只选择，不自动修改剪贴板；用复制快捷键或选区内右键 Copy 复制。程序接管鼠标时按住 Shift 双击可在 fterm 内取词。 |
 | 右键 | 标签和组在点击位置弹出菜单，不改变布局。终端选区内提供 Copy，其他位置提供 Select all（含滚动历史），均提供 Paste 和 Paste on right-click 开关。程序请求鼠标上报时优先转发；Shift + 右键强制打开本地菜单。Esc 或点击外部关闭。 |
 
 上表使用 macOS 键位。Linux 的应用快捷键使用 `Ctrl+Shift`，向下分屏和反向查找额外加 `Alt`；单独的 `Ctrl` 组合（包括 `Ctrl+C` 和 `Ctrl+D`）仍由终端接收。常用键位见 [README.md](./README.md#常用快捷键)。

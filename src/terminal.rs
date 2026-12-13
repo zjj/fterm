@@ -346,7 +346,7 @@ impl Session {
         let mode = *grid.mode();
         if !shift && mode.intersects(TermMode::MOUSE_MODE) {
             let (code, end) = match event {
-                Pointer::Press => (0, 'M'),
+                Pointer::Press(_) => (0, 'M'),
                 Pointer::Right(_) => (2, 'M'),
                 Pointer::Motion if mode.contains(TermMode::MOUSE_MOTION) => (35, 'M'),
                 Pointer::Motion => return None,
@@ -421,8 +421,13 @@ impl Session {
                         .is_some_and(|range| range.contains(point)),
                 );
             }
-            Pointer::Press => {
-                grid.selection = Some(Selection::new(SelectionType::Simple, point, side))
+            Pointer::Press(count) => {
+                let kind = if count == 2 {
+                    SelectionType::Semantic
+                } else {
+                    SelectionType::Simple
+                };
+                grid.selection = Some(Selection::new(kind, point, side));
             }
             Pointer::Drag | Pointer::Release => {
                 if let Some(s) = &mut grid.selection {
@@ -462,7 +467,7 @@ impl Drop for Session {
 pub enum Pointer {
     Motion,
     Right(pathfinder_geometry::vector::Vector2F),
-    Press,
+    Press(u32),
     Drag,
     Release,
     Scroll(i32),
@@ -663,6 +668,49 @@ mod tests {
         find.search(&session, false, false);
         assert_eq!(find.status, "No matches");
         assert!(session.grid.lock().selection.is_none());
+    }
+
+    #[test]
+    fn double_click_selects_terminal_words_and_drag_extends_by_word() {
+        let (session, rx) =
+            command("printf 'open /tmp/foo.txt, 中文 next\\033]2;ready\\007'; read x");
+        wait_until(|| matches!(rx.try_recv(), Ok((_, Event::Title(s))) if s == "ready"));
+        let selected = || session.grid.lock().selection_to_string();
+        let right = Pointer::Right(pathfinder_geometry::vector::Vector2F::zero());
+
+        session.pointer(81., 4., Pointer::Press(2), false);
+        session.pointer(81., 4., Pointer::Release, false);
+        assert_eq!(selected().as_deref(), Some("/tmp/foo.txt"));
+        assert_eq!(session.pointer(41., 4., right, false), Some(true));
+        assert_eq!(session.pointer(137., 4., right, false), Some(false));
+
+        session.pointer(81., 4., Pointer::Press(2), false);
+        session.pointer(177., 4., Pointer::Drag, false);
+        session.pointer(177., 4., Pointer::Release, false);
+        assert_eq!(selected().as_deref(), Some("/tmp/foo.txt, 中文"));
+
+        session.pointer(1., 4., Pointer::Press(1), false);
+        session.pointer(13., 4., Pointer::Release, false);
+        assert_eq!(selected().as_deref(), Some("op"));
+    }
+
+    #[test]
+    fn shift_double_click_selects_locally_in_mouse_reporting_mode() {
+        let (session, rx) =
+            command("printf '\\033[?1000h\\033[?1006hhello world\\033]2;ready\\007'; read x");
+        wait_until(|| matches!(rx.try_recv(), Ok((_, Event::Title(s))) if s == "ready"));
+        assert!(session.grid.lock().mode().contains(TermMode::SGR_MOUSE));
+
+        session.pointer(17., 4., Pointer::Press(2), false);
+        session.pointer(17., 4., Pointer::Release, false);
+        assert!(session.grid.lock().selection.is_none());
+
+        session.pointer(17., 4., Pointer::Press(2), true);
+        session.pointer(17., 4., Pointer::Release, true);
+        assert_eq!(
+            session.grid.lock().selection_to_string().as_deref(),
+            Some("hello")
+        );
     }
 
     #[test]

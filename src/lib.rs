@@ -1547,7 +1547,7 @@ impl TypedActionView for Workspace {
                     return;
                 }
                 match event {
-                    Pointer::Press => self.grid_pressed = Some(id),
+                    Pointer::Press(_) => self.grid_pressed = Some(id),
                     Pointer::Drag | Pointer::Release if self.grid_pressed != Some(id) => return,
                     Pointer::Release | Pointer::Right(_) => self.grid_pressed = None,
                     _ => (),
@@ -1558,7 +1558,7 @@ impl TypedActionView for Workspace {
                 if !self.tabs[i].panes.iter().any(|p| p.id == id) {
                     return;
                 }
-                if matches!(event, Pointer::Press | Pointer::Right(_)) {
+                if matches!(event, Pointer::Press(_) | Pointer::Right(_)) {
                     self.find = None;
                     self.panel.cancel();
                     self.resizing = None;

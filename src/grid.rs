@@ -538,8 +538,9 @@ impl Element for Grid {
                     Event::LeftMouseDown {
                         position,
                         modifiers,
+                        click_count,
                         ..
-                    } => (position, modifiers.shift, Pointer::Press),
+                    } => (position, modifiers.shift, Pointer::Press(*click_count)),
                     Event::LeftMouseDragged {
                         position,
                         modifiers,

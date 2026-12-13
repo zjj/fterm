@@ -81,6 +81,8 @@ make
 | 打开设置 | `⌘,` | `Ctrl+Shift+,` |
 | 复制 / 粘贴 | `⌘C` / `⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 
+终端里双击选词，双击后拖动可按词扩选，再用快捷键或右键 **Copy** 复制。若 Vim 等程序接管了鼠标，按住 `Shift` 双击可在 fterm 内选词。
+
 两个平台都可用 `Ctrl+B` 再按方向键切换 tmux 窗格，或再按 `%` / `"` 向右 / 向下分屏。
 
 从 **Settings → About** 或 macOS 菜单栏的 **fterm → About fterm** 可查看版本和许可证。更多交互与实现细节见 [SPEC.md](SPEC.md)。
