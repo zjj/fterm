@@ -103,6 +103,7 @@ make test       # 库测试
 make test-gui   # GUI 测试
 make release    # 发布构建
 make bundle     # 发布构建并打包
+make dmg        # 生成 target/fterm.dmg
 ```
 
 也可以直接运行 `cargo build --locked`。WarpUI 通过 `xcrun` 获取 macOS SDK 和 Clang 头文件，不从 `PATH` 上的其他 Clang 安装搜索头文件。

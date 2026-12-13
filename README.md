@@ -27,8 +27,9 @@ make
 | `make test-gui` | 运行 GUI 测试（需要 macOS 图形会话） |
 | `make release` | 构建优化版本 |
 | `make bundle` | 构建并打包 `.app`，完成后输出应用路径 |
+| `make dmg` | 构建安装镜像 `target/fterm.dmg`，打开后可将 fterm 拖到「应用程序」 |
 
-`make bundle` 使用 ad hoc 签名，不会提交 Apple 公证。若要在 App Store 之外公开分发，请使用 Developer ID 签名并完成 Apple 公证。
+默认使用 ad hoc 签名打包应用。若要在 App Store 之外公开分发，请运行 `make dmg SIGN_IDENTITY='Developer ID Application: 证书名称 (TEAMID)'`，为应用和 DMG 签名，再手动提交 Apple 公证。
 
 ## 常用快捷键
 

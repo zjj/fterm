@@ -1,4 +1,4 @@
-.PHONY: build release test test-gui bundle
+.PHONY: build release test test-gui bundle dmg
 
 build:
 	sh build.sh build --locked
@@ -14,3 +14,6 @@ test-gui:
 
 bundle: release
 	sh bundle.sh
+
+dmg: release
+	sh bundle.sh --dmg
