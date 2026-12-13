@@ -5,7 +5,7 @@ mod layout;
 pub(super) const DEFAULT_WIDTH: f32 = layout::PANEL_WIDTH;
 
 use crate::{
-    Action, Group, Pane, TabGroup, Target, Workspace, panes::Direction, tmux, workspace::Close,
+    Action, Group, Pane, Tab, TabGroup, Target, Workspace, panes::Direction, tmux, workspace::Close,
 };
 use pathfinder_geometry::vector::{Vector2F, vec2f};
 use std::any::Any;
@@ -47,6 +47,12 @@ const FIELDS: [(Field, &str); 3] = [
     (Field::Directory, "Working Directory"),
     (Field::Branch, "Branch"),
 ];
+
+impl Tab {
+    fn tmux_split_count(&self) -> Option<usize> {
+        (self.tmux_title.is_some() && self.panes.len() > 1).then_some(self.panes.len())
+    }
+}
 
 impl Pane {
     fn field(&self, field: Field) -> Option<String> {
@@ -794,14 +800,22 @@ impl Workspace {
     ) -> Box<dyn Element> {
         let colors = self.colors;
         let expanded = self.panel.expanded && matches!(target, Target::Tab(_));
-        let details = if let Target::Tab(id) = target
+        let tab = match target {
+            Target::Tab(id) => Some(&self.tabs[self.index(id).unwrap()]),
+            _ => None,
+        };
+        let split_count = tab.and_then(Tab::tmux_split_count);
+        let details = if let Some(tab) = tab
             && self.panel.hover_details
             && self.panel.menu.is_none()
         {
-            let tab = self.tabs[self.index(id).unwrap()].focused();
+            let pane = tab.focused();
             let mut col = Flex::column().with_main_axis_size(MainAxisSize::Min);
             for (field, _) in FIELDS {
-                if let Some(value) = tab.field(field) {
+                if split_count.is_some() && field == Field::Directory {
+                    continue;
+                }
+                if let Some(value) = pane.field(field) {
                     col.add_child(
                         Text::new_inline(value, self.ui, 12.)
                             .with_color(colors.fg)
@@ -820,6 +834,7 @@ impl Workspace {
         } else {
             None
         };
+        let editing = matches!(&self.panel.edit, Some((item, _)) if *item == target);
         let title = match &self.panel.edit {
             Some((item, s)) if *item == target => format!("{s}{}│", self.marked),
             _ => title.to_owned(),
@@ -828,6 +843,26 @@ impl Workspace {
             .with_clip(ClipConfig::ellipsis())
             .with_color(colors.fg)
             .finish();
+        let title = if let (Some(tab), Some(count), false) = (tab, split_count, editing) {
+            Flex::row()
+                .with_main_axis_size(MainAxisSize::Min)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_spacing(5.)
+                .with_child(Shrinkable::new(1., title).finish())
+                .with_child(
+                    SavePosition::new(
+                        Text::new_inline(format!("({count} panes)"), self.ui, 11.)
+                            .with_color(colors.muted)
+                            .finish(),
+                        &format!("tab_{}_panes_{count}", tab.id),
+                    )
+                    .for_single_frame()
+                    .finish(),
+                )
+                .finish()
+        } else {
+            title
+        };
         let subtitle = subtitle.map(|s| {
             Text::new_inline(s, self.ui, if expanded { 12. } else { 10. })
                 .with_clip(ClipConfig::start())
@@ -878,8 +913,8 @@ impl Workspace {
         })
         .with_propagate_drag()
         .finish();
-        let row = if let Target::Tab(id) = target {
-            let t = &self.tabs[self.index(id).unwrap()];
+        let row = if let Some(t) = tab {
+            let id = t.id;
             let drag = Draggable::new(t.drag.clone(), row)
                 .with_drop_target_at_pointer()
                 .with_accepted_by_drop_target_fn(|_, _| AcceptedByDropTarget::Yes)
@@ -1344,7 +1379,11 @@ impl Workspace {
                 last = None;
             }
             let pane = t.focused();
-            let primary = if t.manual_title().is_some() || pane.field(self.panel.primary).is_none()
+            let tmux_split = t.tmux_split_count().is_some();
+            let show_field = |field| !tmux_split || field != Field::Directory;
+            let primary = if tmux_split
+                || t.manual_title().is_some()
+                || pane.field(self.panel.primary).is_none()
             {
                 Field::Command
             } else {
@@ -1355,13 +1394,13 @@ impl Workspace {
             } else {
                 pane.field(primary).unwrap_or_default()
             };
-            if t.panes.len() > 1 {
+            if !tmux_split && t.panes.len() > 1 {
                 title = format!("{}  ·  {title}", t.panes.len());
             }
             let metadata = if self.panel.expanded {
                 FIELDS
                     .iter()
-                    .filter(|(f, _)| *f != primary)
+                    .filter(|(f, _)| *f != primary && show_field(*f))
                     .filter_map(|(f, _)| pane.field(*f))
                     .collect::<Vec<_>>()
             } else {
@@ -1370,7 +1409,11 @@ impl Workspace {
                 } else {
                     self.panel.secondary
                 };
-                pane.field(field).into_iter().collect()
+                if show_field(field) {
+                    pane.field(field).into_iter().collect()
+                } else {
+                    Vec::new()
+                }
             };
             let row = self.row(
                 Target::Tab(t.id),

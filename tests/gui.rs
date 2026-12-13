@@ -911,14 +911,21 @@ fn main() -> anyhow::Result<()> {
                     for (target, name) in [("@0", "服务"), ("@1", "日志")] {
                         assert_eq!(tmux_text(&["-u", "display-message", "-p", "-t", target, "#{window_name}"]).trim(), name);
                     }
-                    app.update(|ctx| {
-                        assert!(ctx.element_position_by_id_at_last_frame(window, "tab_1").is_some());
+                    let single_tab_height = app.update(|ctx| {
+                        let tab = ctx.element_position_by_id_at_last_frame(window, "tab_1").unwrap();
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "tab_1_panes_1").is_none());
                         choose(ctx, window, "tab_1");
                         assert!(ctx.simulate_window_event(key("cmd-d"), window, ctx.presenter(window).unwrap()));
+                        tab.height()
                     });
                     wait().await;
                     let before = tmux_text(&["display-message", "-p", "-t", "%1", "#{pane_width}"]);
                     app.update(|ctx| {
+                        let tab = ctx.element_position_by_id_at_last_frame(window, "tab_1").unwrap();
+                        let count = ctx.element_position_by_id_at_last_frame(window, "tab_1_panes_2").unwrap();
+                        assert!(tab.height() < single_tab_height, "the working-directory line still occupies space");
+                        assert!(count.origin_x() > tab.origin_x() + 30.);
+                        assert!(count.origin_x() + count.width() <= tab.origin_x() + tab.width());
                         let left = ctx.element_position_by_id_at_last_frame(window, "pane_1").unwrap();
                         let right = ctx.element_position_by_id_at_last_frame(window, "pane_2").unwrap();
                         let x = (left.origin_x() + left.width() + right.origin_x()) / 2.;
@@ -933,6 +940,8 @@ fn main() -> anyhow::Result<()> {
                     let layout = tmux_text(&["display-message", "-p", "-t", "@1", "#{window_layout}"]);
                     app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_3").is_some());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "tab_1_panes_2").is_none());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "tab_1_panes_3").is_some());
                         choose(ctx, window, "session_switcher");
                     });
                     wait().await;
