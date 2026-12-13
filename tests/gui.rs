@@ -915,7 +915,8 @@ fn main() -> anyhow::Result<()> {
                         let tab = ctx.element_position_by_id_at_last_frame(window, "tab_1").unwrap();
                         assert!(ctx.element_position_by_id_at_last_frame(window, "tab_1_panes_1").is_none());
                         choose(ctx, window, "tab_1");
-                        assert!(ctx.simulate_window_event(key("cmd-d"), window, ctx.presenter(window).unwrap()));
+                        assert!(ctx.simulate_window_event(key("ctrl-b"), window, ctx.presenter(window).unwrap()));
+                        assert!(ctx.simulate_window_event(Event::TypedCharacters { chars: "%".into() }, window, ctx.presenter(window).unwrap()));
                         tab.height()
                     });
                     wait().await;
@@ -935,8 +936,47 @@ fn main() -> anyhow::Result<()> {
                     wait().await;
                     let after = tmux_text(&["display-message", "-p", "-t", "%1", "#{pane_width}"]);
                     assert!(after.trim().parse::<usize>().unwrap() > before.trim().parse::<usize>().unwrap());
-                    tmux_text(&["split-window", "-d", "-v", "-t", "%1"]);
+                    app.update(|ctx| {
+                        for name in ["ctrl-b", "left", "ctrl-b"] {
+                            assert!(ctx.simulate_window_event(key(name), window, ctx.presenter(window).unwrap()));
+                        }
+                        assert!(ctx.simulate_window_event(Event::TypedCharacters { chars: "\"".into() }, window, ctx.presenter(window).unwrap()));
+                    });
                     wait().await;
+                    assert_eq!(tmux_text(&["display-message", "-p", "-t", "@1", "#{pane_id}"]).trim(), "%3");
+                    app.update(|ctx| {
+                        let above = ctx.element_position_by_id_at_last_frame(window, "pane_1").unwrap();
+                        let below = ctx.element_position_by_id_at_last_frame(window, "pane_3").unwrap();
+                        assert_eq!(above.origin_x(), below.origin_x());
+                        assert!(above.center().y() < below.origin_y());
+                    });
+                    tmux_text(&["select-pane", "-t", "%1"]);
+                    wait().await;
+                    for (keys, expected) in [
+                        (&["ctrl-b", "escape", "right"][..], "%1"),
+                        (&["ctrl-b", "right"][..], "%2"),
+                        (&["ctrl-b", "left", "ctrl-b", "down"][..], "%3"),
+                        (&["ctrl-b", "up"][..], "%1"),
+                    ] {
+                        app.update(|ctx| {
+                            for name in keys {
+                                assert!(ctx.simulate_window_event(key(name), window, ctx.presenter(window).unwrap()));
+                            }
+                        });
+                        wait().await;
+                        assert_eq!(tmux_text(&["display-message", "-p", "-t", "@1", "#{pane_id}"]).trim(), expected);
+                    }
+                    tmux_text(&["send-keys", "-t", "%1", "-l",
+                        "stty -icanon -echo; byte=$(od -An -N1 -tu1); stty sane; echo FT-CTRL-B:$((byte))"]);
+                    tmux_text(&["send-keys", "-t", "%1", "Enter"]);
+                    wait().await;
+                    app.update(|ctx| {
+                        for _ in 0..2 {
+                            assert!(ctx.simulate_window_event(key("ctrl-b"), window, ctx.presenter(window).unwrap()));
+                        }
+                    });
+                    wait().await;
+                    assert!(tmux_text(&["capture-pane", "-p", "-t", "%1"]).contains("FT-CTRL-B:2"));
                     let layout = tmux_text(&["display-message", "-p", "-t", "@1", "#{window_layout}"]);
                     app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_3").is_some());

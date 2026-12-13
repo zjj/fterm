@@ -220,6 +220,7 @@ struct Workspace {
     source: u64,
     next_source: u64,
     parked: HashMap<u64, TerminalView>,
+    tmux_prefix: bool,
     find: Option<terminal::Find>,
     prefs: Preferences,
     settings: SettingsPanel,
@@ -250,6 +251,14 @@ struct TmuxWorkspace {
     tx: async_channel::Sender<(u64, Event)>,
     viewport: Rc<Cell<Option<(u64, [usize; 2])>>>,
     drag: Option<Vector2F>,
+}
+
+fn tmux_split_direction(key: &str) -> Option<Direction> {
+    match key {
+        "%" => Some(Direction::Right),
+        "\"" => Some(Direction::Down),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -351,6 +360,7 @@ fn open_window(
             tabs: vec![],
             groups: vec![],
             active: 0,
+            tmux_prefix: false,
             next: 1,
             tx,
             panel: Panel::default(),
@@ -948,8 +958,8 @@ impl Workspace {
                 ""
             };
             self.tmux_command(format!(
-                "split-window {axis}{before} -t %{} -c '#{{pane_current_path}}'",
-                self.tabs[i].focused
+                "split-window {axis}{before} -t @{} -c '#{{pane_current_path}}'",
+                self.tabs[i].id
             ));
             return;
         }
@@ -1103,6 +1113,7 @@ impl Workspace {
         }
     }
     fn key(&mut self, k: &Keystroke, sequence: Option<&String>, ctx: &mut ViewContext<Self>) {
+        let tmux_prefix = std::mem::take(&mut self.tmux_prefix);
         if self.panel.naming() {
             match k.key.as_str() {
                 "escape" => {
@@ -1199,6 +1210,40 @@ impl Workspace {
                 }
                 _ if !k.cmd => return,
                 _ => (),
+            }
+        }
+        if self.tmux.is_some()
+            && self.panel.edit.is_none()
+            && self.find.is_none()
+            && let Some(id) = self.current().map(|tab| tab.id)
+            && !k.cmd
+            && !k.alt
+            && !k.meta
+        {
+            let prefix_key = k.ctrl && !k.shift && k.key == "b";
+            if tmux_prefix
+                && !k.ctrl
+                && let Some(direction) = tmux_split_direction(&k.key)
+            {
+                self.split(direction);
+                return;
+            }
+            if tmux_prefix && !k.ctrl && !k.shift {
+                let direction = match k.key.as_str() {
+                    "left" => "-L",
+                    "right" => "-R",
+                    "up" => "-U",
+                    "down" => "-D",
+                    "escape" => return,
+                    _ => "",
+                };
+                if !direction.is_empty() {
+                    self.tmux_command(format!("select-pane -t @{id} {direction}"));
+                    return;
+                }
+            } else if prefix_key && !tmux_prefix {
+                self.tmux_prefix = true;
+                return;
             }
         }
         if k.cmd {
@@ -1356,6 +1401,12 @@ impl View for Workspace {
 impl TypedActionView for Workspace {
     type Action = Action;
     fn handle_action(&mut self, action: &Action, ctx: &mut ViewContext<Self>) {
+        if !matches!(
+            action,
+            Action::Key(..) | Action::Marked(..) | Action::Text(..)
+        ) {
+            self.tmux_prefix = false;
+        }
         match *action {
             Action::Menu(Menu::Sessions) => {
                 self.find = None;
@@ -1399,6 +1450,7 @@ impl TypedActionView for Workspace {
                 self.panel.cancel();
             }
             Action::Text(ref text) => {
+                let tmux_prefix = std::mem::take(&mut self.tmux_prefix);
                 self.marked.clear();
                 if self.panel.naming() {
                     self.panel.name_input.push_str(text);
@@ -1412,10 +1464,15 @@ impl TypedActionView for Workspace {
                     self.search_output(false, false);
                 } else if let Some(input) = self.panel.input() {
                     input.push_str(text);
-                } else if self.panel.menu.is_none()
-                    && let Some(t) = self.current_pane()
-                {
-                    t.session.input(text.clone());
+                } else if self.panel.menu.is_none() {
+                    if tmux_prefix
+                        && self.tmux.is_some()
+                        && let Some(direction) = tmux_split_direction(text)
+                    {
+                        self.split(direction);
+                    } else if let Some(t) = self.current_pane() {
+                        t.session.input(text.clone());
+                    }
                 }
             }
             Action::Split(direction) => self.split(direction),
