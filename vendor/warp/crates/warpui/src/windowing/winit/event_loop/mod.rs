@@ -664,7 +664,6 @@ impl EventLoop {
                         window_id,
                         winit_window_id,
                         termination_mode,
-                        window_target,
                     )
                 }
             }
@@ -852,7 +851,6 @@ impl EventLoop {
                         state.window_id,
                         winit_window_id,
                         TerminationMode::Cancellable,
-                        window_target,
                     );
                 }
             }
@@ -1033,7 +1031,12 @@ impl EventLoop {
                     // If we ran into any other wgpu error -
                     | renderer::Error::Unknown(_)=> {
                         log::warn!("Recreating the renderer in an attempt to recover...");
-                        window.drop_renderer(Box::new(window_target.owned_display_handle()));
+                        window.drop_renderer();
+                        // Certain NVIDIA drivers deadlock when recreating a lost renderer
+                        // with the existing instance.
+                        crate::rendering::wgpu::reset_wgpu_instance(Box::new(
+                            window_target.owned_display_handle(),
+                        ));
                         window.recreate_renderer(self.downrank_non_nvidia_vulkan_adapters);
                     }
                     _ => {}
@@ -1467,17 +1470,16 @@ impl EventLoop {
         window_id: crate::WindowId,
         winit_window_id: winit::window::WindowId,
         termination_mode: TerminationMode,
-        window_target: &ActiveEventLoop,
     ) {
         if matches!(
             termination_mode,
             TerminationMode::ForceTerminate | TerminationMode::ContentTransferred
         ) {
-            self.close_window(window_id, winit_window_id, window_target);
+            self.close_window(window_id, winit_window_id);
         } else if let ApproveTerminateResult::Terminate =
             self.callbacks.should_close_window(window_id)
         {
-            self.close_window(window_id, winit_window_id, window_target);
+            self.close_window(window_id, winit_window_id);
         }
     }
 
@@ -1485,19 +1487,16 @@ impl EventLoop {
         &mut self,
         window_id: crate::WindowId,
         winit_window_id: winit::window::WindowId,
-        window_target: &ActiveEventLoop,
     ) {
         let window_state = self.state.windows.remove(&winit_window_id);
 
-        // Drop the renderer before we actually clean up the window, to ensure
-        // that the window outlives the `wgpu` surface that references it.
+        // Drop the renderer before its window without reinitializing the shared GPU instance.
         if let Some(WindowState { window_id, .. }) = window_state
             && let Some(window) = self
                 .ui_app
                 .read(|ctx| ctx.windows().platform_window(window_id))
         {
-            downcast_window(window.as_ref())
-                .drop_renderer(Box::new(window_target.owned_display_handle()));
+            downcast_window(window.as_ref()).drop_renderer();
         }
 
         self.callbacks.window_will_close(window_id)
@@ -1892,7 +1891,10 @@ impl EventLoop {
                 };
 
                 let winit_window = downcast_window(window.as_ref());
-                winit_window.drop_renderer(Box::new(window_target.owned_display_handle()));
+                winit_window.drop_renderer();
+                crate::rendering::wgpu::reset_wgpu_instance(Box::new(
+                    window_target.owned_display_handle(),
+                ));
             }
         });
     }

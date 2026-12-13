@@ -1,7 +1,11 @@
 use alacritty_terminal::tty;
 use std::time::Duration;
 use warpui::{
-    Event, WindowId, r#async::Timer, keymap::Keystroke, platform::CapturedFrame, windowing::System,
+    Event, WindowId,
+    r#async::Timer,
+    keymap::Keystroke,
+    platform::{CapturedFrame, TerminationMode},
+    windowing::System,
 };
 
 fn key(binding: &str, base: Option<&str>) -> Event {
@@ -80,7 +84,10 @@ fn assert_glyphs_match(frame: &CapturedFrame) {
 pub fn run() -> anyhow::Result<()> {
     tty::setup_env();
     fterm::app_builder().run(|ctx| {
-        assert!(matches!(ctx.windows().windowing_system(), Some(System::Wayland)));
+        assert!(matches!(
+            ctx.windows().windowing_system(),
+            Some(System::Wayland)
+        ));
         let dir = tempfile::tempdir().unwrap();
         fterm::install_settings(ctx, dir.path().join("settings.json"));
         // Use a solid terminal color unavailable in the normal UI to prove EGL actually drew.
@@ -183,6 +190,31 @@ pub fn run() -> anyhow::Result<()> {
                 })
                 .await;
                 app.update(|ctx| {
+                    assert!(ctx.simulate_window_event(
+                        key("escape", None),
+                        window_id,
+                        ctx.presenter(window_id).unwrap(),
+                    ));
+                });
+                wait_for(|| {
+                    app.update(|ctx| {
+                        ctx.element_position_by_id_at_last_frame(window_id, "close_anyway")
+                            .is_none()
+                    })
+                })
+                .await;
+                app.update(|ctx| {
+                    ctx.windows()
+                        .close_window(window_id, TerminationMode::Cancellable);
+                });
+                wait_for(|| {
+                    app.update(|ctx| {
+                        ctx.element_position_by_id_at_last_frame(window_id, "close_anyway")
+                            .is_some()
+                    })
+                })
+                .await;
+                app.update(|ctx| {
                     let position = ctx
                         .element_position_by_id_at_last_frame(window_id, "close_anyway")
                         .unwrap()
@@ -194,12 +226,21 @@ pub fn run() -> anyhow::Result<()> {
                             click_count: 1,
                             is_first_mouse: false,
                         },
-                        Event::LeftMouseUp { position, modifiers: Default::default() },
+                        Event::LeftMouseUp {
+                            position,
+                            modifiers: Default::default(),
+                        },
                     ] {
-                        ctx.simulate_window_event(event, window_id, ctx.presenter(window_id).unwrap());
+                        ctx.simulate_window_event(
+                            event,
+                            window_id,
+                            ctx.presenter(window_id).unwrap(),
+                        );
                     }
                 });
-                println!("Wayland window, EGL frame, PTY input, tab shortcut, and quit confirmation passed");
+                println!(
+                    "Wayland rendering, PTY input, tab shortcut, and guarded window close passed"
+                );
             })
             .detach();
     })

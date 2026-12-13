@@ -897,7 +897,7 @@ impl Window {
 
     /// Drops the window's renderer and all associated resources.
     #[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
-    pub fn drop_renderer(&self, display_handle: Box<dyn wgpu::wgt::WgpuHasDisplayHandle>) {
+    pub fn drop_renderer(&self) {
         let mut inner = self.inner.borrow_mut();
         let Some(inner) = inner.as_mut() else {
             log::warn!("Tried to drop a window's renderer before it had been fully initialized");
@@ -905,11 +905,6 @@ impl Window {
         };
 
         let _ = inner.rendering_resources.take();
-
-        // Forceably drop and recreate our cached `wgpu::Instance` after dropping the renderer.
-        // Without this, certain NVIDIA drivers deadlock upon recreating the resources with the
-        // existing `Instance`.
-        crate::rendering::wgpu::reset_wgpu_instance(display_handle);
     }
 
     /// Recreates the window's renderer and all associated resources.
