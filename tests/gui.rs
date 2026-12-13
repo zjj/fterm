@@ -202,7 +202,7 @@ fn main() -> anyhow::Result<()> {
             assert!(sample(&reset.data)==original,"initial Menlo text differs from re-rasterized text");
             println!("Startup {}x{} at {backing}x, Menlo to Monaco glyph and font size changes passed",startup.width,startup.height);
             app.update(|ctx|{
-                click(ctx,id,172.,44.);
+                choose(ctx,id,"view_options");
                 if let Some(path)=std::env::var_os("FTERM_VIEW_FRAME") {
                     ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(Box::new(move|mut frame|{
                         frame.ensure_rgba();
@@ -214,7 +214,9 @@ fn main() -> anyhow::Result<()> {
             wait().await;
             app.update(|ctx|{
                 let popup=ctx.element_position_by_id_at_last_frame(id,"popup").expect("view options popup");
-                assert!((popup.origin().x()-160.).abs()<2. && (popup.origin().y()-60.).abs()<2., "{popup:?}");
+                let button=ctx.element_position_by_id_at_last_frame(id,"view_options").unwrap();
+                assert!((popup.origin_x()-button.origin_x()).abs()<2.
+                    && (popup.origin_y()-button.origin_y()-button.height()-4.).abs()<2., "{popup:?}");
                 choose(ctx,id,"option_1_Expanded");
             });
             wait().await;
@@ -229,12 +231,15 @@ fn main() -> anyhow::Result<()> {
             });
             wait().await;
             app.update(|ctx|{
-                right(ctx,id,35.,80.,false);
+                let tab=ctx.element_position_by_id_at_last_frame(id,"tab_1").unwrap().center();
+                right(ctx,id,tab.x(),tab.y(),false);
             });
             wait().await;
             app.update(|ctx|{
                 assert!(ctx.element_position_by_id_at_last_frame(id,"popup").is_some());
-                assert!(ctx.element_position_by_id_at_last_frame(id,"tab_2").unwrap().origin().y()<120.);
+                let first=ctx.element_position_by_id_at_last_frame(id,"tab_1").unwrap();
+                let second=ctx.element_position_by_id_at_last_frame(id,"tab_2").unwrap();
+                assert!(second.origin_y() >= first.origin_y()+first.height());
                 click(ctx,id,700.,300.);
             });
             wait().await;
@@ -266,7 +271,7 @@ fn main() -> anyhow::Result<()> {
             });
             wait().await;
             app.update(|ctx|{
-                click(ctx,id,200.,44.);
+                choose(ctx,id,"sidebar_group");
                 for event in [Event::TypedCharacters{chars:"Local".into()},key("enter")] {
                     assert!(ctx.simulate_window_event(event,id,ctx.presenter(id).unwrap()));
                 }
@@ -340,7 +345,7 @@ fn main() -> anyhow::Result<()> {
                 assert!(ctx.element_position_by_id_at_last_frame(id,"tab_1").is_none());
                 assert!(ctx.element_position_by_id_at_last_frame(id,"tab_2").is_some());
                 assert!(ctx.simulate_window_event(key("cmd-n"),id,ctx.presenter(id).unwrap()));
-                click(ctx,id,227.,44.);
+                choose(ctx,id,"sidebar_add");
             });
             wait().await;
             app.update(|ctx|{
@@ -393,7 +398,7 @@ fn main() -> anyhow::Result<()> {
             wait().await;
             app.update(|ctx|{
                 for n in [2,4,5] {assert!(ctx.element_position_by_id_at_last_frame(id,format!("pane_{n}")).is_some());}
-                click(ctx,id,172.,44.);
+                choose(ctx,id,"view_options");
             });
             wait().await;
             app.update(|ctx| choose(ctx,id,"option_8_Panes"));
@@ -629,7 +634,7 @@ fn main() -> anyhow::Result<()> {
             app.update(|ctx|drag(ctx,normal,vec2f(644.,300.),vec2f(574.,300.)));
             wait().await;
             app.update(|ctx|{
-                click(ctx,normal,200.,44.);
+                choose(ctx,normal,"sidebar_group");
                 for e in [Event::TypedCharacters{chars:"Saved group".into()},key("enter")] {
                     ctx.simulate_window_event(e,normal,ctx.presenter(normal).unwrap());
                 }
@@ -652,10 +657,12 @@ fn main() -> anyhow::Result<()> {
                 assert!(old.width()<330. && (pane(1).width()-old.width()).abs()<1.);
                 fterm::save_workspace(ctx).unwrap();
                 let file=settings_path.with_file_name("workspace.json");
-                assert_eq!(std::fs::read_to_string(&file).unwrap().matches("/private/tmp").count(),6);
+                let valid=std::fs::read_to_string(&file).unwrap();
+                assert_eq!(valid.matches("/private/tmp").count(),6);
                 std::fs::write(&file,b"{broken").unwrap();
                 assert!(fterm::save_workspace(ctx).is_err());
                 assert_eq!(std::fs::read(&file).unwrap(),b"{broken");
+                std::fs::write(&file, valid).unwrap();
                 println!("Guarded close, IME search, group and nested split restore passed");
             });
             app.update(|ctx|choose(ctx,size_window,"nav_window"));
@@ -749,22 +756,26 @@ fn main() -> anyhow::Result<()> {
                         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
                         String::from_utf8(output.stdout).unwrap()
                     };
-                    let menu_index = menu.indexOfItemWithTitle(&NSString::from_str("Open tmux Workspace"));
-                    assert!(menu_index >= 0);
-                    let local = app.update(|ctx| ctx.window_ids().next().unwrap());
-                    menu.performActionForItemAtIndex(menu_index);
+                    assert!(menu.indexOfItemWithTitle(&NSString::from_str("Open tmux Workspace")) < 0);
+                    tmux_text(&["-f", "/dev/null", "new-session", "-d", "-s", "fterm"]);
+                    let window = app.update(|ctx| {
+                        let window = ctx.window_ids().next().unwrap();
+                        choose(ctx, window, "session_switcher");
+                        window
+                    });
                     wait().await;
-                    let window = app.update(|ctx| ctx.window_ids().find(|id| *id != local).unwrap());
+                    app.update(|ctx| choose(ctx, window, "tmux_session_0"));
+                    wait().await;
                     let pid = tmux_text(&["display-message", "-p", "-t", "%0", "#{pane_pid}"]);
                     app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_0").is_some());
                         for event in [
                             Event::TypedCharacters{chars:"printf '\\033[32mGUI-TMUX-%s\\033[0m\\n' persistent".into()},
                             key("enter"),
-                            key("cmd-t"),
                         ] {
                             assert!(ctx.simulate_window_event(event, window, ctx.presenter(window).unwrap()));
                         }
+                        choose(ctx, window, "sidebar_add");
                     });
                     wait().await;
                     app.update(|ctx| {
@@ -788,20 +799,26 @@ fn main() -> anyhow::Result<()> {
                     let layout = tmux_text(&["display-message", "-p", "-t", "@1", "#{window_layout}"]);
                     app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_3").is_some());
-                        ctx.windows().close_window(window, TerminationMode::Cancellable);
+                        choose(ctx, window, "session_switcher");
                     });
                     wait().await;
-                    assert!(tmux_text(&["list-clients"]).is_empty());
+                    app.update(|ctx| choose(ctx, window, "select_local"));
+                    wait().await;
                     assert!(tmux_text(&["capture-pane", "-p", "-t", "%0"]).contains("GUI-TMUX-persistent"));
-                    menu.performActionForItemAtIndex(menu_index);
+                    app.update(|ctx| {
+                        assert_eq!(ctx.window_ids().count(), 1);
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_1").is_some());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_3").is_none());
+                        choose(ctx, window, "session_switcher");
+                    });
+                    wait().await;
+                    app.update(|ctx| choose(ctx, window, "tmux_session_0"));
                     wait().await;
                     assert_eq!(tmux_text(&["display-message", "-p", "-t", "%0", "#{pane_pid}"]), pid);
                     assert_eq!(tmux_text(&["display-message", "-p", "-t", "@1", "#{window_layout}"]), layout);
-                    let window = app.update(|ctx| {
-                        let window = ctx.window_ids().find(|id| *id != local).unwrap();
+                    app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_3").is_some());
                         assert!(ctx.simulate_window_event(key("cmd-1"), window, ctx.presenter(window).unwrap()));
-                        window
                     });
                     wait().await;
                     let (tx, rx) = async_channel::bounded(1);
@@ -823,11 +840,8 @@ fn main() -> anyhow::Result<()> {
                         .flat_map(|row| row.chunks_exact(4).skip((pane.origin_x() * scale) as usize))
                         .filter(|pixel| pixel[1] > 110 && pixel[1].saturating_sub(pixel[0]) > 35)
                         .count();
-                    assert!(green > 10, "reconnect did not render the captured green tmux text");
-                    app.update(|ctx| {
-                        let plus = ctx.element_position_by_id_at_last_frame(window, "sidebar_add").unwrap().center();
-                        right(ctx, window, plus.x(), plus.y(), false);
-                    });
+                    assert!(green > 10, "switching back lost the rendered tmux text");
+                    app.update(|ctx| choose(ctx, window, "session_switcher"));
                     wait().await;
                     app.update(|ctx| choose(ctx, window, "new_tmux"));
                     wait().await;
@@ -837,30 +851,49 @@ fn main() -> anyhow::Result<()> {
                         }
                     });
                     wait().await;
-                    let project = app.update(|ctx| {
-                        let project = ctx.window_ids().find(|id| *id != local && *id != window).expect("new tmux window");
-                        assert!(ctx.element_position_by_id_at_last_frame(project, "pane_4").is_some());
-                        assert!(ctx.element_position_by_id_at_last_frame(project, "pane_0").is_none());
-                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_0").is_some());
-                        project
+                    app.update(|ctx| {
+                        assert_eq!(ctx.window_ids().count(), 1);
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_4").is_some());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_0").is_none());
+                        choose(ctx, window, "session_switcher");
                     });
                     let other_pid = tmux_text(&["display-message", "-p", "-t", "%4", "#{pane_pid}"]);
                     assert_eq!(tmux_text(&["display-message", "-p", "-t", "%4", "#{session_name}"]).trim(), "project B");
-                    app.update(|ctx| ctx.windows().close_window(project, TerminationMode::Cancellable));
                     wait().await;
-                    app.update(|ctx| right(ctx, local, 96., 310., false));
+                    app.update(|ctx| choose(ctx, window, "tmux_session_0"));
                     wait().await;
-                    app.update(|ctx| choose(ctx, local, "tmux_session_1"));
+                    tmux_text(&["split-window", "-d", "-t", "%4"]);
+                    wait().await;
+                    app.update(|ctx| {
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_0").is_some());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_5").is_none());
+                        fterm::save_workspace(ctx).unwrap();
+                        let saved: serde_json::Value = serde_json::from_slice(
+                            &std::fs::read(settings_path.with_file_name("workspace.json")).unwrap(),
+                        ).unwrap();
+                        assert_eq!(saved["windows"][0]["tabs"].as_array().unwrap().len(), 1,
+                            "save used the active tmux tabs instead of the local tabs");
+                        choose(ctx, window, "session_switcher");
+                    });
+                    wait().await;
+                    app.update(|ctx| choose(ctx, window, "tmux_session_1"));
                     wait().await;
                     assert_eq!(tmux_text(&["display-message", "-p", "-t", "%4", "#{pane_pid}"]), other_pid);
                     app.update(|ctx| {
-                        let project = ctx.window_ids().find(|id| *id != local && *id != window).unwrap();
-                        assert!(ctx.element_position_by_id_at_last_frame(project, "pane_4").is_some());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_4").is_some());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_5").is_some());
                     });
                     tmux_text(&["kill-session", "-t", "=project B"]);
                     wait().await;
                     app.update(|ctx| {
-                        assert_eq!(ctx.window_ids().count(), 2);
+                        assert_eq!(ctx.window_ids().count(), 1);
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_1").is_some());
+                        choose(ctx, window, "session_switcher");
+                    });
+                    wait().await;
+                    app.update(|ctx| choose(ctx, window, "tmux_session_0"));
+                    wait().await;
+                    app.update(|ctx| {
                         let tab = ctx.element_position_by_id_at_last_frame(window, "tab_1").unwrap().center();
                         right(ctx, window, tab.x(), tab.y(), false);
                     });
@@ -870,20 +903,16 @@ fn main() -> anyhow::Result<()> {
                     wait().await;
                     app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "popup").is_none());
-                        right(ctx, window, 96., 310., false);
+                        choose(ctx, window, "session_switcher");
                     });
                     wait().await;
-                    app.update(|ctx| choose(ctx, window, "open_terminal"));
+                    app.update(|ctx| choose(ctx, window, "select_local"));
                     wait().await;
                     app.update(|ctx| {
-                        let new_local = ctx.window_ids().find(|id| *id != local && *id != window).unwrap();
-                        assert!(ctx.element_position_by_id_at_last_frame(new_local, "pane_1").is_some());
-                        ctx.windows().close_window(new_local, TerminationMode::ForceTerminate);
+                        assert_eq!(ctx.window_ids().count(), 1);
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_1").is_some());
                     });
-                    println!("Sidebar: new named tmux session, isolated reconnect, external close and local terminal passed");
-                    app.update(|ctx| ctx.windows().close_window(window, TerminationMode::Cancellable));
-                    wait().await;
-                    println!("tmux workspace: native tabs, divider resize, external split and detach/reconnect passed");
+                    println!("Session switcher: local terminal, native tmux tabs and splits, and two named sessions in one window passed");
                 }
                 let index = menu.indexOfItemWithTitle(&NSString::from_str("About fterm"));
                 assert!(index >= 0, "missing About fterm menu item");

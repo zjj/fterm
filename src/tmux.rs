@@ -152,7 +152,7 @@ pub(super) struct Window {
 
 #[derive(Debug)]
 pub(super) enum Update {
-    Session(String),
+    Session(u64, String),
     Windows(Vec<Window>),
     Output(u64, Vec<u8>),
     Error(String),
@@ -485,7 +485,7 @@ fn drive(
                     let (id, name) = session_record(std::str::from_utf8(record)?)?;
                     if line.starts_with(b"%session-changed ") || session == Some(id) {
                         session = Some(id);
-                        publish(updates, Update::Session(name));
+                        publish(updates, Update::Session(id, name));
                         dirty = true;
                     }
                 } else if line == b"%exit" {
@@ -665,7 +665,7 @@ mod tests {
         });
         socket.run(&["rename-session", "-t", &target, "renamed"]);
         until(&b, |update| {
-            matches!(update, Update::Session(n) if n == "renamed").then_some(())
+            matches!(update, Update::Session(_, n) if n == "renamed").then_some(())
         });
         drop(second);
         let (_second, b) = Client::connect(&socket.0, Target::Attach(*id), None);

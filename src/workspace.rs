@@ -43,25 +43,24 @@ struct SavedTab {
 
 impl Window {
     fn capture(w: &Workspace) -> Self {
+        let (tabs, groups, active) = w.local_layout();
         Self {
-            groups: w
-                .groups
+            groups: groups
                 .iter()
                 .map(|g| (g.data.name.clone(), g.data.collapsed))
                 .collect(),
-            tabs: w
-                .tabs
+            tabs: tabs
                 .iter()
                 .map(|t| SavedTab {
                     name: t.name.clone(),
                     group: t
                         .group
-                        .and_then(|id| w.groups.iter().position(|g| g.data.id == id)),
+                        .and_then(|id| groups.iter().position(|g| g.data.id == id)),
                     focused: t.pane_ids().iter().position(|id| *id == t.focused).unwrap(),
                     root: Layout::capture(&t.root, t),
                 })
                 .collect(),
-            active: w.index(w.active).unwrap(),
+            active: tabs.iter().position(|tab| tab.id == active).unwrap(),
             hidden: w.panel.hidden,
         }
     }
@@ -150,8 +149,8 @@ impl Workspace {
             return;
         }
         match target {
-            Close::Pane(id) => self.close_pane(id, ctx),
-            Close::Tab(id) => self.close(id, ctx),
+            Close::Pane(id) => self.close_pane(id, ctx, true),
+            Close::Tab(id) => self.close(id, ctx, true),
         }
     }
 }
@@ -218,7 +217,7 @@ pub fn save(ctx: &AppContext) -> Result<()> {
             let w = handle.as_ref(ctx);
             if w.persistent {
                 persistent = true;
-                if !w.tabs.is_empty() {
+                if !w.local_tabs().is_empty() {
                     windows.push(Window::capture(w));
                 }
             }
@@ -245,10 +244,13 @@ fn approve(ctx: &mut AppContext, window: Option<WindowId>, system: bool) -> Appr
         .window_ids()
         .filter(|id| window.is_none_or(|w| w == *id))
     {
-        if let Some(handle) = ctx.root_view::<Workspace>(id)
-            && handle.as_ref(ctx).tmux.is_none()
-        {
-            for pane in handle.as_ref(ctx).tabs.iter().flat_map(|t| &t.panes) {
+        if let Some(handle) = ctx.root_view::<Workspace>(id) {
+            for pane in handle
+                .as_ref(ctx)
+                .local_tabs()
+                .iter()
+                .flat_map(|t| &t.panes)
+            {
                 count += 1;
                 busy += usize::from(pane.busy());
             }

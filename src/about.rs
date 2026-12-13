@@ -29,13 +29,6 @@ pub fn install_menu(builder: &mut warpui::platform::AppBuilder) {
                 )),
                 MenuItem::Separator,
                 MenuItem::Custom(CustomMenuItem::new(
-                    "Open tmux Workspace",
-                    crate::open_tmux,
-                    |_, _| Default::default(),
-                    None,
-                )),
-                MenuItem::Separator,
-                MenuItem::Custom(CustomMenuItem::new(
                     "Quit fterm",
                     |ctx| ctx.terminate_app(TerminationMode::Cancellable, None),
                     |_, _| Default::default(),

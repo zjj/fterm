@@ -21,8 +21,8 @@ impl DropTargetData for Target {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Menu {
-    Workspaces(Vector2F),
-    NewTmux(Vector2F),
+    Sessions,
+    NewTmux,
     Confirm(crate::workspace::Close, usize, usize),
     Settings,
     View,
@@ -103,9 +103,11 @@ impl Pane {
 pub struct Panel {
     pub session_name: String,
     pub session_error: Option<String>,
+    session_button: MouseStateHandle,
     sessions: Vec<(u64, String, MouseStateHandle)>,
     session_scroll: ClippedScrollStateHandle,
     session_request: u64,
+    sessions_loading: bool,
     pub hidden: bool,
     pub menu: Option<Menu>,
     pub right_paste: bool,
@@ -127,9 +129,11 @@ impl Default for Panel {
         Self {
             session_name: String::new(),
             session_error: None,
+            session_button: Default::default(),
             sessions: Vec::new(),
             session_scroll: Default::default(),
             session_request: 0,
+            sessions_loading: false,
             hidden: false,
             menu: None,
             expanded: false,
@@ -179,6 +183,14 @@ impl Panel {
             mode: ScrollToPositionMode::FullyIntoView,
         });
     }
+    pub(super) fn reset_terminal(&mut self, active: u64) {
+        self.cancel();
+        self.scroll.reset_start();
+        self.reveal(active);
+    }
+    pub(super) fn selecting_session(&self) -> bool {
+        matches!(self.menu, Some(Menu::Sessions | Menu::NewTmux))
+    }
     pub fn input(&mut self) -> Option<&mut String> {
         self.edit.as_mut().map(|(_, s)| s)
     }
@@ -214,20 +226,21 @@ fn button(
 }
 
 impl Workspace {
-    pub(super) fn show_workspaces(&mut self, pos: Vector2F, ctx: &mut warpui::ViewContext<Self>) {
+    pub(super) fn show_sessions(&mut self, ctx: &mut warpui::ViewContext<Self>) {
         self.panel.cancel();
-        self.panel.menu = Some(Menu::Workspaces(pos));
+        self.panel.menu = Some(Menu::Sessions);
         self.panel.sessions.clear();
         self.panel.session_scroll.reset_start();
         self.panel.session_error = None;
+        self.panel.sessions_loading = true;
         self.panel.session_request += 1;
         let request = self.panel.session_request;
         ctx.spawn(async { tmux::sessions() }, move |workspace, result, ctx| {
             let panel = &mut workspace.panel;
-            if panel.session_request != request || !matches!(panel.menu, Some(Menu::Workspaces(_)))
-            {
+            if panel.session_request != request || !panel.selecting_session() {
                 return;
             }
+            panel.sessions_loading = false;
             match result {
                 Ok(sessions) => {
                     panel.sessions = sessions
@@ -259,10 +272,10 @@ impl Workspace {
         let target = tmux::Target::Create(name.to_owned());
         self.marked.clear();
         self.panel.cancel();
-        crate::open_window(ctx, None, false, None, Some(target));
+        self.switch_tmux(target, ctx);
     }
 
-    fn workspace_menu(&self, pos: Vector2F, editing: bool) -> Box<dyn Element> {
+    fn session_menu(&self, editing: bool) -> Box<dyn Element> {
         let mut col = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
@@ -310,39 +323,38 @@ impl Workspace {
         } else {
             col.add_child(item(
                 &mouse[0],
-                "Open Terminal    ⌘N".into(),
-                Action::OpenTerminal,
-                "open_terminal",
+                if self.tmux.is_none() {
+                    "✓  Local Terminal"
+                } else {
+                    "     Local Terminal"
+                }
+                .into(),
+                Action::SelectLocal,
+                "select_local",
             ));
-            col.add_child(item(
-                &mouse[1],
-                "Open tmux    fterm".into(),
-                Action::OpenTmux(tmux::Target::Open(tmux::DEFAULT_SESSION.into())),
-                "open_tmux",
-            ));
-            col.add_child(item(
-                &mouse[2],
-                "New tmux Session…".into(),
-                Action::Menu(Menu::NewTmux(pos)),
-                "new_tmux",
-            ));
+            col.add_child(self.session_divider());
+            col.add_child(
+                Container::new(
+                    Text::new_inline("tmux sessions", self.ui, 11.)
+                        .with_color(self.colors.muted)
+                        .finish(),
+                )
+                .with_uniform_padding(4.)
+                .finish(),
+            );
             if !self.panel.sessions.is_empty() {
-                col.add_child(
-                    Container::new(
-                        Text::new_inline("Running sessions", self.ui, 11.)
-                            .with_color(self.colors.muted)
-                            .finish(),
-                    )
-                    .with_uniform_padding(4.)
-                    .finish(),
-                );
                 let mut list = Flex::column()
                     .with_main_axis_size(MainAxisSize::Min)
                     .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
                 for (id, name, mouse) in &self.panel.sessions {
+                    let selected = self
+                        .tmux
+                        .as_ref()
+                        .is_some_and(|tmux| tmux.session == Some(*id));
+                    let mark = if selected { "✓  " } else { "     " };
                     list.add_child(item(
                         mouse,
-                        name.clone(),
+                        format!("{mark}{name}"),
                         Action::OpenTmux(tmux::Target::Attach(*id)),
                         &format!("tmux_session_{id}"),
                     ));
@@ -362,12 +374,85 @@ impl Workspace {
                         .with_height(26. * self.panel.sessions.len().min(7) as f32)
                         .finish(),
                 );
+            } else if self.panel.session_error.is_none() {
+                col.add_child(
+                    Container::new(
+                        Text::new_inline(
+                            if self.panel.sessions_loading {
+                                "Loading…"
+                            } else {
+                                "No sessions yet"
+                            },
+                            self.ui,
+                            12.,
+                        )
+                        .with_color(self.colors.muted)
+                        .finish(),
+                    )
+                    .with_uniform_padding(4.)
+                    .finish(),
+                );
             }
+            col.add_child(self.session_divider());
+            col.add_child(item(
+                &mouse[1],
+                "＋ New tmux Session…".into(),
+                Action::Menu(Menu::NewTmux),
+                "new_tmux",
+            ));
         }
         if let Some(error) = &self.panel.session_error {
             col.add_child(label(error.clone()));
         }
         col.finish()
+    }
+
+    fn session_divider(&self) -> Box<dyn Element> {
+        Container::new(
+            ConstrainedBox::new(
+                Rect::new()
+                    .with_background(Fill::Solid(self.colors.overlay(38)))
+                    .finish(),
+            )
+            .with_height(1.)
+            .finish(),
+        )
+        .with_vertical_padding(4.)
+        .finish()
+    }
+
+    fn session_switcher(&self) -> Box<dyn Element> {
+        let name = self
+            .tmux
+            .as_ref()
+            .map_or_else(|| "Local Terminal".into(), |tmux| tmux.name.clone());
+        let text = Text::new_inline(name, self.ui, 13.)
+            .with_color(self.colors.fg)
+            .with_clip(ClipConfig::ellipsis())
+            .finish();
+        let row = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(6.)
+            .with_child(icon(self.colors, "terminal.svg", 14.))
+            .with_child(Expanded::new(1., text).finish())
+            .with_child(icon(self.colors, "chevron-down.svg", 12.))
+            .finish();
+        Container::new(
+            SavePosition::new(
+                button(
+                    self.colors,
+                    &self.panel.session_button,
+                    row,
+                    Action::Menu(Menu::Sessions),
+                ),
+                "session_switcher",
+            )
+            .for_single_frame()
+            .finish(),
+        )
+        .with_horizontal_padding(8.)
+        .with_padding_top(4.)
+        .finish()
     }
 
     fn matches(&self, t: &crate::Tab) -> bool {
@@ -516,20 +601,8 @@ impl Workspace {
             icon(self.colors, "gear.svg", 16.),
             Action::Settings,
         );
-        let mut row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center);
-        if let Some(tmux) = &self.tmux {
-            row.add_child(
-                Container::new(
-                    Text::new_inline(format!("tmux · {}", tmux.name), self.ui, 12.)
-                        .with_color(self.colors.muted)
-                        .with_clip(ClipConfig::ellipsis())
-                        .finish(),
-                )
-                .with_padding_left(18.)
-                .finish(),
-            );
-        }
-        let row = row
+        let row = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_child(Expanded::new(1., Rect::new().finish()).finish())
             .with_child(
                 SavePosition::new(gear, "preferences")
@@ -580,12 +653,19 @@ impl Workspace {
             ))
             .with_child(Expanded::new(1., search).finish())
             .with_child(self.settings_button())
-            .with_child(button(
-                colors,
-                &m[2],
-                icon(colors, "folder.svg", 16.),
-                Action::NewGroup(self.active),
-            ))
+            .with_child(
+                SavePosition::new(
+                    button(
+                        colors,
+                        &m[2],
+                        icon(colors, "folder.svg", 16.),
+                        Action::NewGroup(self.active),
+                    ),
+                    "sidebar_group",
+                )
+                .for_single_frame()
+                .finish(),
+            )
             .with_child(
                 SavePosition::new(
                     button(colors, &m[3], icon(colors, "plus.svg", 16.), Action::Add),
@@ -944,8 +1024,16 @@ impl Workspace {
             )
         };
         let (body, position) = match menu {
-            Menu::Workspaces(pos) => (self.workspace_menu(pos, false), at(pos)),
-            Menu::NewTmux(pos) => (self.workspace_menu(pos, true), at(pos)),
+            Menu::Sessions | Menu::NewTmux => (
+                self.session_menu(matches!(menu, Menu::NewTmux)),
+                OffsetPositioning::offset_from_save_position_element(
+                    "session_switcher",
+                    vec2f(0., 4.),
+                    PositionedElementOffsetBounds::WindowByPosition,
+                    PositionedElementAnchor::BottomLeft,
+                    ChildAnchor::TopLeft,
+                ),
+            ),
             Menu::Confirm(target, count, busy) => {
                 let title = match target {
                     crate::workspace::Close::Pane(_) => "Close pane?",
@@ -1144,7 +1232,12 @@ impl Workspace {
             groups,
             Fill::Solid(colors.overlay(38)),
             Fill::Solid(colors.overlay(90)),
-            self.controls(),
+            Flex::column()
+                .with_main_axis_size(MainAxisSize::Min)
+                .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+                .with_child(self.session_switcher())
+                .with_child(self.controls())
+                .finish(),
         );
         let inner = Hoverable::new(self.panel.empty.clone(), |_| {
             Container::new(content)
@@ -1152,9 +1245,6 @@ impl Workspace {
                 .finish()
         })
         .on_double_click(|ctx, _, _| ctx.dispatch_typed_action(Action::Add))
-        .on_right_click(|ctx, _, pos| {
-            ctx.dispatch_typed_action(Action::Menu(Menu::Workspaces(pos)))
-        })
         .with_defer_events_to_children()
         .finish();
         layout::resizable_panel(
