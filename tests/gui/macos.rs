@@ -696,7 +696,8 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             let resized=app.update(|ctx|{
                 let old=ctx.window_ids().collect::<Vec<_>>();
-                fterm::open(ctx,None,false);
+                let shell=tty::Shell::new("/bin/sh".into(),vec!["-c".into(),"read line".into()]);
+                fterm::open(ctx,Some(shell),false);
                 ctx.window_ids().find(|w|!old.contains(w)).unwrap()
             });
             wait().await;
@@ -719,7 +720,38 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             let defaults: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
             assert_eq!(defaults["window_size"],serde_json::json!([1040,660]));
-            app.update(|ctx|ctx.windows().close_window(resized,TerminationMode::ForceTerminate));
+            let active=app.update(|ctx|{
+                let active=ctx.windows().active_window();
+                ctx.terminate_app(TerminationMode::Cancellable,None);
+                active
+            });
+            wait().await;
+            app.update(|ctx|{
+                let owners=ctx.window_ids().filter(|&window|{
+                    ctx.element_position_by_id_at_last_frame(window,"close_cancel").is_some()
+                }).collect::<Vec<_>>();
+                assert_eq!(owners.len(),1,"only one workspace should show quit confirmation");
+                if let Some(active)=active {
+                    assert_eq!(owners[0],active);
+                }
+                choose(ctx,owners[0],"close_cancel");
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.window_ids().any(|window|window==resized));
+                assert!(ctx.window_ids().all(|window|{
+                    ctx.element_position_by_id_at_last_frame(window,"close_cancel").is_none()
+                }));
+                ctx.windows().close_window(resized,TerminationMode::Cancellable);
+            });
+            wait().await;
+            app.update(|ctx|{
+                let owners=ctx.window_ids().filter(|&window|{
+                    ctx.element_position_by_id_at_last_frame(window,"close_anyway").is_some()
+                }).collect::<Vec<_>>();
+                assert_eq!(owners,[resized]);
+                choose(ctx,resized,"close_anyway");
+            });
             wait().await;
             app.update(|ctx|{
                 assert!(!ctx.window_ids().any(|w|w==resized),"closed window still registered");

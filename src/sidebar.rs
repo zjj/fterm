@@ -1019,15 +1019,12 @@ impl Workspace {
             Close::Pane(_) => "Close pane?",
             Close::Tab(_) if count > 1 => "Close all panes in this tab?",
             Close::Tab(_) => "Close tab?",
-            #[cfg(target_os = "linux")]
             Close::App {
                 window: Some(_), ..
             } => "Close window?",
-            #[cfg(target_os = "linux")]
             Close::App { window: None, .. } => "Quit fterm?",
         };
         let detail = match target {
-            #[cfg(target_os = "linux")]
             Close::App { save_failed, .. } => {
                 let mut detail = format!(
                     "{count} local pane(s), {busy} with active or unknown jobs. Local terminals will not be restored; tmux sessions stay running."

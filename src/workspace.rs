@@ -2,8 +2,6 @@ use super::{Menu, Store, Workspace, open, open_window, settings, tmux};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
-#[cfg(target_os = "macos")]
-use warpui::modals::{AlertDialogWithCallbacks, ModalButton};
 use warpui::{
     AppContext, SingletonEntity, ViewContext, WindowId,
     platform::{
@@ -16,7 +14,6 @@ use warpui::{
 pub(super) enum Close {
     Pane(u64),
     Tab(u64),
-    #[cfg(target_os = "linux")]
     App {
         window: Option<WindowId>,
         save_failed: bool,
@@ -48,7 +45,6 @@ impl Workspace {
                 let panes = &self.tabs[i].panes;
                 (panes.len(), panes.iter().filter(|p| p.busy()).count())
             }
-            #[cfg(target_os = "linux")]
             Close::App { .. } => unreachable!("window and app close requests go through approve"),
         };
         if count > 1 || busy > 0 {
@@ -69,7 +65,6 @@ impl Workspace {
             }
             Close::Pane(id) => self.close_pane(id, ctx, true),
             Close::Tab(id) => self.close(id, ctx, true),
-            #[cfg(target_os = "linux")]
             Close::App { window, .. } => {
                 if let Some(id) = window {
                     ctx.windows()
@@ -217,55 +212,36 @@ fn approve(ctx: &mut AppContext, window: Option<WindowId>, system: bool) -> Appr
     if system || (busy == 0 && count <= 1 && save_error.is_none()) {
         return ApproveTerminateResult::Terminate;
     }
-    #[cfg(target_os = "linux")]
-    {
-        let id = window
-            .or_else(|| ctx.windows().active_window())
-            .or_else(|| ctx.window_ids().next());
-        if let Some(handle) = id.and_then(|id| ctx.root_view::<Workspace>(id)) {
-            handle.update(ctx, |workspace, ctx| {
-                workspace.panel.cancel();
-                workspace.find = None;
-                workspace.marked.clear();
-                let target = Close::App {
-                    window,
-                    save_failed: save_error.is_some(),
-                };
-                workspace.panel.menu = Some(Menu::Confirm(target, count, busy));
-                ctx.notify();
-            });
-        } else {
-            eprintln!("Cannot show the close confirmation: no fterm window");
+    let active = ctx.windows().active_window();
+    let owner = if let Some(id) = window {
+        ctx.root_view::<Workspace>(id)
+    } else {
+        active
+            .into_iter()
+            .chain(ctx.windows().frontmost_window_id())
+            .chain(ctx.window_ids())
+            .find_map(|id| ctx.root_view::<Workspace>(id))
+    };
+    if let Some(handle) = owner {
+        #[cfg(target_os = "macos")]
+        let id = handle.window_id(ctx);
+        handle.update(ctx, |workspace, ctx| {
+            workspace.panel.cancel();
+            workspace.find = None;
+            workspace.marked.clear();
+            let target = Close::App {
+                window,
+                save_failed: save_error.is_some(),
+            };
+            workspace.panel.menu = Some(Menu::Confirm(target, count, busy));
+            ctx.notify();
+        });
+        #[cfg(target_os = "macos")]
+        if active != Some(id) && window.is_none() {
+            ctx.windows().show_window_and_focus_app(id);
         }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut info = format!(
-            "{count} local pane(s), {busy} with active or unknown jobs. Local terminals will not be restored; tmux sessions stay running."
-        );
-        if let Some(e) = save_error {
-            info.push_str(&format!("\nWorkspace was not saved: {e}"));
-        }
-        ctx.show_native_platform_modal(AlertDialogWithCallbacks::for_app(
-            if window.is_some() {
-                "Close window?"
-            } else {
-                "Quit fterm?"
-            },
-            info,
-            vec![
-                ModalButton::for_app("Cancel", |_| {}),
-                ModalButton::for_app("Close anyway", move |ctx| {
-                    if let Some(id) = window {
-                        ctx.windows()
-                            .close_window(id, TerminationMode::ForceTerminate);
-                    } else {
-                        ctx.terminate_app(TerminationMode::ForceTerminate, None);
-                    }
-                }),
-            ],
-            |_| {},
-        ));
+    } else {
+        eprintln!("Cannot show the close confirmation: no fterm window");
     }
     ApproveTerminateResult::Cancel
 }
