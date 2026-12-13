@@ -81,6 +81,9 @@ enum Target {
 
 #[derive(Clone, Debug)]
 enum Action {
+    OpenTerminal,
+    OpenTmux(tmux::Target),
+    CreateTmux,
     ConfirmClose,
     Settings,
     Apply(Preferences),
@@ -229,17 +232,24 @@ struct Workspace {
 }
 
 struct TmuxWorkspace {
+    name: String,
     client: tmux::Client,
     viewport: Rc<Cell<Option<(u64, [usize; 2])>>>,
     drag: Option<Vector2F>,
 }
 
 pub fn open(ctx: &mut AppContext, shell: Option<tty::Shell>, hold: bool) {
-    open_window(ctx, shell, hold, None, false);
+    open_window(ctx, shell, hold, None, None);
 }
 
 fn open_tmux(ctx: &mut AppContext) {
-    open_window(ctx, None, false, None, true);
+    open_window(
+        ctx,
+        None,
+        false,
+        None,
+        Some(tmux::Target::Open(tmux::DEFAULT_SESSION.into())),
+    );
 }
 
 pub use workspace::{reopen, save as save_workspace};
@@ -259,12 +269,19 @@ fn open_window(
     shell: Option<tty::Shell>,
     hold: bool,
     saved: Option<workspace::Window>,
-    use_tmux: bool,
+    target: Option<tmux::Target>,
 ) -> warpui::WindowId {
     ensure_settings(ctx);
     let [width, height] = Store::as_ref(ctx).prefs.window_size;
     let options = AddWindowOptions {
-        title: Some(if use_tmux { "fterm — tmux" } else { "fterm" }.into()),
+        title: Some(
+            if target.is_some() {
+                "fterm — tmux"
+            } else {
+                "fterm"
+            }
+            .into(),
+        ),
         window_bounds: WindowBounds::ExactSize(vec2f(width.into(), height.into())),
         ..Default::default()
     };
@@ -310,7 +327,7 @@ fn open_window(
             },
         );
         let mut workspace = Workspace {
-            persistent: !use_tmux && shell.is_none(),
+            persistent: target.is_none() && shell.is_none(),
             tmux: None,
             find: None,
             colors: prefs.theme.colors(),
@@ -336,9 +353,10 @@ fn open_window(
             error: None,
             hold,
         };
-        if use_tmux {
-            let (client, updates) = tmux::Client::start();
+        if let Some(target) = target {
+            let (client, updates) = tmux::Client::start(target);
             workspace.tmux = Some(TmuxWorkspace {
+                name: String::new(),
                 client,
                 viewport: Default::default(),
                 drag: None,
@@ -387,6 +405,11 @@ impl Workspace {
 
     fn on_tmux(&mut self, update: tmux::Update, ctx: &mut ViewContext<Self>) {
         match update {
+            tmux::Update::Session(name) => {
+                if let Some(tmux) = &mut self.tmux {
+                    tmux.name = name;
+                }
+            }
             tmux::Update::Windows(windows) => self.sync_tmux(windows),
             tmux::Update::Output(id, bytes) => {
                 if let Some(i) = self.owner(id) {
@@ -482,6 +505,11 @@ impl Workspace {
             preceding = Some(window.id);
         }
         self.prune();
+        if let Some(Menu::Item(Target::Tab(id), _)) = self.panel.menu
+            && self.index(id).is_none()
+        {
+            self.panel.cancel();
+        }
         if let Some(id) = active
             && (self.active != id || self.current_pane().map(|pane| pane.id) != previous)
         {
@@ -801,6 +829,22 @@ impl Workspace {
         }
     }
     fn key(&mut self, k: &Keystroke, sequence: Option<&String>, ctx: &mut ViewContext<Self>) {
+        if matches!(self.panel.menu, Some(Menu::NewTmux(_))) {
+            match k.key.as_str() {
+                "escape" => {
+                    self.marked.clear();
+                    self.panel.cancel();
+                }
+                "enter" | "numpadenter" => self.create_tmux(ctx),
+                "backspace" => delete_grapheme(&mut self.panel.session_name),
+                "v" if k.cmd => self
+                    .panel
+                    .session_name
+                    .push_str(ctx.clipboard().read().plain_text.trim()),
+                _ => (),
+            }
+            return;
+        }
         if matches!(self.panel.menu, Some(Menu::Confirm(..))) {
             if k.key == "escape" || k.key == "enter" {
                 self.panel.cancel();
@@ -1039,6 +1083,25 @@ impl TypedActionView for Workspace {
     type Action = Action;
     fn handle_action(&mut self, action: &Action, ctx: &mut ViewContext<Self>) {
         match *action {
+            Action::Menu(Menu::Workspaces(pos)) => {
+                self.find = None;
+                self.marked.clear();
+                self.show_workspaces(pos, ctx);
+            }
+            Action::Menu(Menu::NewTmux(pos)) => {
+                self.panel.session_name.clear();
+                self.panel.session_error = None;
+                self.panel.menu = Some(Menu::NewTmux(pos));
+            }
+            Action::CreateTmux => self.create_tmux(ctx),
+            Action::OpenTerminal => {
+                self.panel.cancel();
+                open(ctx, None, false);
+            }
+            Action::OpenTmux(ref target) => {
+                self.panel.cancel();
+                open_window(ctx, None, false, None, Some(target.clone()));
+            }
             Action::Settings => {
                 self.find = None;
                 self.show_settings();
@@ -1067,7 +1130,10 @@ impl TypedActionView for Workspace {
             }
             Action::Text(ref text) => {
                 self.marked.clear();
-                if matches!(self.panel.menu, Some(Menu::Settings)) {
+                if matches!(self.panel.menu, Some(Menu::NewTmux(_))) {
+                    self.panel.session_name.push_str(text);
+                    self.panel.session_error = None;
+                } else if matches!(self.panel.menu, Some(Menu::Settings)) {
                     if let Some((_, input)) = &mut self.settings.edit {
                         input.push_str(text);
                     }
@@ -1223,14 +1289,20 @@ pub fn app_builder() -> platform::AppBuilder {
 
 pub fn run() -> anyhow::Result<()> {
     tty::setup_env();
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     let mut hold = false;
     let mut shell = None;
-    let mut use_tmux = false;
+    let mut tmux_name = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--hold" => hold = true,
-            "--tmux" => use_tmux = true,
+            "--tmux" => {
+                let name = args
+                    .next_if(|arg| !arg.starts_with('-'))
+                    .unwrap_or_else(|| tmux::DEFAULT_SESSION.into());
+                tmux::validate_name(&name)?;
+                tmux_name = Some(name);
+            }
             "--version" => {
                 println!(
                     "fterm {} (WarpUI Metal + Alacritty OpenGL)",
@@ -1250,12 +1322,12 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
     anyhow::ensure!(
-        !use_tmux || (!hold && shell.is_none()),
+        tmux_name.is_none() || (!hold && shell.is_none()),
         "--tmux cannot be combined with -e or --hold"
     );
     app_builder().run(move |ctx| {
-        if use_tmux {
-            open_tmux(ctx);
+        if let Some(name) = tmux_name {
+            open_window(ctx, None, false, None, Some(tmux::Target::Open(name)));
         } else if shell.is_some() {
             open(ctx, shell, hold);
         } else {

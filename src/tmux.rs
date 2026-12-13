@@ -8,7 +8,58 @@ use std::{
 };
 
 const SOCKET: &str = "fterm";
-const SESSION: &str = "fterm";
+pub(super) const DEFAULT_SESSION: &str = "fterm";
+
+#[derive(Clone, Debug)]
+pub(super) enum Target {
+    Open(String),
+    Create(String),
+    Attach(u64),
+}
+
+pub(super) fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.trim().is_empty()
+            && !name.contains([':', '.'])
+            && !name.chars().any(char::is_control),
+        "Invalid name: avoid . and :"
+    );
+    Ok(())
+}
+
+fn session_record(record: &str) -> Result<(u64, String)> {
+    let (id, name) = record
+        .split_once(' ')
+        .context("Invalid tmux session record")?;
+    Ok((prefixed(id, '$')?, name.to_owned()))
+}
+
+pub(super) fn sessions() -> Result<Vec<(u64, String)>> {
+    list_sessions(SOCKET)
+}
+
+fn list_sessions(socket: &str) -> Result<Vec<(u64, String)>> {
+    let output = with_binary(|binary| {
+        command(binary, socket)
+            .args(["list-sessions", "-F", "#{session_id} #{session_name}"])
+            .env("LC_ALL", "C")
+            .output()
+    })?;
+    if !output.status.success() {
+        let reason = String::from_utf8_lossy(&output.stderr);
+        if reason.starts_with("no server running on ")
+            || (reason.starts_with("error connecting to ")
+                && reason.contains("No such file or directory"))
+        {
+            return Ok(Vec::new());
+        }
+        bail!("Cannot list tmux sessions: {}", reason.trim());
+    }
+    std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(session_record)
+        .collect()
+}
 const PANES: &str = concat!(
     "list-panes -s -F \"#{window_id} #{window_active} #{pane_id} #{pane_active} ",
     "#{window_visible_layout} #{pane_width} #{pane_height} #{pane_pid}|#{s|[[:cntrl:]]| |g:window_name}\"",
@@ -101,6 +152,7 @@ pub(super) struct Window {
 
 #[derive(Debug)]
 pub(super) enum Update {
+    Session(String),
     Windows(Vec<Window>),
     Output(u64, Vec<u8>),
     Error(String),
@@ -159,11 +211,15 @@ impl Commands {
 pub(super) struct Client(Commands);
 
 impl Client {
-    pub fn start() -> (Self, async_channel::Receiver<Update>) {
-        Self::connect(SOCKET, None)
+    pub fn start(target: Target) -> (Self, async_channel::Receiver<Update>) {
+        Self::connect(SOCKET, target, None)
     }
 
-    fn connect(socket: &str, shell: Option<&str>) -> (Self, async_channel::Receiver<Update>) {
+    fn connect(
+        socket: &str,
+        target: Target,
+        shell: Option<&str>,
+    ) -> (Self, async_channel::Receiver<Update>) {
         let (tx, rx) = mpsc::channel();
         let (updates, output) = async_channel::bounded(256);
         let client = Self(Commands(tx.clone()));
@@ -171,7 +227,7 @@ impl Client {
         let shell = shell.map(str::to_owned);
         thread::spawn(move || {
             let result = (|| -> Result<()> {
-                let mut child = spawn(&socket, shell.as_deref())?;
+                let mut child = spawn(&socket, target, shell.as_deref())?;
                 let stdout = child.stdout.take().context("Missing tmux stdout")?;
                 let mut stdin = child.stdin.take().context("Missing tmux stdin")?;
                 let (credit, slots) = mpsc::sync_channel(128);
@@ -208,8 +264,11 @@ impl Client {
                 child.wait().context("Cannot reap tmux control client")?;
                 match result? {
                     Exit::Detached => (),
-                    Exit::Closed => {
-                        if has_session(&socket)? {
+                    Exit::Closed(id) => {
+                        if list_sessions(&socket)?
+                            .iter()
+                            .any(|(session, _)| *session == id)
+                        {
                             bail!("tmux detached while the workspace was still running");
                         }
                         let _ = updates.send_blocking(Update::Ended);
@@ -238,7 +297,7 @@ impl Drop for Client {
 fn command(binary: &str, socket: &str) -> Command {
     let mut command = Command::new(binary);
     command
-        .args(["-L", socket, "-f", "/dev/null"])
+        .args(["-u", "-L", socket, "-f", "/dev/null"])
         .env_remove("TMUX")
         .env_remove("TMUX_PANE");
     command
@@ -255,24 +314,28 @@ fn with_binary<T>(mut run: impl FnMut(&str) -> std::io::Result<T>) -> Result<T> 
     bail!("tmux was not found. Install tmux and reopen the workspace.")
 }
 
-fn spawn(socket: &str, shell: Option<&str>) -> Result<Child> {
+fn spawn(socket: &str, mut target: Target, shell: Option<&str>) -> Result<Child> {
+    if let Target::Open(name) | Target::Create(name) = &mut target {
+        validate_name(name)?;
+        // tmux expands formats and parses trailing command separators even in argv.
+        *name = name.replace('#', "##");
+        if name.ends_with(';') {
+            name.insert(name.len() - 1, '\\');
+        }
+    }
     with_binary(|binary| {
         let mut command = command(binary, socket);
-        command.args(["-C", "new-session", "-A", "-s", SESSION]);
+        command.arg("-C");
+        match &target {
+            Target::Open(name) => command.args(["new-session", "-A", "-s", name]),
+            Target::Create(name) => command.args(["new-session", "-s", name]),
+            Target::Attach(id) => command.args(["attach-session", "-t", &format!("${id}")]),
+        };
         if let Some(shell) = shell {
             command.arg(shell);
         }
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()
     })
-}
-
-fn has_session(socket: &str) -> Result<bool> {
-    let output = with_binary(|binary| {
-        command(binary, socket)
-            .args(["has-session", "-t", "=fterm"])
-            .output()
-    })?;
-    Ok(output.status.success())
 }
 
 #[derive(Debug)]
@@ -287,7 +350,7 @@ enum Request {
 }
 
 enum Exit {
-    Closed,
+    Closed(u64),
     Detached,
 }
 
@@ -305,6 +368,7 @@ fn drive(
     let mut known = HashSet::new();
     let mut capturing = HashSet::new();
     let mut attached = false;
+    let mut session = None;
     let mut dirty = false;
     for message in rx {
         match message {
@@ -414,18 +478,27 @@ fn drive(
                     if live.contains(&id) {
                         publish(updates, Update::Output(id, unescape(&bytes[1..])?));
                     }
+                } else if let Some(record) = line
+                    .strip_prefix(b"%session-changed ")
+                    .or_else(|| line.strip_prefix(b"%session-renamed "))
+                {
+                    let (id, name) = session_record(std::str::from_utf8(record)?)?;
+                    if line.starts_with(b"%session-changed ") || session == Some(id) {
+                        session = Some(id);
+                        publish(updates, Update::Session(name));
+                        dirty = true;
+                    }
                 } else if line == b"%exit" {
-                    ensure!(attached, "tmux disconnected before attaching");
-                    return Ok(Exit::Closed);
+                    return Ok(Exit::Closed(
+                        session.context("tmux disconnected before attaching")?,
+                    ));
                 } else if let Some(reason) = line.strip_prefix(b"%exit ") {
                     bail!("tmux disconnected: {}", String::from_utf8_lossy(reason));
                 } else {
                     let event = line.split(|&b| b == b' ').next().unwrap_or_default();
                     dirty |= matches!(
                         event,
-                        b"%sessions-changed"
-                            | b"%session-changed"
-                            | b"%session-window-changed"
+                        b"%session-window-changed"
                             | b"%window-add"
                             | b"%window-renamed"
                             | b"%window-close"
@@ -564,6 +637,49 @@ mod tests {
     }
 
     #[test]
+    fn named_sessions_are_isolated_and_reconnect_by_id_after_rename() {
+        if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
+            eprintln!("Skipping real control-mode test: tmux not installed");
+            return;
+        }
+        let socket = Socket::new();
+        assert!(list_sessions(&socket.0).unwrap().is_empty());
+        let (_first, a) = Client::connect(&socket.0, Target::Open(DEFAULT_SESSION.into()), None);
+        let original = layout_when(&a, |windows| windows.len() == 1);
+        let name = "项目 #{pid};";
+        let (second, b) = Client::connect(&socket.0, Target::Create(name.into()), None);
+        let other = layout_when(&b, |windows| windows.len() == 1);
+        assert_ne!(original[0].id, other[0].id);
+        let sessions = list_sessions(&socket.0).unwrap();
+        assert_eq!(sessions.len(), 2);
+        let (id, _) = sessions.iter().find(|(_, n)| n == name).unwrap();
+        let target = format!("${id}");
+        let (_duplicate, duplicate) = Client::connect(&socket.0, Target::Create(name.into()), None);
+        eventually(|| match duplicate.try_recv() {
+            Ok(Update::Disconnected(reason)) => {
+                assert!(reason.contains("duplicate session"), "{reason}");
+                Some(())
+            }
+            Ok(other) => panic!("unexpected duplicate session: {other:?}"),
+            Err(_) => None,
+        });
+        socket.run(&["rename-session", "-t", &target, "renamed"]);
+        until(&b, |update| {
+            matches!(update, Update::Session(n) if n == "renamed").then_some(())
+        });
+        drop(second);
+        let (_second, b) = Client::connect(&socket.0, Target::Attach(*id), None);
+        let restored = layout_when(&b, |windows| windows.len() == 1);
+        assert_eq!(restored[0].panes[0].pid, other[0].panes[0].pid);
+        socket.run(&["kill-session", "-t", &target]);
+        until(&b, |update| matches!(update, Update::Ended).then_some(()));
+        socket.run(&["split-window", "-t", "=fterm:"]);
+        let remaining = layout_when(&a, |windows| windows[0].panes.len() == 2);
+        assert_eq!(remaining[0].id, original[0].id);
+        assert_eq!(remaining[0].panes[0].pid, original[0].panes[0].pid);
+    }
+
+    #[test]
     fn control_stream_tracks_windows_resizes_and_recovers_running_panes() {
         if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
             eprintln!("Skipping real control-mode test: tmux not installed");
@@ -572,6 +688,7 @@ mod tests {
         let socket = Socket::new();
         let (client, updates) = Client::connect(
             &socket.0,
+            Target::Open(DEFAULT_SESSION.into()),
             Some(
                 "stty raw -echo; printf '\\033[31mvisible %s\\n' '\\screen'; od -An -v -tx1 -N 6; exec sleep 120",
             ),
@@ -653,7 +770,8 @@ mod tests {
 
         drop(client);
         eventually(|| socket.run(&["list-clients"]).is_empty().then_some(()));
-        let (client, updates) = Client::connect(&socket.0, None);
+        let (client, updates) =
+            Client::connect(&socket.0, Target::Open(DEFAULT_SESSION.into()), None);
         let restored = layout_when(&updates, |windows| windows.len() == 2);
         assert_eq!(restored[0].panes[0].pid, pid);
         assert_eq!(restored[1].encoded, resized[1].encoded);

@@ -38,7 +38,16 @@
 
 ### 实验性 tmux 模式
 
-默认仍启动本地终端。使用 macOS 菜单 fterm → Open tmux Workspace 或从命令行传入 `--tmux`，新建或重连名为 `fterm` 的工作区。第一版以 tmux 3.8 为基准，使用专用的 `fterm` socket 和 tmux 默认 Shell，不读取或修改默认 socket 上的会话。未安装 tmux、启动失败或连接中断时显示原因，不静默切换到本地 Shell。`--tmux` 不与 `-e` 或 `--hold` 混用。
+默认仍启动本地终端。右键点击左侧栏空白处或 `+` 按钮，可在新窗口中打开以下工作区。标签和分组保留各自的右键菜单，左键点击 `+` 仍在当前窗口新建标签。
+
+| 侧栏右键菜单 | 行为 |
+| --- | --- |
+| Open Terminal | 新建本地终端窗口，与 `⌘N` 相同。 |
+| Open tmux | 创建或重连默认的 `fterm` 会话，与 macOS 菜单 fterm → Open tmux Workspace 或 `fterm --tmux` 相同。 |
+| New tmux Session… | 输入新名称，回车创建，Esc 取消。支持中文和空格，不接受空名称、点、冒号或控制字符。重名时提示，不覆盖或重连已有会话。 |
+| Running sessions | 列出专用 socket 上的会话，包括已断开连接的会话；点击按会话 ID 连接。关闭一个会话不影响其他会话。 |
+
+`fterm --tmux "项目 A"` 创建或重连指定名称的会话。每个窗口的标题栏显示当前会话名，允许同时打开不同会话。命令行也可用 `tmux -L fterm attach -t '=项目 A'` 连接。以 tmux 3.8 为基准，使用专用的 `fterm` socket 和 tmux 默认 Shell，不读取或修改默认 socket 上的会话。未安装 tmux、启动失败或连接中断时显示原因，不静默切换到本地 Shell。`--tmux` 不与 `-e` 或 `--hold` 混用。
 
 | fterm 界面 | 对应行为 |
 | --- | --- |

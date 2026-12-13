@@ -824,6 +824,63 @@ fn main() -> anyhow::Result<()> {
                         .filter(|pixel| pixel[1] > 110 && pixel[1].saturating_sub(pixel[0]) > 35)
                         .count();
                     assert!(green > 10, "reconnect did not render the captured green tmux text");
+                    app.update(|ctx| {
+                        let plus = ctx.element_position_by_id_at_last_frame(window, "sidebar_add").unwrap().center();
+                        right(ctx, window, plus.x(), plus.y(), false);
+                    });
+                    wait().await;
+                    app.update(|ctx| choose(ctx, window, "new_tmux"));
+                    wait().await;
+                    app.update(|ctx| {
+                        for event in [Event::TypedCharacters{chars:"project B".into()}, key("enter")] {
+                            assert!(ctx.simulate_window_event(event, window, ctx.presenter(window).unwrap()));
+                        }
+                    });
+                    wait().await;
+                    let project = app.update(|ctx| {
+                        let project = ctx.window_ids().find(|id| *id != local && *id != window).expect("new tmux window");
+                        assert!(ctx.element_position_by_id_at_last_frame(project, "pane_4").is_some());
+                        assert!(ctx.element_position_by_id_at_last_frame(project, "pane_0").is_none());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_0").is_some());
+                        project
+                    });
+                    let other_pid = tmux_text(&["display-message", "-p", "-t", "%4", "#{pane_pid}"]);
+                    assert_eq!(tmux_text(&["display-message", "-p", "-t", "%4", "#{session_name}"]).trim(), "project B");
+                    app.update(|ctx| ctx.windows().close_window(project, TerminationMode::Cancellable));
+                    wait().await;
+                    app.update(|ctx| right(ctx, local, 96., 310., false));
+                    wait().await;
+                    app.update(|ctx| choose(ctx, local, "tmux_session_1"));
+                    wait().await;
+                    assert_eq!(tmux_text(&["display-message", "-p", "-t", "%4", "#{pane_pid}"]), other_pid);
+                    app.update(|ctx| {
+                        let project = ctx.window_ids().find(|id| *id != local && *id != window).unwrap();
+                        assert!(ctx.element_position_by_id_at_last_frame(project, "pane_4").is_some());
+                    });
+                    tmux_text(&["kill-session", "-t", "=project B"]);
+                    wait().await;
+                    app.update(|ctx| {
+                        assert_eq!(ctx.window_ids().count(), 2);
+                        let tab = ctx.element_position_by_id_at_last_frame(window, "tab_1").unwrap().center();
+                        right(ctx, window, tab.x(), tab.y(), false);
+                    });
+                    wait().await;
+                    app.update(|ctx| assert!(ctx.element_position_by_id_at_last_frame(window, "tab_menu_Close Tab").is_some()));
+                    tmux_text(&["kill-window", "-t", "@1"]);
+                    wait().await;
+                    app.update(|ctx| {
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "popup").is_none());
+                        right(ctx, window, 96., 310., false);
+                    });
+                    wait().await;
+                    app.update(|ctx| choose(ctx, window, "open_terminal"));
+                    wait().await;
+                    app.update(|ctx| {
+                        let new_local = ctx.window_ids().find(|id| *id != local && *id != window).unwrap();
+                        assert!(ctx.element_position_by_id_at_last_frame(new_local, "pane_1").is_some());
+                        ctx.windows().close_window(new_local, TerminationMode::ForceTerminate);
+                    });
+                    println!("Sidebar: new named tmux session, isolated reconnect, external close and local terminal passed");
                     app.update(|ctx| ctx.windows().close_window(window, TerminationMode::Cancellable));
                     wait().await;
                     println!("tmux workspace: native tabs, divider resize, external split and detach/reconnect passed");

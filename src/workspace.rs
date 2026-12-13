@@ -193,12 +193,12 @@ pub fn reopen(ctx: &mut AppContext, hold: bool) {
     match load(&path(ctx)) {
         Ok(windows) if !windows.is_empty() => {
             for window in windows {
-                open_window(ctx, None, hold, Some(window), false);
+                open_window(ctx, None, hold, Some(window), None);
             }
         }
         Ok(_) => open(ctx, None, hold),
         Err(err) => {
-            let id = open_window(ctx, None, hold, None, false);
+            let id = open_window(ctx, None, hold, None, None);
             ctx.root_view::<Workspace>(id)
                 .unwrap()
                 .update(ctx, |view, ctx| {
