@@ -730,6 +730,104 @@ fn main() -> anyhow::Result<()> {
                     .itemAtIndex(0).unwrap()
                     .submenu().unwrap();
                 assert_eq!(menu.title().to_string(), "fterm");
+                if let Some(test_dir) = std::env::var_os("FTERM_TEST_TMUX_DIR") {
+                    assert_eq!(std::env::var_os("TMUX_TMPDIR"), Some(test_dir.clone()));
+                    assert!(std::path::Path::new(&test_dir).is_dir());
+                    let tmux = |args: &[&str]| {
+                        std::process::Command::new("tmux").args(["-L", "fterm"]).args(args).output().unwrap()
+                    };
+                    assert!(!tmux(&["list-sessions"]).status.success(), "tmux GUI test requires an empty test directory");
+                    struct StopTestTmux;
+                    impl Drop for StopTestTmux {
+                        fn drop(&mut self) {
+                            let _ = std::process::Command::new("tmux").args(["-L", "fterm", "kill-server"]).output();
+                        }
+                    }
+                    let _cleanup = StopTestTmux;
+                    let tmux_text = |args: &[&str]| {
+                        let output = tmux(args);
+                        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                        String::from_utf8(output.stdout).unwrap()
+                    };
+                    let menu_index = menu.indexOfItemWithTitle(&NSString::from_str("Open tmux Workspace"));
+                    assert!(menu_index >= 0);
+                    let local = app.update(|ctx| ctx.window_ids().next().unwrap());
+                    menu.performActionForItemAtIndex(menu_index);
+                    wait().await;
+                    let window = app.update(|ctx| ctx.window_ids().find(|id| *id != local).unwrap());
+                    let pid = tmux_text(&["display-message", "-p", "-t", "%0", "#{pane_pid}"]);
+                    app.update(|ctx| {
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_0").is_some());
+                        for event in [
+                            Event::TypedCharacters{chars:"printf '\\033[32mGUI-TMUX-%s\\033[0m\\n' persistent".into()},
+                            key("enter"),
+                            key("cmd-t"),
+                        ] {
+                            assert!(ctx.simulate_window_event(event, window, ctx.presenter(window).unwrap()));
+                        }
+                    });
+                    wait().await;
+                    app.update(|ctx| {
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "tab_1").is_some());
+                        assert!(ctx.simulate_window_event(key("cmd-d"), window, ctx.presenter(window).unwrap()));
+                    });
+                    wait().await;
+                    let before = tmux_text(&["display-message", "-p", "-t", "%1", "#{pane_width}"]);
+                    app.update(|ctx| {
+                        let left = ctx.element_position_by_id_at_last_frame(window, "pane_1").unwrap();
+                        let right = ctx.element_position_by_id_at_last_frame(window, "pane_2").unwrap();
+                        let x = (left.origin_x() + left.width() + right.origin_x()) / 2.;
+                        let y = left.center().y();
+                        drag(ctx, window, vec2f(x, y), vec2f(x + 70., y));
+                    });
+                    wait().await;
+                    let after = tmux_text(&["display-message", "-p", "-t", "%1", "#{pane_width}"]);
+                    assert!(after.trim().parse::<usize>().unwrap() > before.trim().parse::<usize>().unwrap());
+                    tmux_text(&["split-window", "-d", "-v", "-t", "%1"]);
+                    wait().await;
+                    let layout = tmux_text(&["display-message", "-p", "-t", "@1", "#{window_layout}"]);
+                    app.update(|ctx| {
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_3").is_some());
+                        ctx.windows().close_window(window, TerminationMode::Cancellable);
+                    });
+                    wait().await;
+                    assert!(tmux_text(&["list-clients"]).is_empty());
+                    assert!(tmux_text(&["capture-pane", "-p", "-t", "%0"]).contains("GUI-TMUX-persistent"));
+                    menu.performActionForItemAtIndex(menu_index);
+                    wait().await;
+                    assert_eq!(tmux_text(&["display-message", "-p", "-t", "%0", "#{pane_pid}"]), pid);
+                    assert_eq!(tmux_text(&["display-message", "-p", "-t", "@1", "#{window_layout}"]), layout);
+                    let window = app.update(|ctx| {
+                        let window = ctx.window_ids().find(|id| *id != local).unwrap();
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_3").is_some());
+                        assert!(ctx.simulate_window_event(key("cmd-1"), window, ctx.presenter(window).unwrap()));
+                        window
+                    });
+                    wait().await;
+                    let (tx, rx) = async_channel::bounded(1);
+                    let (pane, scale) = app.update(|ctx| {
+                        let platform = ctx.windows().platform_window(window).unwrap();
+                        let native = platform.as_ctx();
+                        native.request_frame_capture(Box::new(move |frame| tx.try_send(frame).unwrap()));
+                        (
+                            ctx.element_position_by_id_at_last_frame(window, "pane_0").unwrap(),
+                            native.backing_scale_factor(),
+                        )
+                    });
+                    wait().await;
+                    let mut frame = rx.try_recv().expect("reconnected tmux drawable");
+                    frame.ensure_rgba();
+                    let green = frame.data.chunks_exact(frame.width as usize * 4)
+                        .skip((pane.origin_y() * scale) as usize)
+                        .take(((pane.height() - 1.) * scale) as usize)
+                        .flat_map(|row| row.chunks_exact(4).skip((pane.origin_x() * scale) as usize))
+                        .filter(|pixel| pixel[1] > 110 && pixel[1].saturating_sub(pixel[0]) > 35)
+                        .count();
+                    assert!(green > 10, "reconnect did not render the captured green tmux text");
+                    app.update(|ctx| ctx.windows().close_window(window, TerminationMode::Cancellable));
+                    wait().await;
+                    println!("tmux workspace: native tabs, divider resize, external split and detach/reconnect passed");
+                }
                 let index = menu.indexOfItemWithTitle(&NSString::from_str("About fterm"));
                 assert!(index >= 0, "missing About fterm menu item");
                 let visible_before = native_app.windows().iter()

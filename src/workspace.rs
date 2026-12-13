@@ -107,6 +107,8 @@ impl Workspace {
                 focused: panes[tab.focused].id,
                 panes,
                 root,
+                tmux_layout: None,
+                tmux_title: None,
                 name: tab.name,
                 group: tab.group.map(|i| self.groups[i].data.id),
                 mouse: Default::default(),
@@ -140,6 +142,13 @@ impl Workspace {
     }
 
     pub(super) fn finish_close(&mut self, target: Close, ctx: &mut ViewContext<Self>) {
+        if self.tmux.is_some() {
+            self.tmux_command(match target {
+                Close::Pane(id) => format!("kill-pane -t %{id}"),
+                Close::Tab(id) => format!("kill-window -t @{id}"),
+            });
+            return;
+        }
         match target {
             Close::Pane(id) => self.close_pane(id, ctx),
             Close::Tab(id) => self.close(id, ctx),
@@ -184,12 +193,12 @@ pub fn reopen(ctx: &mut AppContext, hold: bool) {
     match load(&path(ctx)) {
         Ok(windows) if !windows.is_empty() => {
             for window in windows {
-                open_window(ctx, None, hold, Some(window));
+                open_window(ctx, None, hold, Some(window), false);
             }
         }
         Ok(_) => open(ctx, None, hold),
         Err(err) => {
-            let id = open_window(ctx, None, hold, None);
+            let id = open_window(ctx, None, hold, None, false);
             ctx.root_view::<Workspace>(id)
                 .unwrap()
                 .update(ctx, |view, ctx| {
@@ -236,7 +245,9 @@ fn approve(ctx: &mut AppContext, window: Option<WindowId>, system: bool) -> Appr
         .window_ids()
         .filter(|id| window.is_none_or(|w| w == *id))
     {
-        if let Some(handle) = ctx.root_view::<Workspace>(id) {
+        if let Some(handle) = ctx.root_view::<Workspace>(id)
+            && handle.as_ref(ctx).tmux.is_none()
+        {
             for pane in handle.as_ref(ctx).tabs.iter().flat_map(|t| &t.panes) {
                 count += 1;
                 busy += usize::from(pane.busy());

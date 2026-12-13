@@ -1,0 +1,965 @@
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    io::{BufRead, BufReader, ErrorKind, Write},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+};
+
+const SOCKET: &str = "fterm";
+const SESSION: &str = "fterm";
+const PANES: &str = concat!(
+    "list-panes -s -F \"#{window_id} #{window_active} #{pane_id} #{pane_active} ",
+    "#{window_visible_layout} #{pane_width} #{pane_height} #{pane_pid}|#{s|[[:cntrl:]]| |g:window_name}\"",
+);
+const SCREEN: &str = concat!(
+    "#{cursor_x} #{cursor_y} #{alternate_on} #{cursor_flag} #{bracket_paste_flag} ",
+    "#{keypad_cursor_flag} #{keypad_flag} #{insert_flag} #{wrap_flag} ",
+    "#{mouse_standard_flag} #{mouse_button_flag} #{mouse_all_flag} ",
+    "#{mouse_sgr_flag} #{mouse_utf8_flag}",
+);
+
+#[derive(Debug)]
+pub(super) struct Pane {
+    pub id: u64,
+    pub width: usize,
+    pub height: usize,
+    pub pid: i32,
+}
+
+#[derive(Debug)]
+struct Screen {
+    cursor: [usize; 2],
+    modes: [bool; 12],
+}
+
+impl Screen {
+    fn parse(data: &[Vec<u8>]) -> Result<Self> {
+        let [line] = data else {
+            bail!("Invalid tmux screen record")
+        };
+        let fields: Vec<_> = std::str::from_utf8(line)?
+            .split_ascii_whitespace()
+            .collect();
+        ensure!(fields.len() == 14, "Incomplete tmux screen record");
+        let mut modes = [false; 12];
+        for (mode, flag) in modes.iter_mut().zip(&fields[2..]) {
+            *mode = *flag == "1";
+        }
+        Ok(Self {
+            cursor: [fields[0].parse()?, fields[1].parse()?],
+            modes,
+        })
+    }
+
+    fn restore(&self, lines: Vec<Vec<u8>>) -> Result<Vec<u8>> {
+        let mut screen = Vec::new();
+        if self.modes[0] {
+            screen.extend_from_slice(b"\x1b[?1049h");
+        }
+        for (index, line) in lines.into_iter().enumerate() {
+            let (row, content) = line
+                .split_at_checked(
+                    line.iter()
+                        .position(|&byte| byte == b' ')
+                        .context("Missing capture line number")?,
+                )
+                .context("Invalid capture line")?;
+            ensure!(
+                std::str::from_utf8(row)?.parse::<usize>()? == index,
+                "Unexpected capture row"
+            );
+            write!(screen, "\x1b[{};1H\x1b[0m", index + 1)?;
+            screen.extend(unescape(&content[1..])?);
+        }
+        let [x, y] = self.cursor;
+        write!(screen, "\x1b[{};{}H", y + 1, x + 1)?;
+        for (enabled, mode) in self.modes[1..].iter().zip([
+            "?25", "?2004", "?1", "", "4", "?7", "?1000", "?1002", "?1003", "?1006", "?1005",
+        ]) {
+            if mode.is_empty() {
+                screen.extend_from_slice(if *enabled { b"\x1b=" } else { b"\x1b>" });
+            } else {
+                write!(screen, "\x1b[{mode}{}", if *enabled { 'h' } else { 'l' })?;
+            }
+        }
+        Ok(screen)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Window {
+    pub id: u64,
+    pub active: bool,
+    pub focused: u64,
+    pub layout: Layout,
+    pub encoded: String,
+    pub title: String,
+    pub panes: Vec<Pane>,
+}
+
+#[derive(Debug)]
+pub(super) enum Update {
+    Windows(Vec<Window>),
+    Output(u64, Vec<u8>),
+    Error(String),
+    Ended,
+    Disconnected(String),
+}
+
+enum Incoming {
+    Request(String, Request),
+    Line(Vec<u8>),
+    Eof,
+    ReadError(std::io::Error),
+    Detach,
+}
+
+#[derive(Clone)]
+pub(super) struct Commands(mpsc::Sender<Incoming>);
+
+impl Commands {
+    pub fn send(&self, command: String) -> Result<()> {
+        self.request(command, Request::Command)
+    }
+
+    fn request(&self, command: String, request: Request) -> Result<()> {
+        self.0
+            .send(Incoming::Request(command, request))
+            .map_err(|_| anyhow!("tmux control client is disconnected"))
+    }
+
+    pub fn resize_layout(&self, window: u64, before: &str, after: &Layout) -> Result<()> {
+        let before = before.replace(',', "#,").replace('}', "#}");
+        let after = after.encode();
+        self.request(
+            format!(
+                "if-shell -F -t @{window} '#{{==:#{{window_visible_layout}},{before}}}' \
+                 'select-layout -t @{window} \"{after}\"' \
+                 'display-message -p \"tmux layout changed; drag again\"'"
+            ),
+            Request::Guard,
+        )
+    }
+
+    pub fn input(&self, id: u64, bytes: &[u8]) -> Result<()> {
+        for chunk in bytes.chunks(512) {
+            let mut command = format!("send-keys -H -t %{id}");
+            for byte in chunk {
+                use std::fmt::Write;
+                write!(command, " {byte:02x}").expect("writing to a String cannot fail");
+            }
+            self.send(command)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Client(Commands);
+
+impl Client {
+    pub fn start() -> (Self, async_channel::Receiver<Update>) {
+        Self::connect(SOCKET, None)
+    }
+
+    fn connect(socket: &str, shell: Option<&str>) -> (Self, async_channel::Receiver<Update>) {
+        let (tx, rx) = mpsc::channel();
+        let (updates, output) = async_channel::bounded(256);
+        let client = Self(Commands(tx.clone()));
+        let socket = socket.to_owned();
+        let shell = shell.map(str::to_owned);
+        thread::spawn(move || {
+            let result = (|| -> Result<()> {
+                let mut child = spawn(&socket, shell.as_deref())?;
+                let stdout = child.stdout.take().context("Missing tmux stdout")?;
+                let mut stdin = child.stdin.take().context("Missing tmux stdin")?;
+                let (credit, slots) = mpsc::sync_channel(128);
+                for _ in 0..128 {
+                    credit.send(())?;
+                }
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stdout);
+                    while slots.recv().is_ok() {
+                        let mut line = Vec::new();
+                        let event = match reader.read_until(b'\n', &mut line) {
+                            Ok(0) => Incoming::Eof,
+                            Ok(_) => {
+                                if line.last() == Some(&b'\n') {
+                                    line.pop();
+                                }
+                                if tx.send(Incoming::Line(line)).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Err(err) => Incoming::ReadError(err),
+                        };
+                        let _ = tx.send(event);
+                        break;
+                    }
+                });
+                let result = drive(rx, credit, &mut stdin, &updates);
+                drop(stdin);
+                // This is only the control client. The server and its panes stay running.
+                if result.is_err() {
+                    let _ = child.kill();
+                }
+                child.wait().context("Cannot reap tmux control client")?;
+                match result? {
+                    Exit::Detached => (),
+                    Exit::Closed => {
+                        if has_session(&socket)? {
+                            bail!("tmux detached while the workspace was still running");
+                        }
+                        let _ = updates.send_blocking(Update::Ended);
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(err) = result {
+                let _ = updates.send_blocking(Update::Disconnected(format!("{err:#}")));
+            }
+        });
+        (client, output)
+    }
+
+    pub fn commands(&self) -> Commands {
+        self.0.clone()
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.0.0.send(Incoming::Detach);
+    }
+}
+
+fn command(binary: &str, socket: &str) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .args(["-L", socket, "-f", "/dev/null"])
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE");
+    command
+}
+
+fn with_binary<T>(mut run: impl FnMut(&str) -> std::io::Result<T>) -> Result<T> {
+    for binary in ["tmux", "/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"] {
+        match run(binary) {
+            Ok(value) => return Ok(value),
+            Err(err) if err.kind() == ErrorKind::NotFound => (),
+            Err(err) => return Err(err).with_context(|| format!("Cannot run {binary}")),
+        }
+    }
+    bail!("tmux was not found. Install tmux and reopen the workspace.")
+}
+
+fn spawn(socket: &str, shell: Option<&str>) -> Result<Child> {
+    with_binary(|binary| {
+        let mut command = command(binary, socket);
+        command.args(["-C", "new-session", "-A", "-s", SESSION]);
+        if let Some(shell) = shell {
+            command.arg(shell);
+        }
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()
+    })
+}
+
+fn has_session(socket: &str) -> Result<bool> {
+    let output = with_binary(|binary| {
+        command(binary, socket)
+            .args(["has-session", "-t", "=fterm"])
+            .output()
+    })?;
+    Ok(output.status.success())
+}
+
+#[derive(Debug)]
+enum Request {
+    Attach,
+    List,
+    Screen(u64),
+    Capture(u64, Screen),
+    Command,
+    Guard,
+    Layout,
+}
+
+enum Exit {
+    Closed,
+    Detached,
+}
+
+fn drive(
+    rx: mpsc::Receiver<Incoming>,
+    credit: mpsc::SyncSender<()>,
+    stdin: &mut impl Write,
+    updates: &async_channel::Sender<Update>,
+) -> Result<Exit> {
+    const MAX_IN_FLIGHT: usize = 8;
+    let mut pending = VecDeque::from([Request::Attach]);
+    let mut queued = VecDeque::new();
+    let mut frame: Option<(Vec<u8>, Vec<Vec<u8>>)> = None;
+    let mut live = HashSet::new();
+    let mut known = HashSet::new();
+    let mut capturing = HashSet::new();
+    let mut attached = false;
+    let mut dirty = false;
+    for message in rx {
+        match message {
+            Incoming::Detach => return Ok(Exit::Detached),
+            Incoming::Eof => break,
+            Incoming::ReadError(err) => return Err(err).context("Cannot read tmux control output"),
+            Incoming::Request(command, request) => {
+                queued.push_back((command, request));
+            }
+            Incoming::Line(line) => {
+                let _ = credit.try_send(());
+                if let Some((header, data)) = &mut frame {
+                    let ok = line.strip_prefix(b"%end ") == Some(header);
+                    let failed = line.strip_prefix(b"%error ") == Some(header);
+                    if !ok && !failed {
+                        data.push(line);
+                        continue;
+                    }
+                    let data = std::mem::take(data);
+                    frame = None;
+                    let request = pending
+                        .pop_front()
+                        .context("Unexpected tmux command reply")?;
+                    if failed {
+                        let reason = String::from_utf8_lossy(&data.join(&b'\n')).into_owned();
+                        match request {
+                            Request::Attach => bail!("Cannot open tmux workspace: {reason}"),
+                            Request::Screen(id) | Request::Capture(id, _) => {
+                                capturing.remove(&id);
+                                dirty = true;
+                                if known.contains(&id) {
+                                    publish(
+                                        updates,
+                                        Update::Error(format!(
+                                            "Cannot restore tmux pane %{id}: {reason}"
+                                        )),
+                                    );
+                                    live.insert(id);
+                                }
+                            }
+                            request => {
+                                dirty |= !matches!(request, Request::List);
+                                publish(
+                                    updates,
+                                    Update::Error(format!("tmux command failed: {reason}")),
+                                );
+                            }
+                        }
+                    } else {
+                        match request {
+                            Request::Attach => {
+                                attached = true;
+                                dirty = true;
+                            }
+                            Request::List => {
+                                let windows = windows(&data)?;
+                                known = windows
+                                    .iter()
+                                    .flat_map(|w| w.panes.iter().map(|p| p.id))
+                                    .collect();
+                                live.retain(|pane| known.contains(pane));
+                                for pane in windows.iter().flat_map(|w| &w.panes) {
+                                    if !live.contains(&pane.id) && capturing.insert(pane.id) {
+                                        queued.push_back((
+                                            format!(
+                                                "display-message -p -t %{0} \"{SCREEN}\" ; capture-pane -p -e -C -L -t %{0}",
+                                                pane.id,
+                                            ),
+                                            Request::Screen(pane.id),
+                                        ));
+                                    }
+                                }
+                                publish(updates, Update::Windows(windows));
+                            }
+                            Request::Screen(id) => {
+                                pending.push_front(Request::Capture(id, Screen::parse(&data)?))
+                            }
+                            Request::Capture(id, screen) => {
+                                capturing.remove(&id);
+                                if known.contains(&id) {
+                                    publish(updates, Update::Output(id, screen.restore(data)?));
+                                    live.insert(id);
+                                }
+                            }
+                            Request::Guard => pending.push_front(Request::Layout),
+                            Request::Layout if !data.is_empty() => publish(
+                                updates,
+                                Update::Error(
+                                    String::from_utf8_lossy(&data.join(&b'\n')).into_owned(),
+                                ),
+                            ),
+                            Request::Command | Request::Layout => (),
+                        }
+                    }
+                } else if let Some(header) = line.strip_prefix(b"%begin ") {
+                    frame = Some((header.to_vec(), Vec::new()));
+                } else if let Some(output) = line.strip_prefix(b"%output ") {
+                    let (id, bytes) = output
+                        .split_at_checked(
+                            output
+                                .iter()
+                                .position(|&b| b == b' ')
+                                .context("Malformed tmux output")?,
+                        )
+                        .context("Malformed tmux output")?;
+                    let id = prefixed(std::str::from_utf8(id)?, '%')?;
+                    if live.contains(&id) {
+                        publish(updates, Update::Output(id, unescape(&bytes[1..])?));
+                    }
+                } else if line == b"%exit" {
+                    ensure!(attached, "tmux disconnected before attaching");
+                    return Ok(Exit::Closed);
+                } else if let Some(reason) = line.strip_prefix(b"%exit ") {
+                    bail!("tmux disconnected: {}", String::from_utf8_lossy(reason));
+                } else {
+                    let event = line.split(|&b| b == b' ').next().unwrap_or_default();
+                    dirty |= matches!(
+                        event,
+                        b"%sessions-changed"
+                            | b"%session-changed"
+                            | b"%session-window-changed"
+                            | b"%window-add"
+                            | b"%window-renamed"
+                            | b"%window-close"
+                            | b"%unlinked-window-close"
+                            | b"%window-pane-changed"
+                            | b"%layout-change"
+                            | b"%pane-mode-changed"
+                    );
+                }
+            }
+        }
+        if attached
+            && dirty
+            && !pending.iter().any(|r| matches!(r, Request::List))
+            && !queued.iter().any(|(_, r)| matches!(r, Request::List))
+        {
+            queued.push_front((PANES.into(), Request::List));
+            dirty = false;
+        }
+        while attached && pending.len() < MAX_IN_FLIGHT {
+            let Some((command, request)) = queued.pop_front() else {
+                break;
+            };
+            writeln!(stdin, "{command}").context("Cannot send tmux command")?;
+            pending.push_back(request);
+        }
+    }
+    bail!("tmux control connection closed unexpectedly")
+}
+
+fn publish(updates: &async_channel::Sender<Update>, update: Update) {
+    let _ = updates.send_blocking(update);
+}
+
+fn prefixed(value: &str, prefix: char) -> Result<u64> {
+    Ok(value
+        .strip_prefix(prefix)
+        .context("Invalid tmux ID")?
+        .parse()?)
+}
+
+fn unescape(mut bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(bytes.len());
+    while let Some((&byte, rest)) = bytes.split_first() {
+        bytes = rest;
+        if byte == b'\\' {
+            if let Some(rest) = bytes.strip_prefix(b"\\") {
+                decoded.push(b'\\');
+                bytes = rest;
+                continue;
+            }
+            let octal = bytes
+                .first_chunk::<3>()
+                .context("Truncated tmux octal escape")?;
+            ensure!(
+                octal[0] <= b'3' && octal.iter().all(|&b| (b'0'..=b'7').contains(&b)),
+                "Invalid tmux octal escape"
+            );
+            decoded.push((octal[0] - b'0') * 64 + (octal[1] - b'0') * 8 + (octal[2] - b'0'));
+            bytes = &bytes[3..];
+        } else {
+            decoded.push(byte);
+        }
+    }
+    Ok(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    struct Socket(String);
+
+    impl Socket {
+        fn new() -> Self {
+            Self(format!("fterm-test-{}", uuid::Uuid::new_v4().simple()))
+        }
+
+        fn run(&self, args: &[&str]) -> String {
+            let output =
+                with_binary(|binary| command(binary, &self.0).args(args).output()).unwrap();
+            assert!(
+                output.status.success(),
+                "tmux {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            String::from_utf8(output.stdout).unwrap()
+        }
+    }
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            let _ = with_binary(|binary| command(binary, &self.0).arg("kill-server").output());
+        }
+    }
+
+    fn eventually<T>(mut check: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(value) = check() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for tmux");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn until<T>(
+        updates: &async_channel::Receiver<Update>,
+        mut check: impl FnMut(Update) -> Option<T>,
+    ) -> T {
+        eventually(|| {
+            while let Ok(update) = updates.try_recv() {
+                match update {
+                    Update::Error(err) | Update::Disconnected(err) => panic!("{err}"),
+                    other => {
+                        if let Some(result) = check(other) {
+                            return Some(result);
+                        }
+                    }
+                }
+            }
+            None
+        })
+    }
+
+    fn layout_when(
+        updates: &async_channel::Receiver<Update>,
+        check: impl Fn(&[Window]) -> bool,
+    ) -> Vec<Window> {
+        until(updates, |update| match update {
+            Update::Windows(windows) if check(&windows) => Some(windows),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn control_stream_tracks_windows_resizes_and_recovers_running_panes() {
+        if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
+            eprintln!("Skipping real control-mode test: tmux not installed");
+            return;
+        }
+        let socket = Socket::new();
+        let (client, updates) = Client::connect(
+            &socket.0,
+            Some(
+                "stty raw -echo; printf '\\033[31mvisible %s\\n' '\\screen'; od -An -v -tx1 -N 6; exec sleep 120",
+            ),
+        );
+        let commands = client.commands();
+        let original = layout_when(&updates, |windows| windows.len() == 1);
+        let first_window = original[0].id;
+        let first_pane = original[0].focused;
+        let pid = original[0].panes[0].pid;
+        let mut received = Vec::new();
+        until(&updates, |update| match update {
+            Update::Output(id, data) if id == first_pane => {
+                received.extend(data);
+                received
+                    .windows(b"visible \\screen".len())
+                    .any(|window| window == b"visible \\screen")
+                    .then_some(())
+            }
+            _ => None,
+        });
+
+        commands
+            .send(format!("new-window -a -t @{first_window}"))
+            .unwrap();
+        let windows = layout_when(&updates, |windows| windows.len() == 2 && !windows[0].active);
+        let id = windows[1].id;
+        let pane = windows[1].focused;
+        commands
+            .send(format!("refresh-client -C @{id}:100x32"))
+            .unwrap();
+        layout_when(&updates, |windows| windows[1].layout.size == [100, 32]);
+        commands
+            .send(format!("split-window -h -t %{pane}"))
+            .unwrap();
+        let windows = layout_when(&updates, |windows| windows[1].panes.len() == 2);
+        let other = windows[1].focused;
+        assert_ne!(other, pane);
+        socket.run(&["split-window", "-d", "-v", "-t", &format!("%{pane}")]);
+        let windows = layout_when(&updates, |windows| windows[1].panes.len() == 3);
+        let mut new_layout = windows[1].layout.clone();
+        assert!(new_layout.move_divider(&[], 0, Some(0.7)));
+        commands
+            .resize_layout(id, &windows[1].encoded, &new_layout)
+            .unwrap();
+        let resized = layout_when(&updates, |windows| {
+            windows[1].encoded == new_layout.encode()
+        });
+        assert!(
+            resized[1]
+                .panes
+                .iter()
+                .find(|p| p.id == pane)
+                .unwrap()
+                .width
+                > 60
+        );
+        assert!(
+            resized[1]
+                .panes
+                .iter()
+                .find(|p| p.id == other)
+                .unwrap()
+                .width
+                < 40
+        );
+
+        commands.input(first_pane, b"\0\x1b\xe4\xb8\xad\r").unwrap();
+        let mut received = Vec::new();
+        until(&updates, |update| match update {
+            Update::Output(id, data) if id == first_pane => {
+                received.extend(data);
+                received
+                    .windows(b"00 1b e4 b8 ad 0d".len())
+                    .any(|window| window == b"00 1b e4 b8 ad 0d")
+                    .then_some(())
+            }
+            _ => None,
+        });
+
+        drop(client);
+        eventually(|| socket.run(&["list-clients"]).is_empty().then_some(()));
+        let (client, updates) = Client::connect(&socket.0, None);
+        let restored = layout_when(&updates, |windows| windows.len() == 2);
+        assert_eq!(restored[0].panes[0].pid, pid);
+        assert_eq!(restored[1].encoded, resized[1].encoded);
+        until(&updates, |update| match update {
+            Update::Output(id, data) if id == first_pane => {
+                assert!(
+                    data.windows(b"visible \\screen".len())
+                        .any(|window| window == b"visible \\screen")
+                );
+                assert!(
+                    data.windows(b"00 1b e4 b8 ad 0d".len())
+                        .any(|window| window == b"00 1b e4 b8 ad 0d")
+                );
+                Some(())
+            }
+            _ => None,
+        });
+
+        client
+            .commands()
+            .send(format!("kill-pane -t %{other}"))
+            .unwrap();
+        let remaining = layout_when(&updates, |windows| windows[1].panes.len() == 2);
+        assert!(remaining[1].panes.iter().all(|pane| pane.id != other));
+        assert_eq!(remaining[0].panes[0].pid, pid);
+        socket.run(&["kill-session", "-t", "=fterm"]);
+        until(&updates, |update| {
+            matches!(update, Update::Ended).then_some(())
+        });
+    }
+}
+
+fn windows(lines: &[Vec<u8>]) -> Result<Vec<Window>> {
+    let mut windows = Vec::<Window>::new();
+    let mut indices = HashMap::new();
+    for line in lines {
+        let line = std::str::from_utf8(line)?;
+        let (fields, title) = line.split_once('|').context("Missing tmux window name")?;
+        let fields: Vec<_> = fields.split_ascii_whitespace().collect();
+        let [window, active, id, focused, layout, width, height, pid] = fields.as_slice() else {
+            bail!("Incomplete tmux pane record");
+        };
+        let window_id = prefixed(window, '@')?;
+        let id = prefixed(id, '%')?;
+        let i = if let Some(&i) = indices.get(&window_id) {
+            i
+        } else {
+            let i = windows.len();
+            indices.insert(window_id, i);
+            windows.push(Window {
+                id: window_id,
+                active: *active == "1",
+                focused: id,
+                layout: Layout::parse(layout)?,
+                encoded: (*layout).into(),
+                title: title.into(),
+                panes: vec![],
+            });
+            i
+        };
+        let window = &mut windows[i];
+        if *focused == "1" {
+            window.focused = id;
+        }
+        let (width, height) = (width.parse()?, height.parse()?);
+        ensure!(
+            (1..=10_000).contains(&width)
+                && (1..=10_000).contains(&height)
+                && width * height <= 1_000_000,
+            "Unsupported tmux pane dimensions: {width}x{height}"
+        );
+        window.panes.push(Pane {
+            id,
+            width,
+            height,
+            pid: pid.parse()?,
+        });
+    }
+    for window in &windows {
+        let mut ids = HashSet::new();
+        ensure!(
+            window.layout.ids(&mut ids)
+                && ids.contains(&window.focused)
+                && ids
+                    .iter()
+                    .all(|id| window.panes.iter().any(|p| p.id == *id)),
+            "tmux layout and panes disagree for @{}",
+            window.id,
+        );
+    }
+    Ok(windows)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Layout {
+    pub size: [usize; 2],
+    origin: [usize; 2],
+    pub kind: Node,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum Node {
+    Pane(u64),
+    Split { axis: usize, children: Vec<Layout> },
+}
+
+impl Layout {
+    fn parse(text: &str) -> Result<Self> {
+        let (checksum, input) = text
+            .split_once(',')
+            .context("Missing tmux layout checksum")?;
+        ensure!(
+            u16::from_str_radix(checksum, 16)? == Self::checksum(input),
+            "Invalid tmux layout checksum"
+        );
+        let mut rest = input;
+        let node = Self::read(&mut rest, 0)?;
+        ensure!(rest.is_empty(), "Unexpected trailing tmux layout data");
+        Ok(node)
+    }
+
+    fn checksum(input: &str) -> u16 {
+        input.bytes().fold(0u16, |sum, byte| {
+            sum.rotate_right(1).wrapping_add(u16::from(byte))
+        })
+    }
+
+    fn read(input: &mut &str, depth: usize) -> Result<Self> {
+        ensure!(depth < 128, "tmux layout is nested too deeply");
+        fn number(input: &mut &str) -> Result<usize> {
+            let end = input
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(input.len());
+            let (number, rest) = input.split_at(end);
+            *input = rest;
+            Ok(number.parse()?)
+        }
+        fn expect(input: &mut &str, ch: char) -> Result<()> {
+            *input = input
+                .strip_prefix(ch)
+                .with_context(|| format!("Expected {ch} in tmux layout"))?;
+            Ok(())
+        }
+        let width = number(input)?;
+        expect(input, 'x')?;
+        let height = number(input)?;
+        expect(input, ',')?;
+        let x = number(input)?;
+        expect(input, ',')?;
+        let y = number(input)?;
+        let kind = if input.starts_with(',') {
+            expect(input, ',')?;
+            Node::Pane(number(input)?.try_into()?)
+        } else {
+            let (axis, open, close) = if input.starts_with('{') {
+                (0, '{', '}')
+            } else {
+                (1, '[', ']')
+            };
+            expect(input, open)?;
+            let mut children = vec![Self::read(input, depth + 1)?];
+            while input.starts_with(',') {
+                expect(input, ',')?;
+                children.push(Self::read(input, depth + 1)?);
+            }
+            expect(input, close)?;
+            ensure!(children.len() >= 2, "Invalid tmux split");
+            Node::Split { axis, children }
+        };
+        ensure!(width > 0 && height > 0, "Empty tmux layout cell");
+        Ok(Self {
+            size: [width, height],
+            origin: [x, y],
+            kind,
+        })
+    }
+
+    fn ids(&self, ids: &mut HashSet<u64>) -> bool {
+        match &self.kind {
+            Node::Pane(id) => ids.insert(*id),
+            Node::Split { children, .. } => children.iter().all(|child| child.ids(ids)),
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        let mut layout = String::new();
+        self.write(&mut layout);
+        format!("{:04x},{layout}", Self::checksum(&layout))
+    }
+
+    fn write(&self, out: &mut String) {
+        use std::fmt::Write;
+        let [w, h] = self.size;
+        let [x, y] = self.origin;
+        write!(out, "{w}x{h},{x},{y}").unwrap();
+        match &self.kind {
+            Node::Pane(id) => write!(out, ",{id}").unwrap(),
+            Node::Split { axis, children } => {
+                let (open, close) = if *axis == 0 { ('{', '}') } else { ('[', ']') };
+                out.push(open);
+                for (i, child) in children.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    child.write(out);
+                }
+                out.push(close);
+            }
+        }
+    }
+
+    fn minimum(&self, axis: usize) -> usize {
+        match &self.kind {
+            Node::Pane(_) => 1,
+            Node::Split {
+                axis: direction,
+                children,
+            } if *direction == axis => {
+                children
+                    .iter()
+                    .map(|child| child.minimum(axis))
+                    .sum::<usize>()
+                    + children.len()
+                    - 1
+            }
+            Node::Split { children, .. } => children
+                .iter()
+                .map(|child| child.minimum(axis))
+                .max()
+                .unwrap_or(1),
+        }
+    }
+
+    fn resize(&mut self, axis: usize, length: usize) {
+        let old = self.size[axis];
+        self.size[axis] = length;
+        if let Node::Split {
+            axis: direction,
+            children,
+        } = &mut self.kind
+        {
+            if *direction != axis {
+                for child in children {
+                    child.resize(axis, length);
+                }
+            } else if length >= old {
+                if let Some(last) = children.last_mut() {
+                    last.resize(axis, last.size[axis] + length - old);
+                }
+            } else {
+                let mut excess = old - length;
+                for child in children.iter_mut().rev() {
+                    let shrink = excess.min(child.size[axis].saturating_sub(child.minimum(axis)));
+                    child.resize(axis, child.size[axis] - shrink);
+                    excess -= shrink;
+                }
+            }
+        }
+    }
+
+    fn position(&mut self, origin: [usize; 2]) {
+        self.origin = origin;
+        if let Node::Split { axis, children } = &mut self.kind {
+            let mut next = origin;
+            for child in children {
+                child.position(next);
+                next[*axis] += child.size[*axis] + 1;
+            }
+        }
+    }
+
+    pub fn move_divider(&mut self, path: &[usize], index: usize, fraction: Option<f32>) -> bool {
+        let Node::Split { axis, children } = &mut self.kind else {
+            return false;
+        };
+        let axis = *axis;
+        if let Some((&first, rest)) = path.split_first() {
+            return children
+                .get_mut(first)
+                .is_some_and(|child| child.move_divider(rest, index, fraction));
+        }
+        if let Some(fraction) = fraction {
+            let (left, right) = children.split_at_mut(index + 1);
+            let (a, b) = (&mut left[index], &mut right[0]);
+            let total = a.size[axis] + b.size[axis];
+            let length = ((total as f32 * fraction).round() as usize)
+                .clamp(a.minimum(axis), total - b.minimum(axis));
+            if length == a.size[axis] {
+                return false;
+            }
+            a.resize(axis, length);
+            b.resize(axis, total - length);
+        } else {
+            let mut available = self.size[axis] + 1 - children.len();
+            for i in 0..children.len() {
+                let minimum_rest: usize = children[i + 1..]
+                    .iter()
+                    .map(|child| child.minimum(axis))
+                    .sum();
+                let length = (available / (children.len() - i))
+                    .clamp(children[i].minimum(axis), available - minimum_rest);
+                children[i].resize(axis, length);
+                available -= length;
+            }
+        }
+        self.position(self.origin);
+        true
+    }
+}

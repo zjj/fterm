@@ -109,6 +109,64 @@ fn split_images_match_physical_pixels_without_resampling() {
     }
 }
 
+pub(super) struct TmuxViewport {
+    pub child: Box<dyn Element>,
+    pub commands: crate::tmux::Commands,
+    pub window: u64,
+    pub cell: [u16; 2],
+    pub last_size: Rc<Cell<Option<(u64, [usize; 2])>>>,
+}
+
+impl Element for TmuxViewport {
+    fn layout(
+        &mut self,
+        constraint: SizeConstraint,
+        ctx: &mut LayoutContext,
+        app: &AppContext,
+    ) -> Vector2F {
+        let size = self.child.layout(constraint, ctx, app);
+        let [width, height] = self.cell.map(f32::from);
+        let [columns, rows] = [(size.x() / width) as usize, (size.y() / height) as usize];
+        if columns >= 2
+            && rows > 0
+            && self.last_size.replace(Some((self.window, [columns, rows])))
+                != Some((self.window, [columns, rows]))
+            && let Err(err) = self.commands.send(format!(
+                "refresh-client -C @{}:{columns}x{rows}",
+                self.window
+            ))
+        {
+            eprintln!("Cannot resize tmux workspace: {err}");
+        }
+        size
+    }
+
+    fn after_layout(&mut self, ctx: &mut AfterLayoutContext, app: &AppContext) {
+        self.child.after_layout(ctx, app);
+    }
+
+    fn paint(&mut self, origin: Vector2F, ctx: &mut PaintContext, app: &AppContext) {
+        self.child.paint(origin, ctx, app);
+    }
+
+    fn dispatch_event(
+        &mut self,
+        event: &DispatchedEvent,
+        ctx: &mut EventContext,
+        app: &AppContext,
+    ) -> bool {
+        self.child.dispatch_event(event, ctx, app)
+    }
+
+    fn size(&self) -> Option<Vector2F> {
+        self.child.size()
+    }
+
+    fn origin(&self) -> Option<Point> {
+        self.child.origin()
+    }
+}
+
 pub struct Grid {
     prefs: crate::Preferences,
     theme: crate::Colors,

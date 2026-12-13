@@ -1,4 +1,4 @@
-use crate::{Action, Tab, Workspace, grid::Grid};
+use crate::{Action, Tab, Workspace, grid::Grid, tmux};
 use pathfinder_geometry::vector::Vector2F;
 use std::eprintln as report_error;
 use warpui::{EntityId, ViewContext, elements::*, platform::Cursor};
@@ -104,6 +104,78 @@ impl Tab {
 }
 
 impl PaneNode {
+    pub(super) fn from_tmux(layout: &tmux::Layout) -> Self {
+        match &layout.kind {
+            tmux::Node::Pane(id) => Self::Leaf(*id),
+            tmux::Node::Split { axis, children } => Self::Branch(PaneBranch {
+                axis: if *axis == 0 {
+                    SplitDirection::Horizontal
+                } else {
+                    SplitDirection::Vertical
+                },
+                dividers: (1..children.len()).map(|_| Divider::new()).collect(),
+                nodes: children
+                    .iter()
+                    .map(|child| (PaneFlex(child.size[*axis] as f32), Self::from_tmux(child)))
+                    .collect(),
+            }),
+        }
+    }
+
+    pub(super) fn update_tmux(&mut self, layout: &tmux::Layout) {
+        match (self, &layout.kind) {
+            (Self::Leaf(current), tmux::Node::Pane(id)) => *current = *id,
+            (Self::Branch(branch), tmux::Node::Split { axis, children })
+                if branch.nodes.len() == children.len()
+                    && (branch.axis == SplitDirection::Horizontal) == (*axis == 0) =>
+            {
+                for ((weight, node), child) in branch.nodes.iter_mut().zip(children) {
+                    weight.0 = child.size[*axis] as f32;
+                    node.update_tmux(child);
+                }
+            }
+            (current, _) => *current = Self::from_tmux(layout),
+        }
+    }
+
+    pub(super) fn tmux_divider(
+        &self,
+        divider: EntityId,
+        position: Option<Vector2F>,
+        cell: [u16; 2],
+        ctx: &ViewContext<Workspace>,
+        path: &mut Vec<usize>,
+    ) -> Option<(usize, Option<f32>)> {
+        let Self::Branch(branch) = self else {
+            return None;
+        };
+        if let Some(i) = branch.dividers.iter().position(|d| d.id == divider) {
+            return match position {
+                None => Some((i, None)),
+                Some(position) => {
+                    let start = ctx.element_position_by_id(branch.nodes[i].1.key())?;
+                    let end = ctx.element_position_by_id(branch.nodes[i + 1].1.key())?;
+                    let horizontal = branch.axis == SplitDirection::Horizontal;
+                    let along = |v: Vector2F| if horizontal { v.x() } else { v.y() };
+                    let size = along(start.size() + end.size());
+                    let gutter = f32::from(cell[usize::from(!horizontal)]);
+                    (size > 0.).then(|| {
+                        let fraction = (along(position - start.origin()) - gutter / 2.) / size;
+                        (i, Some(fraction.clamp(0., 1.)))
+                    })
+                }
+            };
+        }
+        for (i, (_, child)) in branch.nodes.iter().enumerate() {
+            path.push(i);
+            if let Some(found) = child.tmux_divider(divider, position, cell, ctx, path) {
+                return Some(found);
+            }
+            path.pop();
+        }
+        None
+    }
+
     fn neighbor(&self, id: PaneId) -> Option<PaneId> {
         let Self::Branch(branch) = self else {
             return None;
@@ -157,7 +229,7 @@ impl PaneNode {
                     },
                 );
                 let grid = Clipped::new(grid.finish()).finish();
-                if tab.panes.len() == 1 {
+                if workspace.tmux.is_some() || tab.panes.len() == 1 {
                     grid
                 } else {
                     let border = if focused {
@@ -172,6 +244,13 @@ impl PaneNode {
                 }
             }
             Self::Branch(branch) => {
+                let divider = if workspace.tmux.is_some() {
+                    f32::from(
+                        workspace.prefs.cell[usize::from(branch.axis == SplitDirection::Vertical)],
+                    )
+                } else {
+                    DIVIDER
+                };
                 let mut flex = match branch.axis {
                     SplitDirection::Horizontal => Flex::row(),
                     SplitDirection::Vertical => Flex::column(),
@@ -179,9 +258,11 @@ impl PaneNode {
                 .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
                 for (i, (weight, child)) in branch.nodes.iter().enumerate() {
                     if i > 0 {
-                        flex.add_child(
-                            branch.dividers[i - 1].render(branch.axis, workspace.colors),
-                        );
+                        flex.add_child(branch.dividers[i - 1].render(
+                            branch.axis,
+                            divider,
+                            workspace.colors,
+                        ));
                     }
                     flex.add_child(Expanded::new(weight.0, child.render(tab, workspace)).finish());
                 }
@@ -241,7 +322,12 @@ impl PaneNode {
 
 const DIVIDER: f32 = 7.;
 impl Divider {
-    fn render(&self, direction: SplitDirection, colors: crate::Colors) -> Box<dyn Element> {
+    fn render(
+        &self,
+        direction: SplitDirection,
+        width: f32,
+        colors: crate::Colors,
+    ) -> Box<dyn Element> {
         let id = self.id;
         let mouse = self.mouse_state.clone();
         let horizontal = direction == SplitDirection::Horizontal;
@@ -255,11 +341,11 @@ impl Divider {
                 ConstrainedBox::new(Rect::new().with_background(Fill::Solid(color)).finish());
             if horizontal {
                 Container::new(line.with_width(1.).finish())
-                    .with_horizontal_padding((DIVIDER - 1.) / 2.)
+                    .with_horizontal_padding((width - 1.) / 2.)
                     .finish()
             } else {
                 Container::new(line.with_height(1.).finish())
-                    .with_vertical_padding((DIVIDER - 1.) / 2.)
+                    .with_vertical_padding((width - 1.) / 2.)
                     .finish()
             }
         })

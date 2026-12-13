@@ -11,6 +11,7 @@ mod sidebar;
 #[path = "../vendor/warp/app/src/workspace/tab_group.rs"]
 mod tab_group;
 mod terminal;
+mod tmux;
 
 mod tab {
     pub type SelectedTabColor = Option<warpui::color::ColorU>;
@@ -24,7 +25,7 @@ use pathfinder_geometry::{
 };
 use settings::{Colors, Preferences, SettingsPanel, Store};
 use sidebar::{Field, Menu, Panel};
-use std::{borrow::Cow, cell::Cell, path::PathBuf, rc::Rc};
+use std::{borrow::Cow, cell::Cell, collections::HashMap, path::PathBuf, rc::Rc};
 use tab_group::{TabGroup, TabGroupId};
 use terminal::{GridSize, Pointer, Session};
 use unicode_segmentation::UnicodeSegmentation;
@@ -167,6 +168,8 @@ impl Pane {
 struct Tab {
     id: u64,
     root: PaneNode,
+    tmux_layout: Option<(tmux::Layout, String)>,
+    tmux_title: Option<String>,
     panes: Vec<Pane>,
     focused: u64,
     name: Option<String>,
@@ -186,7 +189,10 @@ impl Tab {
         self.pane(self.focused)
     }
     fn title(&self) -> &str {
-        self.name.as_ref().unwrap_or(&self.focused().title)
+        self.name
+            .as_deref()
+            .or(self.tmux_title.as_deref())
+            .unwrap_or(&self.focused().title)
     }
 }
 
@@ -198,6 +204,7 @@ struct Group {
 
 struct Workspace {
     persistent: bool,
+    tmux: Option<TmuxWorkspace>,
     find: Option<terminal::Find>,
     prefs: Preferences,
     settings: SettingsPanel,
@@ -221,8 +228,18 @@ struct Workspace {
     hold: bool,
 }
 
+struct TmuxWorkspace {
+    client: tmux::Client,
+    viewport: Rc<Cell<Option<(u64, [usize; 2])>>>,
+    drag: Option<Vector2F>,
+}
+
 pub fn open(ctx: &mut AppContext, shell: Option<tty::Shell>, hold: bool) {
-    open_window(ctx, shell, hold, None);
+    open_window(ctx, shell, hold, None, false);
+}
+
+fn open_tmux(ctx: &mut AppContext) {
+    open_window(ctx, None, false, None, true);
 }
 
 pub use workspace::{reopen, save as save_workspace};
@@ -242,11 +259,12 @@ fn open_window(
     shell: Option<tty::Shell>,
     hold: bool,
     saved: Option<workspace::Window>,
+    use_tmux: bool,
 ) -> warpui::WindowId {
     ensure_settings(ctx);
     let [width, height] = Store::as_ref(ctx).prefs.window_size;
     let options = AddWindowOptions {
-        title: Some("fterm".into()),
+        title: Some(if use_tmux { "fterm — tmux" } else { "fterm" }.into()),
         window_bounds: WindowBounds::ExactSize(vec2f(width.into(), height.into())),
         ..Default::default()
     };
@@ -292,7 +310,8 @@ fn open_window(
             },
         );
         let mut workspace = Workspace {
-            persistent: shell.is_none(),
+            persistent: !use_tmux && shell.is_none(),
+            tmux: None,
             find: None,
             colors: prefs.theme.colors(),
             prefs,
@@ -317,7 +336,19 @@ fn open_window(
             error: None,
             hold,
         };
-        if let Some(saved) = saved {
+        if use_tmux {
+            let (client, updates) = tmux::Client::start();
+            workspace.tmux = Some(TmuxWorkspace {
+                client,
+                viewport: Default::default(),
+                drag: None,
+            });
+            ctx.spawn_stream_local(
+                updates,
+                |view: &mut Workspace, update, ctx| view.on_tmux(update, ctx),
+                |_, _| {},
+            );
+        } else if let Some(saved) = saved {
             if let Err(err) = workspace.restore(saved) {
                 workspace.tabs.clear();
                 workspace.groups.clear();
@@ -340,6 +371,153 @@ fn open_window(
 }
 
 impl Workspace {
+    fn tmux_command(&mut self, command: String) -> bool {
+        let Some(tmux) = &self.tmux else { return false };
+        match tmux.client.commands().send(command) {
+            Ok(()) => {
+                self.error = None;
+                true
+            }
+            Err(err) => {
+                self.error = Some(format!("Cannot control tmux: {err}"));
+                false
+            }
+        }
+    }
+
+    fn on_tmux(&mut self, update: tmux::Update, ctx: &mut ViewContext<Self>) {
+        match update {
+            tmux::Update::Windows(windows) => self.sync_tmux(windows),
+            tmux::Update::Output(id, bytes) => {
+                if let Some(i) = self.owner(id) {
+                    self.tabs[i].pane(id).session.tmux_output(&bytes);
+                    self.on_event(id, Event::Wakeup, ctx);
+                }
+                return;
+            }
+            tmux::Update::Error(error) | tmux::Update::Disconnected(error) => {
+                self.error = Some(error);
+            }
+            tmux::Update::Ended => {
+                self.tabs.clear();
+                if ctx.window_ids().count() == 1 {
+                    ctx.terminate_app(TerminationMode::Cancellable, None);
+                } else {
+                    ctx.close_window();
+                }
+                return;
+            }
+        }
+        ctx.notify();
+    }
+
+    fn sync_tmux(&mut self, windows: Vec<tmux::Window>) {
+        let Some(tmux) = &self.tmux else { return };
+        let commands = tmux.client.commands();
+        let previous = self.current_pane().map(|pane| pane.id);
+        let mut panes: HashMap<_, _> = self
+            .tabs
+            .iter_mut()
+            .flat_map(|tab| tab.panes.drain(..).map(|pane| (pane.id, pane)))
+            .collect();
+        self.tabs
+            .retain(|tab| windows.iter().any(|window| window.id == tab.id));
+        let active = windows
+            .iter()
+            .find(|window| window.active)
+            .or_else(|| windows.first())
+            .map(|w| w.id);
+        let mut preceding = None;
+        for window in windows {
+            let window_panes = window
+                .panes
+                .iter()
+                .map(|info| {
+                    if let Some(pane) = panes.remove(&info.id) {
+                        pane.session.tmux_resize(info.width, info.height);
+                        pane
+                    } else {
+                        let session =
+                            Session::tmux(info, self.tx.clone(), self.prefs.cell, commands.clone());
+                        Pane {
+                            zoom: None,
+                            zoom_remainder: 0.,
+                            explicit_command: false,
+                            id: info.id,
+                            title: "Terminal".into(),
+                            directory: session.directory(),
+                            session: Rc::new(session),
+                            branch: None,
+                            branch_check: None,
+                            mouse: Default::default(),
+                        }
+                    }
+                })
+                .collect();
+            if let Some(i) = self.index(window.id) {
+                let tab = &mut self.tabs[i];
+                tab.root.update_tmux(&window.layout);
+                tab.tmux_layout = Some((window.layout, window.encoded));
+                tab.tmux_title = Some(window.title);
+                tab.focused = window.focused;
+                tab.panes = window_panes;
+            } else {
+                let i = preceding.and_then(|id| self.index(id)).map_or(0, |i| i + 1);
+                self.tabs.insert(
+                    i,
+                    Tab {
+                        id: window.id,
+                        root: PaneNode::from_tmux(&window.layout),
+                        tmux_layout: Some((window.layout, window.encoded)),
+                        tmux_title: Some(window.title),
+                        panes: window_panes,
+                        focused: window.focused,
+                        name: None,
+                        group: None,
+                        mouse: Default::default(),
+                        drag: Default::default(),
+                    },
+                );
+            }
+            preceding = Some(window.id);
+        }
+        self.prune();
+        if let Some(id) = active
+            && (self.active != id || self.current_pane().map(|pane| pane.id) != previous)
+        {
+            self.select(id);
+        }
+    }
+
+    fn resize_tmux_divider(
+        &mut self,
+        divider: warpui::EntityId,
+        position: Option<Vector2F>,
+        ctx: &ViewContext<Self>,
+    ) {
+        let (Some(tmux), Some(tab)) = (&self.tmux, self.current()) else {
+            return;
+        };
+        let Some((layout, encoded)) = &tab.tmux_layout else {
+            return;
+        };
+        let mut path = Vec::new();
+        if let Some((index, fraction)) =
+            tab.root
+                .tmux_divider(divider, position, self.prefs.cell, ctx, &mut path)
+        {
+            let mut layout = layout.clone();
+            if layout.move_divider(&path, index, fraction)
+                && let Err(err) = tmux
+                    .client
+                    .commands()
+                    .resize_layout(tab.id, encoded, &layout)
+            {
+                self.error = Some(format!("Cannot resize tmux panes: {err}"));
+            }
+        }
+    }
+
     fn index(&self, id: u64) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == id)
     }
@@ -372,6 +550,22 @@ impl Workspace {
         self.panel.cancel();
         self.marked.clear();
         self.panel.reveal(id);
+    }
+
+    fn choose_tab(&mut self, id: u64) {
+        if self.index(id).is_some()
+            && (self.tmux.is_none() || self.tmux_command(format!("select-window -t @{id}")))
+        {
+            self.select(id);
+        }
+    }
+
+    fn focus_pane(&mut self, index: usize, id: u64) -> bool {
+        if self.tmux.is_some() && !self.tmux_command(format!("select-pane -t %{id}")) {
+            return false;
+        }
+        self.tabs[index].focused = id;
+        true
     }
     fn start_pane(&mut self, shell: Option<tty::Shell>) -> Option<Pane> {
         let working_directory = self
@@ -435,6 +629,15 @@ impl Workspace {
         })
     }
     fn add(&mut self, shell: Option<tty::Shell>) {
+        if self.tmux.is_some() {
+            if let Some(tab) = self.current() {
+                self.tmux_command(format!(
+                    "new-window -a -t @{} -c '#{{pane_current_path}}'",
+                    tab.id
+                ));
+            }
+            return;
+        }
         let Some(pane) = self.start_pane(shell) else {
             return;
         };
@@ -446,6 +649,8 @@ impl Workspace {
             Tab {
                 id,
                 root: PaneNode::Leaf(id),
+                tmux_layout: None,
+                tmux_title: None,
                 focused: id,
                 panes: vec![pane],
                 name: None,
@@ -461,6 +666,22 @@ impl Workspace {
             return;
         };
         self.panel.cancel();
+        if self.tmux.is_some() {
+            let axis = match direction {
+                Direction::Left | Direction::Right => "-h",
+                Direction::Up | Direction::Down => "-v",
+            };
+            let before = if matches!(direction, Direction::Left | Direction::Up) {
+                " -b"
+            } else {
+                ""
+            };
+            self.tmux_command(format!(
+                "split-window {axis}{before} -t %{} -c '#{{pane_current_path}}'",
+                self.tabs[i].focused
+            ));
+            return;
+        }
         let Some(pane) = self.start_pane(None) else {
             return;
         };
@@ -526,7 +747,7 @@ impl Workspace {
         tab.group = group;
         self.tabs.insert(at - usize::from(from < at), tab);
         self.prune();
-        self.select(id);
+        self.choose_tab(id);
     }
     fn on_event(&mut self, id: u64, event: Event, ctx: &mut ViewContext<Self>) {
         let Some(i) = self.owner(id) else { return };
@@ -558,9 +779,12 @@ impl Workspace {
             }
             Event::Title(title) => tab.title = title,
             Event::ResetTitle => tab.title = "Terminal".into(),
-            Event::PtyWrite(text) => tab.session.write(text),
-            Event::ColorRequest(n, fmt) => tab.session.write(fmt(grid::palette(self.colors, n))),
-            Event::TextAreaSizeRequest(fmt) => {
+            // tmux answers application terminal queries itself.
+            Event::PtyWrite(text) if !tab.session.is_tmux() => tab.session.write(text),
+            Event::ColorRequest(n, fmt) if !tab.session.is_tmux() => {
+                tab.session.write(fmt(grid::palette(self.colors, n)))
+            }
+            Event::TextAreaSizeRequest(fmt) if !tab.session.is_tmux() => {
                 tab.session.write(fmt(tab.session.size.get().window()))
             }
             Event::Exit if self.hold && id == 1 => tab.title = "Exited".into(),
@@ -706,7 +930,7 @@ impl Workspace {
                             _ => return,
                         },
                     };
-                    self.select(self.tabs[index].id);
+                    self.choose_tab(self.tabs[index].id);
                 }
                 _ => (),
             }
@@ -764,7 +988,20 @@ impl View for Workspace {
             );
         }
         if let Some(t) = self.current() {
-            right.add_child(Expanded::new(1., t.root.render(t, self)).finish());
+            let root = t.root.render(t, self);
+            let root = if let Some(tmux) = &self.tmux {
+                grid::TmuxViewport {
+                    child: root,
+                    commands: tmux.client.commands(),
+                    window: t.id,
+                    cell: self.prefs.cell,
+                    last_size: tmux.viewport.clone(),
+                }
+                .finish()
+            } else {
+                root
+            };
+            right.add_child(Expanded::new(1., root).finish());
         }
         row.add_child(
             Expanded::new(
@@ -847,26 +1084,38 @@ impl TypedActionView for Workspace {
             }
             Action::Split(direction) => self.split(direction),
             Action::Focus(id) => {
-                if let Some(i) = self.owner(id) {
-                    self.tabs[i].focused = id;
-                    self.select(self.tabs[i].id);
+                if let Some(i) = self.owner(id)
+                    && self.focus_pane(i, id)
+                {
+                    self.choose_tab(self.tabs[i].id);
                 }
             }
             Action::ClosePane(id) => self.request_close(workspace::Close::Pane(id), ctx),
             Action::Divider(id, reset) => {
                 self.grid_pressed = None;
                 self.resizing = (!reset).then_some(id);
-                if reset && let Some(i) = self.index(self.active) {
+                if let Some(tmux) = &mut self.tmux {
+                    tmux.drag = None;
+                    if reset {
+                        self.resize_tmux_divider(id, None, ctx);
+                    }
+                } else if reset && let Some(i) = self.index(self.active) {
                     self.tabs[i].root.resize(id, None, ctx);
                 }
             }
             Action::Resize(position) => {
-                if self.resizing.is_none() {
-                    return;
-                }
-                if let (Some(id), Some(pos), Some(i)) =
-                    (self.resizing, position, self.index(self.active))
-                {
+                let Some(id) = self.resizing else { return };
+                if let Some(tmux) = &mut self.tmux {
+                    if let Some(pos) = position {
+                        tmux.drag = Some(pos);
+                        return;
+                    }
+                    let pos = tmux.drag.take();
+                    self.resizing = None;
+                    if pos.is_some() {
+                        self.resize_tmux_divider(id, pos, ctx);
+                    }
+                } else if let (Some(pos), Some(i)) = (position, self.index(self.active)) {
                     self.tabs[i].root.resize(id, Some(pos), ctx);
                 } else {
                     self.resizing = None;
@@ -874,6 +1123,9 @@ impl TypedActionView for Workspace {
             }
             Action::ZoomPane(id, delta, precise) => {
                 if self.panel.menu.is_some() {
+                    return;
+                }
+                if self.tmux.is_some() {
                     return;
                 }
                 let Some(i) = self.index(self.active) else {
@@ -910,7 +1162,7 @@ impl TypedActionView for Workspace {
                     self.resizing = None;
                     if self.tabs[i].focused != id {
                         self.marked.clear();
-                        self.tabs[i].focused = id;
+                        self.focus_pane(i, id);
                     }
                 }
                 let t = self.tabs[i].pane(id);
@@ -974,9 +1226,11 @@ pub fn run() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let mut hold = false;
     let mut shell = None;
+    let mut use_tmux = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--hold" => hold = true,
+            "--tmux" => use_tmux = true,
             "--version" => {
                 println!(
                     "fterm {} (WarpUI Metal + Alacritty OpenGL)",
@@ -995,8 +1249,14 @@ pub fn run() -> anyhow::Result<()> {
             _ => anyhow::bail!("Unsupported argument: {arg}"),
         }
     }
+    anyhow::ensure!(
+        !use_tmux || (!hold && shell.is_none()),
+        "--tmux cannot be combined with -e or --hold"
+    );
     app_builder().run(move |ctx| {
-        if shell.is_some() {
+        if use_tmux {
+            open_tmux(ctx);
+        } else if shell.is_some() {
             open(ctx, shell, hold);
         } else {
             workspace::reopen(ctx, hold);

@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::search::RegexSearch;
-use alacritty_terminal::{Term, tty};
+use alacritty_terminal::{Term, tty, vte::ansi};
 use async_channel::Sender;
 use warpui::keymap::Keystroke;
 
@@ -59,12 +59,35 @@ impl EventListener for Proxy {
 pub struct Session {
     pub grid: Arc<FairMutex<Term<Proxy>>>,
     pub size: Cell<GridSize>,
-    sender: EventLoopSender,
-    pid: i32,
-    master: RawFd,
+    backend: Backend,
+}
+
+enum Backend {
+    Local {
+        sender: EventLoopSender,
+        pid: i32,
+        master: RawFd,
+    },
+    Tmux {
+        id: u64,
+        pid: i32,
+        commands: crate::tmux::Commands,
+        parser: RefCell<ansi::Processor>,
+    },
 }
 
 impl Session {
+    fn new_grid(proxy: Proxy, size: GridSize) -> Arc<FairMutex<Term<Proxy>>> {
+        Arc::new(FairMutex::new(Term::new(
+            alacritty_terminal::term::Config {
+                kitty_keyboard: true,
+                ..Default::default()
+            },
+            &size,
+            proxy,
+        )))
+    }
+
     pub fn start(
         id: u64,
         tx: Sender<(u64, Event)>,
@@ -72,14 +95,7 @@ impl Session {
         options: tty::Options,
     ) -> anyhow::Result<Self> {
         let proxy = Proxy { id, tx };
-        let grid = Arc::new(FairMutex::new(Term::new(
-            alacritty_terminal::term::Config {
-                kitty_keyboard: true,
-                ..Default::default()
-            },
-            &size,
-            proxy.clone(),
-        )));
+        let grid = Self::new_grid(proxy.clone(), size);
         let pty = tty::new(&options, size.window(), id)?;
         let pid = pty.child().id() as i32;
         let master = pty.file().as_raw_fd();
@@ -89,21 +105,70 @@ impl Session {
         Ok(Self {
             grid,
             size: Cell::new(size),
-            sender,
-            pid,
-            master,
+            backend: Backend::Local {
+                sender,
+                pid,
+                master,
+            },
         })
+    }
+
+    pub(super) fn tmux(
+        pane: &crate::tmux::Pane,
+        tx: Sender<(u64, Event)>,
+        cell: [u16; 2],
+        commands: crate::tmux::Commands,
+    ) -> Self {
+        let proxy = Proxy { id: pane.id, tx };
+        let size = GridSize(pane.width, pane.height, cell);
+        Self {
+            grid: Self::new_grid(proxy, size),
+            size: Cell::new(size),
+            backend: Backend::Tmux {
+                id: pane.id,
+                pid: pane.pid,
+                commands,
+                parser: RefCell::new(ansi::Processor::new()),
+            },
+        }
+    }
+
+    pub fn is_tmux(&self) -> bool {
+        matches!(self.backend, Backend::Tmux { .. })
+    }
+
+    pub(super) fn tmux_output(&self, bytes: &[u8]) {
+        if let Backend::Tmux { parser, .. } = &self.backend {
+            parser.borrow_mut().advance(&mut *self.grid.lock(), bytes);
+        }
+    }
+
+    pub(super) fn tmux_resize(&self, width: usize, height: usize) {
+        let size = GridSize(width, height, self.size.get().2);
+        if self.size.replace(size) != size {
+            self.grid.lock().resize(size);
+        }
     }
 
     pub fn directory(&self) -> Option<PathBuf> {
         // The login wrapper may be the child while the shell owns the terminal.
-        let foreground = unsafe { libc::tcgetpgrp(self.master) };
-        proc::cwd(if foreground > 0 { foreground } else { self.pid }).ok()
+        let pid = match self.backend {
+            Backend::Local { pid, master, .. } => {
+                let foreground = unsafe { libc::tcgetpgrp(master) };
+                if foreground > 0 { foreground } else { pid }
+            }
+            Backend::Tmux { pid, .. } => pid,
+        };
+        proc::cwd(pid).ok()
     }
 
     pub fn busy(&self) -> bool {
+        let Backend::Local { pid, master, .. } = self.backend else {
+            // Without the master PTY, the foreground process group is unknown.
+            return true;
+        };
         // The default macOS PTY launches login, whose child is the interactive shell.
-        let foreground = unsafe { libc::tcgetpgrp(self.master) };
+        let foreground = unsafe { libc::tcgetpgrp(master) };
         if foreground <= 0 {
             return true;
         }
@@ -129,15 +194,24 @@ impl Session {
             };
             (n, children[0])
         };
-        if foreground != self.pid && child(self.pid) != (1, foreground) {
+        if foreground != pid && child(pid) != (1, foreground) {
             return true;
         }
         child(foreground).0 != 0
     }
 
-    fn send(&self, msg: Msg) {
-        if let Err(err) = self.sender.send(msg) {
-            eprintln!("PTY {}: {err:?}", self.pid);
+    fn write_bytes(&self, bytes: Vec<u8>) {
+        match &self.backend {
+            Backend::Local { sender, pid, .. } => {
+                if let Err(err) = sender.send(Msg::Input(bytes.into())) {
+                    eprintln!("PTY {pid}: {err:?}");
+                }
+            }
+            Backend::Tmux { id, commands, .. } => {
+                if let Err(err) = commands.input(*id, &bytes) {
+                    eprintln!("Cannot send input to tmux pane %{id}: {err}");
+                }
+            }
         }
     }
 }
@@ -185,14 +259,24 @@ impl Find {
 }
 impl Session {
     pub fn resize(&self, size: GridSize) {
-        if self.size.replace(size) != size {
-            self.grid.lock().resize(size);
-            self.send(Msg::Resize(size.window()));
+        match &self.backend {
+            Backend::Local { sender, pid, .. } => {
+                if self.size.replace(size) != size {
+                    self.grid.lock().resize(size);
+                    if let Err(err) = sender.send(Msg::Resize(size.window())) {
+                        eprintln!("PTY {pid}: {err:?}");
+                    }
+                }
+            }
+            Backend::Tmux { .. } => {
+                let GridSize(columns, lines, _) = self.size.get();
+                self.size.set(GridSize(columns, lines, size.2));
+            }
         }
     }
 
     pub fn write(&self, text: String) {
-        self.send(Msg::Input(text.into_bytes().into()));
+        self.write_bytes(text.into_bytes());
     }
 
     pub fn input(&self, text: String) {
@@ -292,7 +376,7 @@ impl Session {
                 report('m');
             }
             if !bytes.is_empty() {
-                self.send(Msg::Input(bytes.into()));
+                self.write_bytes(bytes);
             }
             return None;
         }
@@ -346,7 +430,9 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         // A naturally exited shell has already closed its receiver.
-        let _ = self.sender.send(Msg::Shutdown);
+        if let Backend::Local { sender, .. } = &self.backend {
+            let _ = sender.send(Msg::Shutdown);
+        }
     }
 }
 

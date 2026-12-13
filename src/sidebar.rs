@@ -215,7 +215,7 @@ impl Workspace {
         if let Some((Target::End, _)) = self.panel.edit {
             let first = self.tabs.iter().find(|t| self.matches(t)).map(|t| t.id);
             if let Some(id) = first {
-                self.select(id);
+                self.choose_tab(id);
             }
             return;
         }
@@ -239,7 +239,7 @@ impl Workspace {
     pub fn panel_action(&mut self, action: &Action) {
         self.panel.cancel();
         match *action {
-            Action::Click(Target::Tab(id)) => self.select(id),
+            Action::Click(Target::Tab(id)) => self.choose_tab(id),
             Action::Click(Target::Group(id)) => {
                 if let Some(g) = self.group_mut(id) {
                     g.collapsed = !g.collapsed;
@@ -348,8 +348,19 @@ impl Workspace {
             icon(self.colors, "gear.svg", 16.),
             Action::Settings,
         );
-        let row = Flex::row()
-            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+        let mut row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center);
+        if self.tmux.is_some() {
+            row.add_child(
+                Container::new(
+                    Text::new_inline("tmux", self.ui, 12.)
+                        .with_color(self.colors.muted)
+                        .finish(),
+                )
+                .with_padding_left(18.)
+                .finish(),
+            );
+        }
+        let row = row
             .with_child(Expanded::new(1., Rect::new().finish()).finish())
             .with_child(
                 SavePosition::new(gear, "preferences")
@@ -889,6 +900,11 @@ impl Workspace {
             let mut title = t
                 .name
                 .clone()
+                .or_else(|| {
+                    (primary == Field::Command)
+                        .then(|| t.tmux_title.clone())
+                        .flatten()
+                })
                 .or_else(|| pane.field(primary))
                 .unwrap_or_default();
             if t.panes.len() > 1 {
