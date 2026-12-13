@@ -60,6 +60,8 @@ make
 ./target/debug/fterm
 ```
 
+Linux Wayland 下，可用 `./target/debug/fterm --borderless` 启动，不显示原生标题栏，也不进入全屏。同一次启动打开的所有窗口均生效；合成器绘制的边框和焦点高亮仍由合成器配置。
+
 | 命令 | 用途 |
 | --- | --- |
 | `make test` | 运行库测试 |

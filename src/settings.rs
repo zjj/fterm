@@ -443,6 +443,8 @@ pub(super) fn save_json(value: &impl Serialize, path: &Path) -> Result<()> {
 
 pub struct Store {
     pub(super) path: PathBuf,
+    #[cfg(target_os = "linux")]
+    pub(super) borderless: bool,
     pub prefs: Preferences,
     pub error: Option<String>,
     pub font_warning: Option<String>,
@@ -489,6 +491,8 @@ pub fn install(ctx: &mut AppContext, path: PathBuf) {
         let font_warning = resolve_font(&mut prefs, default_mono);
         Store {
             path,
+            #[cfg(target_os = "linux")]
+            borderless: false,
             prefs,
             error,
             font_warning,

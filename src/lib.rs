@@ -294,10 +294,14 @@ fn open_window(
     target: Option<tmux::Target>,
 ) -> warpui::WindowId {
     ensure_settings(ctx);
-    let [width, height] = Store::as_ref(ctx).prefs.window_size;
+    let store = Store::as_ref(ctx);
+    let [width, height] = store.prefs.window_size;
     let options = AddWindowOptions {
         title: Some("fterm".into()),
-        native_title_bar: cfg!(target_os = "linux"),
+        #[cfg(target_os = "linux")]
+        native_title_bar: !store.borderless,
+        #[cfg(target_os = "macos")]
+        native_title_bar: false,
         window_bounds: WindowBounds::ExactSize(vec2f(width.into(), height.into())),
         ..Default::default()
     };
@@ -1703,11 +1707,15 @@ pub fn run() -> anyhow::Result<()> {
     tty::setup_env();
     let mut args = std::env::args().skip(1).peekable();
     let mut hold = false;
+    #[cfg(target_os = "linux")]
+    let mut borderless = false;
     let mut shell = None;
     let mut tmux_name = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--hold" => hold = true,
+            #[cfg(target_os = "linux")]
+            "--borderless" => borderless = true,
             "--tmux" => {
                 let name = args
                     .next_if(|arg| !arg.starts_with('-'))
@@ -1750,6 +1758,11 @@ pub fn run() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     settings::default_fonts()?;
     app_builder().run(move |ctx| {
+        #[cfg(target_os = "linux")]
+        if borderless {
+            ensure_settings(ctx);
+            Store::handle(ctx).update(ctx, |store, _| store.borderless = true);
+        }
         if let Some(name) = tmux_name {
             open_window(ctx, None, false, false, Some(tmux::Target::Open(name)));
         } else if shell.is_some() {
