@@ -265,6 +265,7 @@ pub struct Draggable {
     start_handler: Option<Handler>,
     drag_handler: Option<DragDropHandler>,
     is_accepted_by_drop_target_handler: Option<AcceptedByDropTargetHandler>,
+    hit_test_drop_target_at_pointer: bool,
     drop_handler: Option<DragDropHandler>,
     /// Whether to use the copy cursor while dragging on a valid drop target.
     use_copy_cursor_when_dragging_over_drop_target: bool,
@@ -287,6 +288,7 @@ impl Draggable {
             start_handler: None,
             drag_handler: None,
             is_accepted_by_drop_target_handler: None,
+            hit_test_drop_target_at_pointer: false,
             drop_handler: None,
             use_copy_cursor_when_dragging_over_drop_target: false,
         }
@@ -295,6 +297,12 @@ impl Draggable {
     /// Set a custom drag threshold, in pixels.
     pub fn with_drag_threshold(mut self, threshold: f32) -> Self {
         self.drag_threshold = threshold;
+        self
+    }
+
+    /// Match drop targets under the pointer instead of those overlapping the dragged element.
+    pub fn with_drop_target_at_pointer(mut self) -> Self {
+        self.hit_test_drop_target_at_pointer = true;
         self
     }
 
@@ -461,23 +469,27 @@ impl Draggable {
     /// to the drag position center.
     fn compute_drop_target_data(
         rect: RectF,
+        pointer: Option<Vector2F>,
         accepted_function: &AcceptedByDropTargetHandler,
         ctx: &mut EventContext,
         app: &AppContext,
     ) -> Option<Arc<dyn DropTargetData>> {
         ctx.drop_target_data()
             .filter(|drop_target_position| {
-                drop_target_position.bounds().intersection(rect).is_some()
-                    && match accepted_function(drop_target_position.data().as_ref(), app) {
-                        AcceptedByDropTarget::Yes => true,
-                        AcceptedByDropTarget::No => false,
-                    }
+                let bounds = drop_target_position.bounds();
+                pointer.map_or_else(
+                    || bounds.intersection(rect).is_some(),
+                    |p| bounds.contains_point(p),
+                ) && match accepted_function(drop_target_position.data().as_ref(), app) {
+                    AcceptedByDropTarget::Yes => true,
+                    AcceptedByDropTarget::No => false,
+                }
             })
             .sorted_by(|position_a, position_b| {
                 if position_a.area().round() != position_b.area().round() {
                     position_a.area().cmp(&position_b.area())
                 } else {
-                    let drag_center = rect.center();
+                    let drag_center = pointer.unwrap_or_else(|| rect.center());
                     let position_a_center_distance =
                         (drag_center - position_a.bounds().center()).length();
                     let position_b_center_distance =
@@ -633,7 +645,7 @@ impl Element for Draggable {
                 }
                 handled
             }
-            Event::LeftMouseUp { .. } => match current_state {
+            Event::LeftMouseUp { position, .. } => match current_state {
                 DragState::None => handled,
                 DragState::WaitingToDrag { .. } => {
                     self.state.store(DragState::None);
@@ -645,6 +657,8 @@ impl Element for Draggable {
                     mouse_position,
                     ..
                 } => {
+                    let pointer = self.hit_test_drop_target_at_pointer.then_some(*position);
+                    let mouse_position = pointer.unwrap_or(mouse_position);
                     let origin = self.drag_origin(mouse_position, mouse_offset);
                     let rect = RectF::new(origin, size);
 
@@ -653,7 +667,7 @@ impl Element for Draggable {
                     let draggable_data = if let Some(accepted_fn) =
                         self.is_accepted_by_drop_target_handler.as_ref()
                     {
-                        Self::compute_drop_target_data(rect, accepted_fn, ctx, app)
+                        Self::compute_drop_target_data(rect, pointer, accepted_fn, ctx, app)
                     } else {
                         None
                     };
@@ -707,7 +721,8 @@ impl Element for Draggable {
                     let draggable_data = if let Some(accepted_fn) =
                         self.is_accepted_by_drop_target_handler.as_ref()
                     {
-                        Self::compute_drop_target_data(rect, accepted_fn, ctx, app)
+                        let pointer = self.hit_test_drop_target_at_pointer.then_some(*position);
+                        Self::compute_drop_target_data(rect, pointer, accepted_fn, ctx, app)
                     } else {
                         None
                     };

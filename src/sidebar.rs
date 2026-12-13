@@ -881,6 +881,7 @@ impl Workspace {
         let row = if let Target::Tab(id) = target {
             let t = &self.tabs[self.index(id).unwrap()];
             let drag = Draggable::new(t.drag.clone(), row)
+                .with_drop_target_at_pointer()
                 .with_accepted_by_drop_target_fn(|_, _| AcceptedByDropTarget::Yes)
                 .on_drop(move |ctx, _, _, data| {
                     if let Some(dest) = data.and_then(|d| d.as_any().downcast_ref::<Target>()) {

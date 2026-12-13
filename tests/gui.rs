@@ -62,6 +62,16 @@ fn drag(
     start: pathfinder_geometry::vector::Vector2F,
     end: pathfinder_geometry::vector::Vector2F,
 ) {
+    drag_and_release(ctx, id, start, end, end);
+}
+
+fn drag_and_release(
+    ctx: &mut warpui::AppContext,
+    id: warpui::WindowId,
+    start: pathfinder_geometry::vector::Vector2F,
+    last_drag: pathfinder_geometry::vector::Vector2F,
+    end: pathfinder_geometry::vector::Vector2F,
+) {
     for event in [
         Event::LeftMouseDown {
             position: start,
@@ -70,7 +80,7 @@ fn drag(
             is_first_mouse: false,
         },
         Event::LeftMouseDragged {
-            position: end,
+            position: last_drag,
             modifiers: Default::default(),
         },
         Event::LeftMouseUp {
@@ -868,11 +878,23 @@ fn main() -> anyhow::Result<()> {
                     });
                     wait().await;
                     assert_eq!(tmux_text(&["-u", "display-message", "-p", "-t", "@1", "#{window_name}"]).trim(), "支付 :: API :: 日志");
+                    tmux_text(&["-u", "rename-window", "-t", "@0", "后端 :: 服务"]);
+                    wait().await;
+                    app.update(|ctx| {
+                        let source = ctx.element_position_by_id_at_last_frame(window, "tab_0").unwrap();
+                        let member = ctx.element_position_by_id_at_last_frame(window, "tab_1").unwrap();
+                        let start = source.center();
+                        drag_and_release(ctx, window, start, start + vec2f(30., 0.), vec2f(start.x(), member.origin().y() - 18.));
+                    });
+                    wait().await;
+                    assert_eq!(tmux_text(&["-u", "display-message", "-p", "-t", "@0", "#{window_name}"]).trim(), "支付 :: 服务");
+                    assert_eq!(tmux_text(&["display-message", "-p", "-t", "%0", "#{pane_pid}"]), pid);
                     tmux_text(&["-u", "rename-window", "-t", "@0", "支付 :: 服务"]);
                     tmux_text(&["-u", "rename-window", "-t", "@1", "支付 :: 日志"]);
                     wait().await;
                     let header_y = app.update(|ctx| {
-                        let y = ctx.element_position_by_id_at_last_frame(window, "tab_0").unwrap().origin().y() - 18.;
+                        let first = ["tab_0", "tab_1"].map(|tab| ctx.element_position_by_id_at_last_frame(window, tab).unwrap().origin().y());
+                        let y = first[0].min(first[1]) - 18.;
                         click(ctx, window, 30., y);
                         y
                     });
@@ -891,6 +913,7 @@ fn main() -> anyhow::Result<()> {
                     }
                     app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "tab_1").is_some());
+                        choose(ctx, window, "tab_1");
                         assert!(ctx.simulate_window_event(key("cmd-d"), window, ctx.presenter(window).unwrap()));
                     });
                     wait().await;
@@ -929,7 +952,7 @@ fn main() -> anyhow::Result<()> {
                     assert_eq!(tmux_text(&["display-message", "-p", "-t", "@1", "#{window_layout}"]), layout);
                     app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_3").is_some());
-                        assert!(ctx.simulate_window_event(key("cmd-1"), window, ctx.presenter(window).unwrap()));
+                        choose(ctx, window, "tab_0");
                     });
                     wait().await;
                     let (tx, rx) = async_channel::bounded(1);
