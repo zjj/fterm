@@ -1,0 +1,970 @@
+#[path = "../vendor/warp/app/src/themes/ansi_palettes.rs"]
+mod ansi;
+
+use crate::{Action, Workspace, sidebar::Menu};
+use alacritty_terminal::tty;
+use anyhow::{Context, Result, ensure};
+use core_text::{
+    font_collection,
+    font_descriptor::{SymbolicTraitAccessors, TraitAccessors},
+};
+use crossfont::{FontDesc, Rasterize, Rasterizer, Size, Slant, Style, Weight};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+use warpui::{
+    AppContext, Entity, SingletonEntity, ViewContext, color::ColorU, elements::*,
+    text_layout::ClipConfig,
+};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Theme {
+    #[default]
+    Classic,
+    Dark,
+    Light,
+    Dracula,
+    SolarizedDark,
+    SolarizedLight,
+    GruvboxDark,
+    GruvboxLight,
+}
+
+const THEMES: [Theme; 8] = [
+    Theme::Classic,
+    Theme::Dark,
+    Theme::Light,
+    Theme::Dracula,
+    Theme::SolarizedDark,
+    Theme::SolarizedLight,
+    Theme::GruvboxDark,
+    Theme::GruvboxLight,
+];
+const CLASSIC: [[u32; 8]; 2] = [
+    [
+        0x1d2021ff, 0xe66b70ff, 0x8ecf7aff, 0xeac478ff, 0x72a8e6ff, 0xc895deff, 0x66caccff,
+        0xd0d9dcff,
+    ],
+    [
+        0x707880ff, 0xff8085ff, 0xa6e88eff, 0xffdb96ff, 0x93c5ffff, 0xdfb1f2ff, 0x86edf0ff,
+        0xffffffff,
+    ],
+];
+
+#[derive(Clone, Copy)]
+pub struct Colors {
+    pub name: &'static str,
+    pub bg: ColorU,
+    pub fg: ColorU,
+    pub muted: ColorU,
+    pub accent: ColorU,
+    pub selection: ColorU,
+    pub ansi: &'static [[u32; 8]; 2],
+}
+
+fn mix(a: ColorU, b: ColorU, ratio: u16) -> ColorU {
+    let channel =
+        |x: u8, y: u8| ((u16::from(x) * (100 - ratio) + u16::from(y) * ratio) / 100) as u8;
+    ColorU::new(channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b), 255)
+}
+
+impl Theme {
+    pub fn colors(self) -> Colors {
+        let (name, bg, fg, accent, ansi) = match self {
+            Self::Classic => ("fterm", 0x25292cff, 0xd0d9dcff, 0x62a8d7ff, &CLASSIC),
+            Self::Dark => (
+                "Warp Dark",
+                0x050505ff,
+                0xffffffff,
+                0x19aad8ff,
+                &ansi::DARK_MODE,
+            ),
+            Self::Light => (
+                "Warp Light",
+                0xffffffff,
+                0x111111ff,
+                0x00c2ffff,
+                &ansi::LIGHT_MODE,
+            ),
+            Self::Dracula => (
+                "Dracula",
+                0x282a36ff,
+                0xf8f8f2ff,
+                0xff79c6ff,
+                &ansi::DRACULA,
+            ),
+            Self::SolarizedDark => (
+                "Solarized Dark",
+                0x002b36ff,
+                0xf8f8f2ff,
+                0xcb4b16ff,
+                &ansi::SOLARIZED_DARK,
+            ),
+            Self::SolarizedLight => (
+                "Solarized Light",
+                0xfdf6e3ff,
+                0x586e75ff,
+                0x66b5a9ff,
+                &ansi::SOLARIZED_LIGHT,
+            ),
+            Self::GruvboxDark => (
+                "Gruvbox Dark",
+                0x282828ff,
+                0xebdbb2ff,
+                0xfc802dff,
+                &ansi::GRUVBOX_DARK,
+            ),
+            Self::GruvboxLight => (
+                "Gruvbox Light",
+                0xfbf1c7ff,
+                0x3c3836ff,
+                0xad3b14ff,
+                &ansi::GRUVBOX_LIGHT,
+            ),
+        };
+        let (bg, fg, accent) = (
+            ColorU::from_u32(bg),
+            ColorU::from_u32(fg),
+            ColorU::from_u32(accent),
+        );
+        Colors {
+            name,
+            bg,
+            fg,
+            accent,
+            ansi,
+            muted: mix(bg, fg, 72),
+            selection: mix(bg, accent, 36),
+        }
+    }
+}
+
+impl Colors {
+    pub fn overlay(self, alpha: u8) -> ColorU {
+        ColorU {
+            a: alpha,
+            ..self.fg
+        }
+    }
+    pub fn surface(self) -> ColorU {
+        mix(self.bg, self.fg, 6)
+    }
+}
+
+const DEFAULT_SIZE: [u16; 2] = [1040, 660];
+
+fn font_families() -> Result<Vec<(String, MouseStateHandle)>> {
+    let names = font_collection::create_for_all_families()
+        .get_descriptors()
+        .context("Cannot list installed monospace fonts")?;
+    let mut families: Vec<_> = names
+        .iter()
+        .filter(|face| face.traits().symbolic_traits().is_monospace())
+        .map(|face| face.family_name())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    families.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "Menlo" => 0,
+            "Monaco" => 1,
+            _ => 2,
+        };
+        rank(a).cmp(&rank(b)).then(a.cmp(b))
+    });
+    families.dedup();
+    ensure!(!families.is_empty(), "No monospace fonts found");
+    Ok(families
+        .into_iter()
+        .map(|name| (name, Default::default()))
+        .collect())
+}
+
+fn validate_size([width, height]: [u16; 2]) -> Result<()> {
+    ensure!(
+        (640..=8192).contains(&width) && (400..=8192).contains(&height),
+        "Width: 640–8192 pt, height: 400–8192 pt"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Preferences {
+    pub font_family: String,
+    pub font_size: u8,
+    #[serde(skip)]
+    pub cell: [u16; 2],
+    pub window_size: [u16; 2],
+    pub theme: Theme,
+    pub shell: Option<String>,
+    pub login_shell: bool,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            font_family: "Menlo".into(),
+            font_size: 13,
+            cell: [8, 18],
+            window_size: DEFAULT_SIZE,
+            theme: Theme::Classic,
+            shell: None,
+            login_shell: true,
+        }
+    }
+}
+
+fn validate_shell(program: &str) -> Result<()> {
+    let path = Path::new(program);
+    ensure!(path.is_absolute(), "Shell must be an absolute path");
+    let meta = fs::metadata(path).with_context(|| format!("Cannot open shell {program}"))?;
+    ensure!(meta.is_file(), "Not a file: {program}");
+    let executable = std::ffi::CString::new(program)?;
+    // The path is NUL-terminated and stays alive for the access check.
+    ensure!(
+        unsafe { libc::access(executable.as_ptr(), libc::X_OK) } == 0,
+        "Not executable: {program}"
+    );
+    Ok(())
+}
+
+impl Preferences {
+    pub(super) fn measure_font(&mut self) -> Result<()> {
+        ensure!(
+            (9..=32).contains(&self.font_size),
+            "Font size must be 9–32 pt"
+        );
+        // Crossfont silently substitutes Menlo when the requested family is missing.
+        let faces = font_collection::create_for_family(&self.font_family)
+            .and_then(|family| family.get_descriptors())
+            .context("Font not installed")?;
+        ensure!(
+            faces
+                .iter()
+                .any(|face| face.traits().symbolic_traits().is_monospace()),
+            "Expected a monospace font"
+        );
+        let size = Size::new(self.font_size.into());
+        let desc = FontDesc::new(
+            self.font_family.clone(),
+            Style::Description {
+                slant: Slant::Normal,
+                weight: Weight::Normal,
+            },
+        );
+        let mut rasterizer = Rasterizer::new()?;
+        let key = rasterizer.load_font(&desc, size)?;
+        let metrics = rasterizer.metrics(key, size)?;
+        self.cell = [
+            metrics.average_advance.ceil().max(1.) as u16,
+            metrics
+                .line_height
+                .max(f64::from(self.font_size) * 1.35)
+                .ceil() as u16,
+        ];
+        Ok(())
+    }
+    pub fn apply_shell(&self, options: &mut tty::Options) -> Result<()> {
+        if options.shell.is_none()
+            && let Some(path) = &self.shell
+        {
+            validate_shell(path)?;
+            let args = if self.login_shell {
+                vec!["-l".into()]
+            } else {
+                vec![]
+            };
+            options.shell = Some(tty::Shell::new(path.clone(), args));
+            options.env.insert("SHELL".into(), path.clone());
+        }
+        Ok(())
+    }
+    fn load(path: &Path) -> Result<Self> {
+        match fs::read(path) {
+            Ok(bytes) => {
+                let prefs: Self = serde_json::from_slice(&bytes)?;
+                validate_size(prefs.window_size)?;
+                ensure!(
+                    (9..=32).contains(&prefs.font_size),
+                    "Font size must be 9–32 pt"
+                );
+                Ok(prefs)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn save(&self, path: &Path) -> Result<()> {
+        validate_size(self.window_size)?;
+        if let Some(shell) = &self.shell {
+            validate_shell(shell)?;
+        }
+        save_json(self, path)
+    }
+}
+
+pub(super) fn save_json(value: &impl Serialize, path: &Path) -> Result<()> {
+    let dir = path.parent().context("Missing preferences directory")?;
+    fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(file.as_file_mut(), value)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+pub struct Store {
+    pub(super) path: PathBuf,
+    pub prefs: Preferences,
+    pub error: Option<String>,
+    pub font_warning: Option<String>,
+}
+impl Entity for Store {
+    type Event = Preferences;
+}
+impl SingletonEntity for Store {}
+
+pub fn install(ctx: &mut AppContext, path: PathBuf) {
+    ctx.add_singleton_model(move |_| {
+        let (mut prefs, error) = match Preferences::load(&path) {
+            Ok(prefs) => (prefs, None),
+            Err(err) => (
+                Preferences::default(),
+                Some(format!(
+                    "Cannot read {}: {err}. Using defaults; fix the file and restart.",
+                    path.display()
+                )),
+            ),
+        };
+        let font_warning = prefs.measure_font().err().map(|err| {
+            let message = format!(
+                "Cannot load {}: {err}. Using Menlo 13 pt.",
+                prefs.font_family
+            );
+            let defaults = Preferences::default();
+            prefs.font_family = defaults.font_family;
+            prefs.font_size = defaults.font_size;
+            prefs.cell = defaults.cell;
+            message
+        });
+        Store {
+            path,
+            prefs,
+            error,
+            font_warning,
+        }
+    });
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Field {
+    Shell,
+    Size,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Theme,
+    Font,
+    Window,
+    Shell,
+    About,
+}
+
+#[derive(Default)]
+pub struct SettingsPanel {
+    page: Page,
+    navigation: [MouseStateHandle; 5],
+    fonts: Vec<(String, MouseStateHandle)>,
+    pub choosing_font: bool,
+    font: MouseStateHandle,
+    smaller: MouseStateHandle,
+    larger: MouseStateHandle,
+    font_scroll: ClippedScrollStateHandle,
+    themes: [MouseStateHandle; 8],
+    shells: [MouseStateHandle; 5],
+    done: MouseStateHandle,
+    reset: MouseStateHandle,
+    login: MouseStateHandle,
+    custom: MouseStateHandle,
+    size: MouseStateHandle,
+    default_size: MouseStateHandle,
+    pub edit: Option<(Field, String)>,
+    pub error: Option<String>,
+    scroll: ClippedScrollStateHandle,
+}
+
+impl Workspace {
+    pub fn select_settings_page(&mut self, page: Page) {
+        if self.settings.page != page {
+            self.settings.page = page;
+            self.settings.scroll = Default::default();
+            self.settings.choosing_font = false;
+            self.settings.edit = None;
+            self.settings.error = None;
+            self.marked.clear();
+        }
+    }
+
+    pub fn toggle_fonts(&mut self) {
+        self.settings.edit = None;
+        self.settings.error = None;
+        if !self.settings.choosing_font {
+            match font_families() {
+                Ok(fonts) => self.settings.fonts = fonts,
+                Err(err) => {
+                    self.settings.error = Some(err.to_string());
+                    return;
+                }
+            }
+        }
+        self.settings.choosing_font = !self.settings.choosing_font;
+    }
+    pub fn show_settings(&mut self) {
+        self.settings.choosing_font = false;
+        self.panel.cancel();
+        self.marked.clear();
+        self.settings.edit = None;
+        self.settings.error = None;
+        self.panel.menu = Some(Menu::Settings);
+    }
+    pub fn submit_setting(&mut self, ctx: &mut ViewContext<Self>) {
+        let mut prefs = self.prefs.clone();
+        match &self.settings.edit {
+            None => return self.panel.cancel(),
+            Some((Field::Shell, path)) => prefs.shell = Some(path.clone()),
+            Some((Field::Size, input)) => {
+                let size = input
+                    .split_once(['x', 'X', '×'])
+                    .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]));
+                let Some(size) = size else {
+                    self.settings.error = Some("Enter width x height, e.g. 1200x720".into());
+                    return;
+                };
+                prefs.window_size = size;
+            }
+        }
+        self.save_preferences(prefs, ctx);
+    }
+    pub fn save_preferences(&mut self, mut prefs: Preferences, ctx: &mut ViewContext<Self>) {
+        let result = Store::handle(ctx).update(ctx, |store, ctx| -> Result<()> {
+            if let Some(error) = &store.error {
+                anyhow::bail!("{error}");
+            }
+            if prefs.font_family != store.prefs.font_family
+                || prefs.font_size != store.prefs.font_size
+            {
+                prefs.measure_font()?;
+            }
+            prefs.save(&store.path)?;
+            store.font_warning = None;
+            store.prefs = prefs.clone();
+            ctx.emit(prefs);
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                self.settings.choosing_font = false;
+                self.settings.error = None;
+                self.settings.edit = None;
+            }
+            Err(e) => self.settings.error = Some(format!("Not saved: {e:#}")),
+        }
+    }
+    pub fn preferences_panel(&self) -> Box<dyn Element> {
+        let c = self.colors;
+        let prefs = &self.prefs;
+        let text = |label: &str, size, color| {
+            Text::new_inline(label.to_owned(), self.ui, size)
+                .with_clip(ClipConfig::ellipsis())
+                .with_color(color)
+                .finish()
+        };
+        let item = |mouse: &MouseStateHandle,
+                    id: &str,
+                    selected: bool,
+                    child: Box<dyn Element>,
+                    action: Action| {
+            let row = Hoverable::new(mouse.clone(), move |state| {
+                Container::new(child)
+                    .with_uniform_padding(7.)
+                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+                    .with_border(Border::all(1.).with_border_fill(if selected {
+                        Fill::Solid(c.accent)
+                    } else {
+                        Fill::Solid(c.overlay(28))
+                    }))
+                    .with_background_color(c.overlay(if state.is_hovered() {
+                        28
+                    } else if selected {
+                        16
+                    } else {
+                        0
+                    }))
+                    .finish()
+            })
+            .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
+            .with_cursor(warpui::platform::Cursor::PointingHand)
+            .finish();
+            SavePosition::new(row, id).for_single_frame().finish()
+        };
+        let mut panel = Flex::column()
+            .with_spacing(12.)
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
+        panel.add_child(
+            Flex::row()
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_child(Expanded::new(1., text("Settings", 19., c.fg)).finish())
+                .with_child(item(
+                    &self.settings.done,
+                    "settings_done",
+                    false,
+                    text("Done", 12., c.fg),
+                    Action::Dismiss,
+                ))
+                .finish(),
+        );
+        let mut navigation = Flex::row().with_spacing(6.);
+        for (mouse, (page, label, id)) in self.settings.navigation.iter().zip([
+            (Page::Theme, "Theme", "nav_theme"),
+            (Page::Font, "Font", "nav_font"),
+            (Page::Window, "Window", "nav_window"),
+            (Page::Shell, "Shell", "nav_shell"),
+            (Page::About, "About", "nav_about"),
+        ]) {
+            let selected = self.settings.page == page;
+            let label = text(label, 13., if selected { c.fg } else { c.muted });
+            navigation.add_child(
+                Expanded::new(
+                    1.,
+                    item(mouse, id, selected, label, Action::SettingsPage(page)),
+                )
+                .finish(),
+            );
+        }
+        panel.add_child(navigation.finish());
+        let mut col = Flex::column()
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_spacing(10.)
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
+        match self.settings.page {
+            Page::Font => {
+                let mut fonts = Flex::row()
+                    .with_spacing(6.)
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center);
+                fonts.add_child(text("Terminal font", 14., c.fg));
+                fonts.add_child(
+                    Expanded::new(
+                        1.,
+                        item(
+                            &self.settings.font,
+                            "font_picker",
+                            self.settings.choosing_font,
+                            text(
+                                if self.settings.choosing_font {
+                                    "Back to Font"
+                                } else {
+                                    &prefs.font_family
+                                },
+                                12.,
+                                c.fg,
+                            ),
+                            Action::ToggleFonts,
+                        ),
+                    )
+                    .finish(),
+                );
+                if !self.settings.choosing_font {
+                    fonts.add_child(item(
+                        &self.settings.smaller,
+                        "font_smaller",
+                        false,
+                        text("−", 13., c.fg),
+                        Action::Apply(Preferences {
+                            font_size: (prefs.font_size - 1).max(9),
+                            ..prefs.clone()
+                        }),
+                    ));
+                    fonts.add_child(text(&format!("{} pt", prefs.font_size), 12., c.fg));
+                    fonts.add_child(item(
+                        &self.settings.larger,
+                        "font_larger",
+                        false,
+                        text("+", 13., c.fg),
+                        Action::Apply(Preferences {
+                            font_size: (prefs.font_size + 1).min(32),
+                            ..prefs.clone()
+                        }),
+                    ));
+                }
+                col.add_child(fonts.finish());
+                if self.settings.choosing_font {
+                    for (name, mouse) in &self.settings.fonts {
+                        col.add_child(item(
+                            mouse,
+                            &format!("font_{name}"),
+                            name == &prefs.font_family,
+                            text(name, 13., c.fg),
+                            Action::Apply(Preferences {
+                                font_family: name.clone(),
+                                ..prefs.clone()
+                            }),
+                        ));
+                    }
+                } else {
+                    col.add_child(text(
+                        "Choose an installed monospace font. Changes apply to all panes.",
+                        12.,
+                        c.muted,
+                    ));
+                }
+            }
+            Page::Window => {
+                let [w, h] = prefs.window_size;
+                let editing_size = matches!(self.settings.edit, Some((Field::Size, _)));
+                col.add_child(
+                    Flex::row()
+                        .with_spacing(6.)
+                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                        .with_child(Expanded::new(1., text("New window size", 14., c.fg)).finish())
+                        .with_child(item(
+                            &self.settings.size,
+                            "window_size",
+                            editing_size,
+                            text(&format!("{w} × {h} pt…"), 12., c.fg),
+                            Action::EditSetting(Field::Size),
+                        ))
+                        .with_child(item(
+                            &self.settings.default_size,
+                            "default_size",
+                            false,
+                            text("Default", 12., c.fg),
+                            Action::Apply(Preferences {
+                                window_size: DEFAULT_SIZE,
+                                ..prefs.clone()
+                            }),
+                        ))
+                        .finish(),
+                );
+                if let Some((Field::Size, input)) = &self.settings.edit {
+                    col.add_child(text(&format!("{input}{}│", self.marked), 13., c.fg));
+                    col.add_child(text(
+                        "Type 1200x720 (width x height). Return to save, Esc to cancel.",
+                        12.,
+                        c.muted,
+                    ));
+                } else {
+                    col.add_child(text(
+                        "Applies to new and restored windows. Open windows keep their size.",
+                        12.,
+                        c.muted,
+                    ));
+                }
+            }
+            Page::Theme => {
+                for (row_index, pair) in THEMES.chunks(2).enumerate() {
+                    let mut row = Flex::row().with_spacing(8.);
+                    for (j, &theme) in pair.iter().enumerate() {
+                        let preview = theme.colors();
+                        let selected = theme == prefs.theme;
+                        let mut sample = Flex::row()
+                            .with_spacing(3.)
+                            .with_cross_axis_alignment(CrossAxisAlignment::Center);
+                        sample.add_child(
+                            Expanded::new(1., text(preview.name, 12., preview.fg)).finish(),
+                        );
+                        for n in 1..=5 {
+                            sample.add_child(
+                                ConstrainedBox::new(
+                                    Rect::new()
+                                        .with_background(Fill::Solid(ColorU::from_u32(
+                                            preview.ansi[0][n],
+                                        )))
+                                        .finish(),
+                                )
+                                .with_width(8.)
+                                .with_height(12.)
+                                .finish(),
+                            );
+                        }
+                        let card = Container::new(sample.finish())
+                            .with_uniform_padding(6.)
+                            .with_background_color(preview.bg)
+                            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+                            .finish();
+                        row.add_child(
+                            Expanded::new(
+                                1.,
+                                item(
+                                    &self.settings.themes[row_index * 2 + j],
+                                    preview.name,
+                                    selected,
+                                    card,
+                                    Action::Apply(Preferences {
+                                        theme,
+                                        ..prefs.clone()
+                                    }),
+                                ),
+                            )
+                            .finish(),
+                        );
+                    }
+                    col.add_child(row.finish());
+                }
+            }
+            Page::About => {
+                col.add_child(
+                    SavePosition::new(text(env!("CARGO_PKG_NAME"), 24., c.fg), "about_title")
+                        .for_single_frame()
+                        .finish(),
+                );
+                col.add_child(text(
+                    concat!("Version ", env!("CARGO_PKG_VERSION")),
+                    13.,
+                    c.muted,
+                ));
+                col.add_child(text(crate::about::DESCRIPTION, 14., c.fg));
+                for line in [
+                    crate::about::CREDITS,
+                    crate::about::LICENSE,
+                    crate::about::PRIVACY,
+                ] {
+                    col.add_child(text(line, 13., c.muted));
+                }
+            }
+            Page::Shell => {
+                col.add_child(text("Startup shell", 14., c.fg));
+                col.add_child(text(
+                    "Applies to new windows, tabs and panes. Running shells stay open.",
+                    12.,
+                    c.muted,
+                ));
+                let mut shell_row = Flex::row().with_spacing(6.);
+                let fish = [
+                    "/opt/homebrew/bin/fish",
+                    "/usr/local/bin/fish",
+                    "/usr/bin/fish",
+                ]
+                .into_iter()
+                .find(|p| validate_shell(p).is_ok());
+                for (i, (label, path)) in [
+                    ("System default", None),
+                    ("zsh", Some("/bin/zsh")),
+                    ("bash", Some("/bin/bash")),
+                    ("sh", Some("/bin/sh")),
+                    ("fish", fish),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if i == 4 && path.is_none() {
+                        continue;
+                    }
+                    shell_row.add_child(item(
+                        &self.settings.shells[i],
+                        label,
+                        prefs.shell.as_deref() == path,
+                        text(label, 12., c.fg),
+                        Action::Apply(Preferences {
+                            shell: path.map(String::from),
+                            ..prefs.clone()
+                        }),
+                    ));
+                }
+                shell_row.add_child(item(
+                    &self.settings.custom,
+                    "shell_custom",
+                    matches!(self.settings.edit, Some((Field::Shell, _))),
+                    text("Custom…", 12., c.fg),
+                    Action::EditSetting(Field::Shell),
+                ));
+                col.add_child(shell_row.finish());
+                if let Some((Field::Shell, input)) = &self.settings.edit {
+                    col.add_child(
+                        Text::new_inline(format!("{input}{}│", self.marked), self.mono, 12.)
+                            .with_color(c.fg)
+                            .with_clip(ClipConfig::start())
+                            .finish(),
+                    );
+                    col.add_child(text(
+                        "Enter an absolute executable path. Return to save, Esc to cancel.",
+                        12.,
+                        c.muted,
+                    ));
+                } else {
+                    col.add_child(text(
+                        prefs
+                            .shell
+                            .as_deref()
+                            .unwrap_or("Uses your macOS default login shell"),
+                        12.,
+                        c.muted,
+                    ));
+                }
+                if prefs.shell.is_some() {
+                    col.add_child(item(
+                        &self.settings.login,
+                        "login_shell",
+                        prefs.login_shell,
+                        text(
+                            if prefs.login_shell {
+                                "✓  Run as login shell (-l)"
+                            } else {
+                                "Run as login shell (-l)"
+                            },
+                            12.,
+                            c.fg,
+                        ),
+                        Action::Apply(Preferences {
+                            login_shell: !prefs.login_shell,
+                            ..prefs.clone()
+                        }),
+                    ));
+                }
+            }
+        }
+        let scroll = if self.settings.choosing_font {
+            &self.settings.font_scroll
+        } else {
+            &self.settings.scroll
+        };
+        let body = ClippedScrollable::vertical(
+            scroll.clone(),
+            col.finish(),
+            ScrollbarWidth::Custom(4.),
+            Fill::Solid(c.overlay(40)),
+            Fill::Solid(c.overlay(90)),
+            Fill::None,
+        )
+        .with_overlayed_scrollbar()
+        .finish();
+        panel.add_child(Expanded::new(1., body).finish());
+        if let Some(error) = &self.settings.error {
+            panel.add_child(text(error, 12., c.fg));
+        }
+        if self.settings.page != Page::About {
+            panel.add_child(
+                Flex::row()
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_child(
+                        Expanded::new(1., text("Saved locally on this Mac", 12., c.muted)).finish(),
+                    )
+                    .with_child(item(
+                        &self.settings.reset,
+                        "reset_settings",
+                        false,
+                        text("Restore all defaults", 12., c.fg),
+                        Action::Apply(Preferences::default()),
+                    ))
+                    .finish(),
+            );
+        }
+        let panel = ConstrainedBox::new(
+            Container::new(panel.finish())
+                .with_uniform_padding(18.)
+                .with_background_color(c.surface())
+                .with_border(Border::all(1.).with_border_fill(Fill::Solid(c.overlay(50))))
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(12.)))
+                .with_drop_shadow(DropShadow::default())
+                .finish(),
+        )
+        .with_width(548.)
+        .with_height(392.)
+        .finish();
+        EventHandler::new(panel)
+            .on_left_mouse_down(|_, _, _| DispatchEventResult::StopPropagation)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_metrics_and_size_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut prefs = Preferences {
+            font_family: "Monaco".into(),
+            font_size: 20,
+            ..Default::default()
+        };
+        prefs.measure_font().unwrap();
+        assert!(prefs.cell[0] > 8 && prefs.cell[1] > 18);
+        prefs.save(&path).unwrap();
+        let mut loaded = Preferences::load(&path).unwrap();
+        loaded.measure_font().unwrap();
+        assert_eq!(loaded, prefs);
+        loaded.font_family = "fterm Missing Font".into();
+        assert!(loaded.measure_font().is_err());
+    }
+
+    #[test]
+    fn window_size_migrates_and_rejects_invalid_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        fs::write(&file, br#"{"theme":"dark"}"#).unwrap();
+        let mut prefs = Preferences::load(&file).unwrap();
+        assert_eq!(prefs.window_size, [1040, 660]);
+        prefs.window_size = [1200, 720];
+        prefs.save(&file).unwrap();
+        prefs.window_size = [1200, 0];
+        assert!(prefs.save(&file).is_err());
+        assert_eq!(Preferences::load(&file).unwrap().window_size, [1200, 720]);
+        fs::write(&file, br#"{"window_size":[9000,720]}"#).unwrap();
+        assert!(Preferences::load(&file).is_err());
+    }
+
+    #[test]
+    fn restart_and_override_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fterm/settings.json");
+        let prefs = Preferences {
+            theme: Theme::Dracula,
+            shell: Some("/bin/zsh".into()),
+            login_shell: true,
+            ..Preferences::default()
+        };
+        prefs.save(&file).unwrap();
+        let loaded = Preferences::load(&file).unwrap();
+        assert_eq!(loaded, prefs);
+        let mut options = tty::Options::default();
+        loaded.apply_shell(&mut options).unwrap();
+        assert_eq!(
+            options.shell,
+            Some(tty::Shell::new("/bin/zsh".into(), vec!["-l".into()]))
+        );
+        let command = tty::Shell::new("/bin/echo".into(), vec!["hello".into()]);
+        let mut explicit = tty::Options {
+            shell: Some(command.clone()),
+            ..Default::default()
+        };
+        loaded.apply_shell(&mut explicit).unwrap();
+        assert_eq!(explicit.shell, Some(command));
+        assert!(!explicit.env.contains_key("SHELL"));
+    }
+
+    #[test]
+    fn invalid_preferences_do_not_replace_last_good_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let mut prefs = Preferences::default();
+        prefs.save(&file).unwrap();
+        for bad in [
+            "bash -c invalid",
+            dir.path().to_str().unwrap(),
+            file.to_str().unwrap(),
+        ] {
+            prefs.shell = Some(bad.into());
+            assert!(prefs.save(&file).is_err());
+            assert_eq!(Preferences::load(&file).unwrap(), Preferences::default());
+        }
+        fs::write(&file, br#"{"theme":"missing"}"#).unwrap();
+        assert!(Preferences::load(&file).is_err());
+    }
+}

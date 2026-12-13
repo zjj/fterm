@@ -1,0 +1,55 @@
+[package]
+name = "fterm"
+version = "0.2.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+alacritty = { path = "vendor/alacritty/alacritty", default-features = false }
+crossfont = "0.8.1"
+core-text = "20.1"
+glutin = { version = "0.32.2", default-features = false }
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+raw-window-handle = "0.6"
+unicode-width = "0.2"
+unicode-segmentation = "1"
+regex-syntax = "0.8"
+alacritty_terminal = { path = "vendor/alacritty/alacritty_terminal" }
+warpui = { path = "vendor/warp/crates/warpui" }
+anyhow = "1"
+async-channel = "2"
+pathfinder_geometry = "0.5.1"
+uuid = { version = "1", features = ["v4"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSString"] }
+
+[dev-dependencies]
+warpui = { path = "vendor/warp/crates/warpui", features = ["test-util"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[[test]]
+name = "gui"
+harness = false
+
+[[bench]]
+name = "render"
+harness = false
+
+[patch.crates-io]
+core-foundation = { git = "https://github.com/servo/core-foundation-rs", rev = "6f844cf1a1a18e25b70fcdf1bcdc458555bd2eff" }
+core-foundation-sys = { git = "https://github.com/servo/core-foundation-rs", rev = "6f844cf1a1a18e25b70fcdf1bcdc458555bd2eff" }
+core-graphics = { git = "https://github.com/servo/core-foundation-rs", rev = "6f844cf1a1a18e25b70fcdf1bcdc458555bd2eff" }
+core-text = { git = "https://github.com/servo/core-foundation-rs", rev = "6f844cf1a1a18e25b70fcdf1bcdc458555bd2eff" }
+objc = { git = "https://github.com/warpdotdev/rust-objc.git", rev = "5b656827fa9f863ef0eb22e444a3fedac009e78a" }
+pathfinder_simd = { git = "https://github.com/warpdotdev/pathfinder.git", rev = "34128a129ca6aee168fbc5060a4f21b4f7e486a9" }
+
+[profile.dev]
+debug = 0

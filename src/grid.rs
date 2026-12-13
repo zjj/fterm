@@ -1,0 +1,486 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use crate::Action;
+use crate::native::TerminalRenderer;
+use crate::terminal::{GridSize, Pointer, Session};
+use alacritty::display::content::{RenderableCell, RenderableCellExtra, RenderableCursor};
+use alacritty_terminal::term::{cell::Flags, color::Colors};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, Rgb};
+use icu_normalizer::properties::CanonicalCompositionBorrowed;
+use pathfinder_geometry::{
+    rect::RectF,
+    vector::{Vector2F, vec2f},
+};
+use std::sync::Arc;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use warpui::color::ColorU;
+use warpui::elements::*;
+use warpui::event::DispatchedEvent;
+use warpui::image_cache::StaticImage;
+
+// AppKit reports NSRange in UTF-16 code units, not bytes or terminal columns.
+fn caret_columns(marked: &str, mut units: usize) -> usize {
+    for (i, c) in marked.char_indices() {
+        if units < c.len_utf16() {
+            return marked[..i].width();
+        }
+        units -= c.len_utf16();
+    }
+    marked.width()
+}
+
+#[test]
+fn ime_caret_respects_surrogate_pairs_and_cluster_widths() {
+    assert_eq!(caret_columns("中🦀e\u{301}", 3), 4);
+    assert_eq!(caret_columns("中🦀e\u{301}", 5), 5);
+    assert_eq!(caret_columns("👩‍💻字", 5), 2);
+}
+
+pub fn palette(theme: crate::Colors, index: usize) -> Rgb {
+    let rgb = |c: ColorU| Rgb {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+    };
+    let value = match index {
+        0..16 => theme.ansi[index / 8][index % 8] >> 8,
+        16..232 => {
+            let n = index - 16;
+            let level = |v: usize| if v == 0 { 0 } else { 55 + 40 * v as u8 };
+            return Rgb {
+                r: level(n / 36),
+                g: level(n / 6 % 6),
+                b: level(n % 6),
+            };
+        }
+        232..=255 => 0x010101 * (8 + 10 * (index - 232) as u32),
+        257 => return rgb(theme.bg),
+        259..267 => theme.ansi[0][index - 259] >> 8,
+        _ => return rgb(theme.fg),
+    };
+    Rgb {
+        r: (value >> 16) as u8,
+        g: (value >> 8) as u8,
+        b: value as u8,
+    }
+}
+
+fn color(theme: crate::Colors, colors: &Colors, value: Color) -> ColorU {
+    let indexed = |n: usize| colors[n].unwrap_or_else(|| palette(theme, n));
+    let rgb = match value {
+        Color::Named(n) => indexed(n as usize),
+        Color::Indexed(n) => indexed(n as usize),
+        Color::Spec(rgb) => rgb,
+    };
+    ColorU::new(rgb.r, rgb.g, rgb.b, 255)
+}
+
+fn rgb(c: ColorU) -> alacritty::display::color::Rgb {
+    Rgb {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+    }
+    .into()
+}
+
+struct PaneImage {
+    dimensions: [i32; 2],
+    scale: f32,
+    image: Arc<StaticImage>,
+}
+
+fn pixel_bounds(origin: Vector2F, size: Vector2F, scale: f32) -> RectF {
+    let start = (origin * scale).round();
+    let end = ((origin + size) * scale).round();
+    RectF::new(start, end - start)
+}
+
+#[test]
+fn split_images_match_physical_pixels_without_resampling() {
+    for scale in [1., 2.] {
+        let left = pixel_bounds(vec2f(260., 40.), vec2f(301.3, 607.8), scale);
+        let right = pixel_bounds(vec2f(561.3, 40.), vec2f(466.7, 607.8), scale);
+        assert_eq!(left.origin_x() + left.width(), right.origin_x());
+        assert_eq!(right.origin_x(), right.origin_x().round());
+        assert_eq!(left.width() + right.width(), 768. * scale);
+        assert_eq!(right.height(), 608. * scale);
+    }
+}
+
+pub struct Grid {
+    prefs: crate::Preferences,
+    theme: crate::Colors,
+    id: u64,
+    session: Rc<Session>,
+    renderer: Rc<RefCell<TerminalRenderer>>,
+    cursor: Option<Rc<Cell<RectF>>>,
+    marked: (String, usize),
+    terminal_input: bool,
+    origin: Option<Point>,
+    size: Option<Vector2F>,
+    cells: Vec<RenderableCell>,
+    native_cursor: Option<RenderableCursor>,
+    scratch: Vec<RenderableCell>,
+    previous: Option<PaneImage>,
+    cursor_offset: Vector2F,
+    background: ColorU,
+}
+
+impl Grid {
+    pub fn new(
+        prefs: crate::Preferences,
+        id: u64,
+        session: Rc<Session>,
+        renderer: Rc<RefCell<TerminalRenderer>>,
+        cursor: Option<Rc<Cell<RectF>>>,
+        terminal_input: bool,
+        marked: (String, usize),
+    ) -> Self {
+        Self {
+            theme: prefs.theme.colors(),
+            prefs,
+            id,
+            session,
+            renderer,
+            cursor,
+            marked,
+            terminal_input,
+            origin: None,
+            size: None,
+            cells: vec![],
+            scratch: vec![],
+            native_cursor: None,
+            previous: None,
+            cursor_offset: Vector2F::zero(),
+            background: ColorU::black(),
+        }
+    }
+}
+
+impl Element for Grid {
+    fn layout(
+        &mut self,
+        constraint: SizeConstraint,
+        _: &mut LayoutContext,
+        _: &AppContext,
+    ) -> Vector2F {
+        let size = constraint.max;
+        self.size = Some(size);
+        let [width, height] = self.prefs.cell.map(f32::from);
+        self.session.resize(GridSize(
+            ((size.x() / width) as usize).max(2),
+            ((size.y() / height) as usize).max(1),
+            self.prefs.cell,
+        ));
+        self.scratch.clear();
+        let old_cursor = self.native_cursor;
+        let old_background = self.background;
+        self.native_cursor = None;
+        let GridSize(cols, rows, _) = self.session.size.get();
+        self.scratch.reserve(cols * rows);
+        let term = self.session.grid.lock();
+        let screen = term.renderable_content();
+        let p = screen.cursor.point;
+        self.cursor_offset = vec2f(
+            p.column.0 as f32 * width,
+            (p.line.0 + screen.display_offset as i32) as f32 * height,
+        );
+        self.background = color(
+            self.theme,
+            screen.colors,
+            Color::Named(alacritty_terminal::vte::ansi::NamedColor::Background),
+        );
+        let (marked, caret) = &self.marked;
+        let start = p.column.0.min(cols.saturating_sub(marked.width()));
+        if !marked.is_empty() {
+            self.cursor_offset = vec2f(
+                (start + caret_columns(marked, *caret)).min(cols - 1) as f32 * width,
+                self.cursor_offset.y(),
+            );
+        }
+        let mut preedit = marked.chars().peekable();
+        let mut composing = false;
+        let mut skip = false;
+        for cell in screen.display_iter {
+            if skip {
+                skip = false;
+                continue;
+            }
+            let point =
+                alacritty_terminal::term::point_to_viewport(screen.display_offset, cell.point)
+                    .unwrap();
+            let cursor = self.cursor.is_some()
+                && cell.point == screen.cursor.point
+                && screen.cursor.shape != CursorShape::Hidden;
+            let selected = screen
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.contains(cell.point));
+            let mut fg = color(self.theme, screen.colors, cell.fg);
+            let mut bg = color(self.theme, screen.colors, cell.bg);
+            if cell.flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if selected {
+                bg = self.theme.selection;
+            }
+            if cursor && screen.cursor.shape == CursorShape::Block {
+                std::mem::swap(&mut fg, &mut bg);
+            } else if cursor {
+                let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+                    2
+                } else {
+                    1
+                };
+                self.native_cursor = Some(RenderableCursor::new(
+                    point,
+                    screen.cursor.shape,
+                    rgb(fg),
+                    std::num::NonZeroU32::new(width).unwrap(),
+                ));
+            }
+            composing |= cell.point.line == p.line && point.column.0 == start;
+            let (character, flags, zeros) = if composing && let Some(c) = preedit.next() {
+                let mut flags = Flags::UNDERLINE;
+                if c.width() == Some(2) {
+                    flags.insert(Flags::WIDE_CHAR);
+                    skip = point.column.0 + 1 < cols;
+                }
+                let mut zeros = Vec::new();
+                while let Some(z) = preedit.next_if(|z| z.width() == Some(0)) {
+                    zeros.push(z);
+                }
+                (c, flags, zeros)
+            } else {
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    || (cell.c == ' '
+                        && bg == self.background
+                        && !cell
+                            .flags
+                            .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+                        && cell.zerowidth().is_none())
+                {
+                    continue;
+                }
+                (
+                    cell.c,
+                    cell.flags,
+                    cell.zerowidth().unwrap_or_default().to_vec(),
+                )
+            };
+            // Compose within a cell only; copied PTY text keeps the original code points.
+            let mut character = character;
+            let mut zeros = zeros;
+            if let [mark] = zeros.as_slice()
+                && let Some(composed) =
+                    CanonicalCompositionBorrowed::new().compose(character, *mark)
+            {
+                character = composed;
+                zeros.clear();
+            }
+            self.scratch.push(RenderableCell {
+                point,
+                character,
+                flags,
+                fg: rgb(fg),
+                bg: rgb(bg),
+                underline: rgb(fg),
+                bg_alpha: if bg == self.background { 0. } else { 1. },
+                extra: (!zeros.is_empty()).then(|| {
+                    Box::new(RenderableCellExtra {
+                        zerowidth: Some(zeros),
+                        hyperlink: None,
+                    })
+                }),
+            });
+        }
+        drop(term);
+        if old_cursor != self.native_cursor
+            || old_background != self.background
+            || self.scratch != self.cells
+        {
+            self.previous = None;
+            std::mem::swap(&mut self.cells, &mut self.scratch);
+        }
+        size
+    }
+
+    fn after_layout(&mut self, _: &mut AfterLayoutContext, _: &AppContext) {}
+
+    fn paint(&mut self, origin: Vector2F, ctx: &mut PaintContext, _: &AppContext) {
+        self.origin = Some(Point::from_vec2f(origin, ctx.scene.z_index()));
+        let [width, height] = self.prefs.cell.map(f32::from);
+        let cell = vec2f(width, height);
+        if let Some(cursor) = &self.cursor {
+            cursor.set(RectF::new(origin + self.cursor_offset, cell));
+        }
+        let size = self.size.unwrap();
+        let scale = ctx.scene.scale_factor();
+        let pixels = pixel_bounds(origin, size, scale);
+        let dimensions = [pixels.width() as i32, pixels.height() as i32];
+        if dimensions[0] <= 0 || dimensions[1] <= 0 {
+            return;
+        }
+        if self
+            .previous
+            .as_ref()
+            .is_none_or(|p| p.dimensions != dimensions || p.scale != scale)
+        {
+            let mut renderer = self.renderer.borrow_mut();
+            let image = match renderer.draw(
+                dimensions,
+                scale,
+                &self.prefs,
+                rgb(self.background),
+                self.cells.iter().cloned(),
+                self.native_cursor,
+            ) {
+                Ok(image) => image,
+                Err(error) => {
+                    renderer.report_failure(error);
+                    return;
+                }
+            };
+            self.previous = Some(PaneImage {
+                dimensions,
+                scale,
+                image,
+            });
+        }
+        let image = self.previous.as_ref().unwrap().image.clone();
+        // Match each GL texel to a single Metal pixel, including fractional split positions.
+        ctx.scene
+            .draw_image(pixels * (1. / scale), image, 1., Default::default());
+    }
+    fn size(&self) -> Option<Vector2F> {
+        self.size
+    }
+    fn origin(&self) -> Option<Point> {
+        self.origin
+    }
+    fn dispatch_event(
+        &mut self,
+        event: &DispatchedEvent,
+        ctx: &mut EventContext,
+        _: &AppContext,
+    ) -> bool {
+        let action = match event.raw_event() {
+            Event::KeyDown { .. }
+            | Event::TypedCharacters { .. }
+            | Event::SetMarkedText { .. }
+            | Event::ClearMarkedText
+                if self.cursor.is_none() =>
+            {
+                return false;
+            }
+            Event::KeyDown {
+                keystroke,
+                is_composing: false,
+                chars,
+                details,
+            } => {
+                let mode = if self.terminal_input && !keystroke.cmd {
+                    *self.session.grid.lock().mode()
+                } else {
+                    alacritty_terminal::term::TermMode::empty()
+                };
+                let sequence = crate::terminal::encode(
+                    keystroke,
+                    mode,
+                    details.key_without_modifiers.as_deref(),
+                    chars,
+                );
+                if !keystroke.cmd && !keystroke.ctrl && sequence.is_none() {
+                    return false;
+                }
+                Action::Key(keystroke.clone(), sequence)
+            }
+            Event::TypedCharacters { chars } => Action::Text(chars.clone()),
+            Event::SetMarkedText {
+                marked_text,
+                selected_range,
+            } => Action::Marked(marked_text.clone(), selected_range.end),
+            Event::ClearMarkedText => Action::Marked(String::new(), 0),
+            Event::ScrollWheel {
+                position,
+                modifiers,
+                delta,
+                precise,
+            } if (modifiers.ctrl || modifiers.cmd) && delta.y() != 0. => {
+                if !self
+                    .bounds()
+                    .is_some_and(|bounds| bounds.contains_point(*position))
+                {
+                    return false;
+                }
+                Action::ZoomPane(self.id, delta.y(), *precise)
+            }
+            other => {
+                let Some(bounds) = self.bounds() else {
+                    return false;
+                };
+                let (position, shift, event) = match other {
+                    Event::MouseMoved {
+                        position,
+                        shift: false,
+                        is_synthetic: false,
+                        ..
+                    } if self
+                        .session
+                        .grid
+                        .lock()
+                        .mode()
+                        .contains(alacritty_terminal::term::TermMode::MOUSE_MOTION) =>
+                    {
+                        (position, false, Pointer::Motion)
+                    }
+                    Event::RightMouseDown {
+                        position, shift, ..
+                    } => (position, *shift, Pointer::Right(*position)),
+                    Event::LeftMouseDown {
+                        position,
+                        modifiers,
+                        ..
+                    } => (position, modifiers.shift, Pointer::Press),
+                    Event::LeftMouseDragged {
+                        position,
+                        modifiers,
+                    } => (position, modifiers.shift, Pointer::Drag),
+                    Event::LeftMouseUp {
+                        position,
+                        modifiers,
+                    } => (position, modifiers.shift, Pointer::Release),
+                    Event::ScrollWheel {
+                        position,
+                        modifiers,
+                        delta,
+                        precise,
+                    } if delta.y() != 0. => {
+                        let lines = if *precise {
+                            delta.y() / f32::from(self.prefs.cell[1])
+                        } else {
+                            delta.y() * 3.
+                        };
+                        (
+                            position,
+                            modifiers.shift,
+                            Pointer::Scroll(
+                                lines.abs().ceil().min(100.) as i32 * lines.signum() as i32,
+                            ),
+                        )
+                    }
+                    _ => return false,
+                };
+                if !bounds.contains_point(*position) {
+                    return false;
+                }
+                let local = *position - bounds.origin();
+                Action::Mouse(self.id, local.x(), local.y(), event, shift)
+            }
+        };
+        ctx.dispatch_typed_action(action);
+        true
+    }
+}

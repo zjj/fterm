@@ -1,0 +1,8 @@
+target/
+*.app/
+*.dSYM/
+.DS_Store
+/.vscode/
+/.idea/
+/.env
+*.log

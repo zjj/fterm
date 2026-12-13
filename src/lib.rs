@@ -1,0 +1,1005 @@
+mod about;
+mod grid;
+mod native;
+mod panes;
+mod settings;
+mod workspace;
+pub use settings::install as install_settings;
+#[path = "../vendor/alacritty/alacritty/src/macos/proc.rs"]
+mod proc;
+mod sidebar;
+#[path = "../vendor/warp/app/src/workspace/tab_group.rs"]
+mod tab_group;
+mod terminal;
+
+mod tab {
+    pub type SelectedTabColor = Option<warpui::color::ColorU>;
+}
+
+use alacritty_terminal::{event::Event, tty};
+use panes::{Direction, PaneNode};
+use pathfinder_geometry::{
+    rect::RectF,
+    vector::{Vector2F, vec2f},
+};
+use settings::{Colors, Preferences, SettingsPanel, Store};
+use sidebar::{Field, Menu, Panel};
+use std::{borrow::Cow, cell::Cell, path::PathBuf, rc::Rc};
+use tab_group::{TabGroup, TabGroupId};
+use terminal::{GridSize, Pointer, Session};
+use unicode_segmentation::UnicodeSegmentation;
+use warpui::{
+    AddWindowOptions, AppContext, AssetProvider, CursorInfo, Element, Entity, SingletonEntity,
+    TypedActionView, View, ViewContext,
+    clipboard::ClipboardContent,
+    elements::{
+        Container, CrossAxisAlignment, DispatchEventResult, DraggableState, EventHandler, Expanded,
+        Flex, MouseStateHandle, ParentElement, Text,
+    },
+    fonts::{Cache, FamilyId},
+    keymap::Keystroke,
+    platform::{self, TerminationMode, WindowBounds},
+};
+
+pub struct Assets;
+
+fn delete_grapheme(input: &mut String) {
+    if let Some((i, _)) = input.grapheme_indices(true).next_back() {
+        input.truncate(i);
+    }
+}
+impl AssetProvider for Assets {
+    fn get(&self, path: &str) -> anyhow::Result<Cow<'_, [u8]>> {
+        macro_rules! icons {
+            ($($name:literal),*)=>{match path {
+                $($name=>include_bytes!(concat!("../vendor/warp/app/assets/bundled/svg/",$name)) as &[u8],)*
+                _=>anyhow::bail!("Unknown bundled icon: {path}"),
+            }};
+        }
+        Ok(Cow::Borrowed(icons!(
+            "terminal.svg",
+            "plus.svg",
+            "folder.svg",
+            "settings.svg",
+            "gear.svg",
+            "chevron-down.svg",
+            "chevron-right.svg",
+            "left-panel-close.svg",
+            "left-panel-open.svg",
+            "search.svg"
+        )))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Target {
+    Tab(u64),
+    Group(TabGroupId),
+    End,
+}
+
+#[derive(Clone, Debug)]
+enum Action {
+    ConfirmClose,
+    Settings,
+    Apply(Preferences),
+    EditSetting(settings::Field),
+    ToggleFonts,
+    SettingsPage(settings::Page),
+    Add,
+    Split(Direction),
+    Focus(u64),
+    ClosePane(u64),
+    Divider(warpui::EntityId, bool),
+    Resize(Option<Vector2F>),
+    ViewPanes(bool),
+    Close(u64),
+    Toggle,
+    NewGroup(u64),
+    Ungroup(TabGroupId),
+    Click(Target),
+    Menu(Menu),
+    Dismiss,
+    Density(bool),
+    Primary(Field),
+    Secondary(Field),
+    HoverDetails,
+    RightPaste,
+    SelectAll,
+    Rename(Target),
+    Reset(u64),
+    Move(u64, Target),
+    Search,
+    Key(Keystroke, Option<String>),
+    Text(String),
+    Marked(String, usize),
+    Mouse(u64, f32, f32, Pointer, bool),
+    ZoomPane(u64, f32, bool),
+}
+
+struct Pane {
+    zoom: Option<(u8, [u16; 2])>,
+    zoom_remainder: f32,
+    explicit_command: bool,
+    id: u64,
+    session: Rc<Session>,
+    title: String,
+    directory: Option<PathBuf>,
+    branch: Option<String>,
+    branch_check: Option<std::time::Instant>,
+    mouse: MouseStateHandle,
+}
+
+impl Pane {
+    fn zoom_by(&mut self, prefs: &Preferences, delta: f32, precise: bool) -> anyhow::Result<bool> {
+        let steps = if precise {
+            // Accumulate trackpad pixels rather than changing size on every small movement.
+            self.zoom_remainder += delta / 40.;
+            let steps = self.zoom_remainder.trunc();
+            self.zoom_remainder -= steps;
+            steps
+        } else {
+            self.zoom_remainder = 0.;
+            delta.signum()
+        };
+        let current = self.zoom.map_or(prefs.font_size, |(size, _)| size);
+        let size = (f32::from(current) + steps).clamp(9., 32.) as u8;
+        if size != current {
+            self.zoom = if size == prefs.font_size {
+                None
+            } else {
+                let mut local = Preferences {
+                    font_size: size,
+                    ..prefs.clone()
+                };
+                local.measure_font()?;
+                Some((size, local.cell))
+            };
+        }
+        Ok(size != current)
+    }
+
+    fn busy(&self) -> bool {
+        self.explicit_command || self.session.busy()
+    }
+}
+
+struct Tab {
+    id: u64,
+    root: PaneNode,
+    panes: Vec<Pane>,
+    focused: u64,
+    name: Option<String>,
+    group: Option<TabGroupId>,
+    mouse: MouseStateHandle,
+    drag: DraggableState,
+}
+
+impl Tab {
+    fn pane(&self, id: u64) -> &Pane {
+        self.panes
+            .iter()
+            .find(|p| p.id == id)
+            .expect("pane tree and sessions must agree")
+    }
+    fn focused(&self) -> &Pane {
+        self.pane(self.focused)
+    }
+    fn title(&self) -> &str {
+        self.name.as_ref().unwrap_or(&self.focused().title)
+    }
+}
+
+struct Group {
+    data: TabGroup,
+    mouse: MouseStateHandle,
+    menu_mouse: MouseStateHandle,
+}
+
+struct Workspace {
+    persistent: bool,
+    find: Option<terminal::Find>,
+    prefs: Preferences,
+    settings: SettingsPanel,
+    colors: Colors,
+    settings_warning: Option<String>,
+    tabs: Vec<Tab>,
+    groups: Vec<Group>,
+    next: u64,
+    active: u64,
+    tx: async_channel::Sender<(u64, Event)>,
+    panel: Panel,
+    grid_pressed: Option<u64>,
+    resizing: Option<warpui::EntityId>,
+    ui: FamilyId,
+    mono: FamilyId,
+    renderer: Rc<std::cell::RefCell<native::TerminalRenderer>>,
+    marked: String,
+    marked_caret: usize,
+    cursor: Rc<Cell<RectF>>,
+    error: Option<String>,
+    hold: bool,
+}
+
+pub fn open(ctx: &mut AppContext, shell: Option<tty::Shell>, hold: bool) {
+    open_window(ctx, shell, hold, None);
+}
+
+pub use workspace::{reopen, save as save_workspace};
+
+fn ensure_settings(ctx: &mut AppContext) {
+    if !ctx.has_singleton_model::<Store>() {
+        let home = std::env::home_dir().expect("Cannot locate the macOS home directory");
+        install_settings(
+            ctx,
+            home.join("Library/Application Support/NewTerm/settings.json"),
+        );
+    }
+}
+
+fn open_window(
+    ctx: &mut AppContext,
+    shell: Option<tty::Shell>,
+    hold: bool,
+    saved: Option<workspace::Window>,
+) -> warpui::WindowId {
+    ensure_settings(ctx);
+    let [width, height] = Store::as_ref(ctx).prefs.window_size;
+    let options = AddWindowOptions {
+        title: Some("fterm".into()),
+        window_bounds: WindowBounds::ExactSize(vec2f(width.into(), height.into())),
+        ..Default::default()
+    };
+    ctx.add_window(options, move |ctx| {
+        let (tx, rx) = async_channel::unbounded();
+        let (errors, render_errors) = async_channel::bounded(1);
+        ctx.spawn_stream_local(
+            render_errors,
+            |view: &mut Workspace, message, ctx| {
+                view.error = Some(message);
+                ctx.notify();
+            },
+            |_, _| {},
+        );
+        let (ui, mono) = Cache::handle(ctx).update(ctx, |cache, _| {
+            (
+                cache
+                    .get_or_load_system_font("Helvetica Neue")
+                    .expect("missing Helvetica Neue"),
+                cache
+                    .get_or_load_system_font("Menlo")
+                    .expect("missing Menlo"),
+            )
+        });
+        let store = Store::as_ref(ctx);
+        let prefs = store.prefs.clone();
+        let settings_warning = store.error.clone().or_else(|| store.font_warning.clone());
+        ctx.subscribe_to_model(
+            &Store::handle(ctx),
+            |workspace: &mut Workspace, _, prefs, ctx| {
+                if workspace.prefs.font_size != prefs.font_size
+                    || workspace.prefs.font_family != prefs.font_family
+                {
+                    for pane in workspace.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
+                        pane.zoom = None;
+                        pane.zoom_remainder = 0.;
+                    }
+                }
+                workspace.prefs = prefs.clone();
+                workspace.colors = prefs.theme.colors();
+                workspace.settings_warning = None;
+                ctx.notify();
+            },
+        );
+        let mut workspace = Workspace {
+            persistent: shell.is_none(),
+            find: None,
+            colors: prefs.theme.colors(),
+            prefs,
+            settings: SettingsPanel::default(),
+            settings_warning,
+            tabs: vec![],
+            groups: vec![],
+            active: 0,
+            next: 1,
+            tx,
+            panel: Panel::default(),
+            grid_pressed: None,
+            resizing: None,
+            ui,
+            mono,
+            renderer: Rc::new(std::cell::RefCell::new(native::TerminalRenderer::new(
+                errors,
+            ))),
+            cursor: Rc::new(Cell::new(RectF::new(vec2f(0., 0.), vec2f(8., 18.)))),
+            marked: String::new(),
+            marked_caret: 0,
+            error: None,
+            hold,
+        };
+        if let Some(saved) = saved {
+            if let Err(err) = workspace.restore(saved) {
+                workspace.tabs.clear();
+                workspace.groups.clear();
+                workspace.persistent = false;
+                workspace.add(None);
+                workspace.settings_warning = Some(format!("Workspace restore failed: {err}"));
+            }
+        } else {
+            workspace.add(shell);
+        }
+        ctx.spawn_stream_local(
+            rx,
+            |view: &mut Workspace, (id, event), ctx| view.on_event(id, event, ctx),
+            |_, _| {},
+        );
+        ctx.focus_self();
+        workspace
+    })
+    .0
+}
+
+impl Workspace {
+    fn index(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+    fn current(&self) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == self.active)
+    }
+    fn current_pane(&self) -> Option<&Pane> {
+        self.current().map(Tab::focused)
+    }
+    fn owner(&self, id: u64) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|t| t.panes.iter().any(|p| p.id == id))
+    }
+    fn group_mut(&mut self, id: TabGroupId) -> Option<&mut TabGroup> {
+        self.groups
+            .iter_mut()
+            .find(|g| g.data.id == id)
+            .map(|g| &mut g.data)
+    }
+    fn select(&mut self, id: u64) {
+        self.find = None;
+        let Some(i) = self.index(id) else { return };
+        if let Some(g) = self.tabs[i].group.and_then(|g| self.group_mut(g)) {
+            g.collapsed = false;
+        }
+        self.active = id;
+        self.grid_pressed = None;
+        self.resizing = None;
+        self.panel.cancel();
+        self.marked.clear();
+        self.panel.reveal(id);
+    }
+    fn start_pane(&mut self, shell: Option<tty::Shell>) -> Option<Pane> {
+        let working_directory = self
+            .current_pane()
+            .and_then(|t| t.session.directory().or_else(|| t.directory.clone()))
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        self.start_in(shell, working_directory)
+    }
+    fn start_in(
+        &mut self,
+        shell: Option<tty::Shell>,
+        working_directory: Option<PathBuf>,
+    ) -> Option<Pane> {
+        let id = self.next;
+        let explicit_command = shell.is_some();
+        let size = self.current_pane().map_or_else(
+            || {
+                let [w, h] = self.prefs.window_size;
+                let [cw, ch] = self.prefs.cell;
+                let inset = 2. * PANE_PADDING;
+                let columns = (f32::from(w) - sidebar::DEFAULT_WIDTH - inset) / f32::from(cw);
+                let lines = (f32::from(h) - TITLE_HEIGHT - inset) / f32::from(ch);
+                GridSize(
+                    (columns as usize).max(2),
+                    (lines as usize).max(1),
+                    self.prefs.cell,
+                )
+            },
+            |t| t.session.size.get(),
+        );
+        let mut options = tty::Options {
+            working_directory: working_directory.clone(),
+            shell,
+            ..Default::default()
+        };
+        if let Err(err) = self.prefs.apply_shell(&mut options) {
+            self.settings_warning = Some(format!(
+                "{err}. Using system shell. Open Settings (⌘,) to fix."
+            ));
+        }
+        let session = match Session::start(id, self.tx.clone(), size, options) {
+            Ok(session) => Rc::new(session),
+            Err(err) => {
+                self.error = Some(format!("Cannot open local shell: {err}"));
+                return None;
+            }
+        };
+        self.error = None;
+        self.next += 1;
+        Some(Pane {
+            zoom: None,
+            zoom_remainder: 0.,
+            explicit_command,
+            id,
+            session,
+            title: "Terminal".into(),
+            directory: working_directory,
+            branch: None,
+            branch_check: None,
+            mouse: Default::default(),
+        })
+    }
+    fn add(&mut self, shell: Option<tty::Shell>) {
+        let Some(pane) = self.start_pane(shell) else {
+            return;
+        };
+        let id = pane.id;
+        let group = self.current().and_then(|t| t.group);
+        let index = self.index(self.active).map_or(0, |i| i + 1);
+        self.tabs.insert(
+            index,
+            Tab {
+                id,
+                root: PaneNode::Leaf(id),
+                focused: id,
+                panes: vec![pane],
+                name: None,
+                group,
+                mouse: Default::default(),
+                drag: Default::default(),
+            },
+        );
+        self.select(id);
+    }
+    fn split(&mut self, direction: Direction) {
+        let Some(i) = self.index(self.active) else {
+            return;
+        };
+        self.panel.cancel();
+        let Some(pane) = self.start_pane(None) else {
+            return;
+        };
+        self.tabs[i].insert_pane(pane, direction);
+        self.select(self.active);
+    }
+    fn close_pane(&mut self, id: u64, ctx: &mut ViewContext<Self>) {
+        if self.current_pane().is_some_and(|p| p.id == id) {
+            self.find = None;
+        }
+        let Some(i) = self.owner(id) else { return };
+        if self.tabs[i].panes.len() == 1 {
+            self.close(self.tabs[i].id, ctx);
+            return;
+        }
+        let tab = &mut self.tabs[i];
+        let focused = tab.focused == id;
+        tab.remove_pane(id);
+        if tab.id == self.active {
+            self.panel.cancel();
+            self.resizing = None;
+            if focused {
+                self.marked.clear();
+                self.grid_pressed = None;
+            }
+        }
+    }
+    fn prune(&mut self) {
+        self.groups
+            .retain(|g| self.tabs.iter().any(|t| t.group == Some(g.data.id)));
+    }
+    fn close(&mut self, id: u64, ctx: &mut ViewContext<Self>) {
+        let Some(i) = self.index(id) else { return };
+        self.tabs.remove(i);
+        self.prune();
+        self.panel.cancel();
+        if self.tabs.is_empty() {
+            if ctx.window_ids().count() == 1 {
+                ctx.terminate_app(TerminationMode::Cancellable, None);
+            } else {
+                ctx.close_window();
+            }
+        } else if self.active == id {
+            self.select(self.tabs[i.min(self.tabs.len() - 1)].id);
+        }
+    }
+    fn move_tab(&mut self, id: u64, target: Target) {
+        let Some(from) = self.index(id) else { return };
+        let (at, group) = match target {
+            Target::Tab(other) => {
+                let Some(i) = self.index(other) else { return };
+                (i + usize::from(from < i), self.tabs[i].group)
+            }
+            Target::Group(g) => {
+                let Some(i) = self.tabs.iter().rposition(|t| t.group == Some(g)) else {
+                    return;
+                };
+                (i + 1, Some(g))
+            }
+            Target::End => (self.tabs.len(), None),
+        };
+        let mut tab = self.tabs.remove(from);
+        tab.group = group;
+        self.tabs.insert(at - usize::from(from < at), tab);
+        self.prune();
+        self.select(id);
+    }
+    fn on_event(&mut self, id: u64, event: Event, ctx: &mut ViewContext<Self>) {
+        let Some(i) = self.owner(id) else { return };
+        let visible = self.tabs[i].id == self.active;
+        let tab = self.tabs[i].panes.iter_mut().find(|p| p.id == id).unwrap();
+        match event {
+            Event::Wakeup => {
+                let mut directory_changed = false;
+                if let Some(cwd) = tab.session.directory()
+                    && tab.directory.as_ref() != Some(&cwd)
+                {
+                    tab.directory = Some(cwd);
+                    tab.branch = None;
+                    tab.branch_check = None;
+                    directory_changed = true;
+                } else if !visible {
+                    return;
+                }
+                if self.panel.needs_branch() {
+                    tab.refresh_branch(ctx);
+                }
+                // Grid reads live PTY content during layout; reuse the existing view tree.
+                if !directory_changed
+                    && let Some(window) = ctx.windows().platform_window(ctx.window_id())
+                {
+                    window.as_ctx().request_redraw();
+                    return;
+                }
+            }
+            Event::Title(title) => tab.title = title,
+            Event::ResetTitle => tab.title = "Terminal".into(),
+            Event::PtyWrite(text) => tab.session.write(text),
+            Event::ColorRequest(n, fmt) => tab.session.write(fmt(grid::palette(self.colors, n))),
+            Event::TextAreaSizeRequest(fmt) => {
+                tab.session.write(fmt(tab.session.size.get().window()))
+            }
+            Event::Exit if self.hold && id == 1 => tab.title = "Exited".into(),
+            Event::Exit => self.close_pane(id, ctx),
+            _ => return,
+        }
+        ctx.notify();
+    }
+    fn search_output(&mut self, advance: bool, forward: bool) {
+        if let Some(session) = self.current_pane().map(|p| p.session.clone())
+            && let Some(find) = &mut self.find
+        {
+            find.search(&session, advance, forward);
+        }
+    }
+    fn key(&mut self, k: &Keystroke, sequence: Option<&String>, ctx: &mut ViewContext<Self>) {
+        if matches!(self.panel.menu, Some(Menu::Confirm(..))) {
+            if k.key == "escape" || k.key == "enter" {
+                self.panel.cancel();
+            }
+            return;
+        }
+        if k.cmd && k.key == "," {
+            self.find = None;
+            self.show_settings();
+            return;
+        }
+        if matches!(self.panel.menu, Some(Menu::Settings)) {
+            match k.key.as_str() {
+                "escape" if self.settings.choosing_font => self.toggle_fonts(),
+                "escape" => {
+                    self.marked.clear();
+                    self.settings.error = None;
+                    if self.settings.edit.take().is_none() {
+                        self.panel.cancel();
+                    }
+                }
+                "enter" | "numpadenter" => self.submit_setting(ctx),
+                "backspace" => {
+                    if let Some((_, input)) = &mut self.settings.edit {
+                        delete_grapheme(input);
+                    }
+                }
+                "v" if k.cmd => {
+                    if let Some((_, input)) = &mut self.settings.edit {
+                        input.push_str(ctx.clipboard().read().plain_text.trim());
+                    }
+                }
+                "q" if k.cmd => ctx.terminate_app(TerminationMode::Cancellable, None),
+                _ => (),
+            }
+            return;
+        }
+        if self.panel.menu.take().is_some() && !k.cmd {
+            return;
+        }
+        if k.cmd && k.key.eq_ignore_ascii_case("f") {
+            self.panel.cancel();
+            self.marked.clear();
+            self.find = Some(Default::default());
+            return;
+        }
+        if let Some(find) = &mut self.find {
+            match k.key.to_ascii_lowercase().as_str() {
+                "escape" => {
+                    self.find = None;
+                    self.marked.clear();
+                    return;
+                }
+                "backspace" => {
+                    delete_grapheme(&mut find.query);
+                    self.search_output(false, false);
+                    return;
+                }
+                "enter" | "numpadenter" => {
+                    self.search_output(true, !k.shift);
+                    return;
+                }
+                "g" if k.cmd => {
+                    self.search_output(true, !k.shift);
+                    return;
+                }
+                "v" if k.cmd => {
+                    find.query.push_str(
+                        ctx.clipboard()
+                            .read()
+                            .plain_text
+                            .lines()
+                            .next()
+                            .unwrap_or_default(),
+                    );
+                    self.search_output(false, false);
+                    return;
+                }
+                _ if !k.cmd => return,
+                _ => (),
+            }
+        }
+        if k.cmd {
+            match k.key.to_ascii_lowercase().as_str() {
+                "q" => ctx.terminate_app(TerminationMode::Cancellable, None),
+                "n" => open(ctx, None, false),
+                "t" => self.add(None),
+                "d" => self.split(if k.shift {
+                    Direction::Down
+                } else {
+                    Direction::Right
+                }),
+                "w" => {
+                    if let Some(pane) = self.current_pane() {
+                        self.request_close(workspace::Close::Pane(pane.id), ctx);
+                    }
+                }
+                "b" if k.shift => self.toggle(),
+                "c" => {
+                    if let Some(text) = self
+                        .current_pane()
+                        .and_then(|t| t.session.grid.lock().selection_to_string())
+                    {
+                        ctx.clipboard().write(ClipboardContent {
+                            plain_text: text,
+                            ..Default::default()
+                        });
+                    }
+                }
+                "v" => {
+                    let text = ctx.clipboard().read().plain_text;
+                    if let Some(input) = self.panel.input() {
+                        input.push_str(&text);
+                    } else if let Some(t) = self.current_pane() {
+                        t.session.paste(text);
+                    }
+                }
+                key if !self.tabs.is_empty() => {
+                    let n = self.tabs.len();
+                    let i = self.index(self.active).unwrap();
+                    let index = match key {
+                        "[" | "{" if k.shift => (i + n - 1) % n,
+                        "]" | "}" if k.shift => (i + 1) % n,
+                        "9" => n - 1,
+                        _ => match key.parse::<usize>() {
+                            Ok(v @ 1..=8) if v <= n => v - 1,
+                            _ => return,
+                        },
+                    };
+                    self.select(self.tabs[index].id);
+                }
+                _ => (),
+            }
+        } else if self.panel.edit.is_some() {
+            match k.key.as_str() {
+                "escape" => self.panel.cancel(),
+                "backspace" => {
+                    delete_grapheme(self.panel.input().unwrap());
+                }
+                "enter" | "numpadenter" => self.commit(),
+                _ => (),
+            }
+        } else if let Some(t) = self.current_pane()
+            && let Some(text) = sequence
+        {
+            t.session.input(text.clone());
+        }
+    }
+    fn toggle(&mut self) {
+        self.panel.hidden = !self.panel.hidden;
+        self.panel.cancel();
+        self.panel.reveal(self.active);
+    }
+}
+
+const PANE_PADDING: f32 = 12.;
+const TITLE_HEIGHT: f32 = 28.;
+
+impl Entity for Workspace {
+    type Event = ();
+}
+impl View for Workspace {
+    fn ui_name() -> &'static str {
+        "Workspace"
+    }
+    fn active_cursor_position(&self, _: &ViewContext<Self>) -> Option<CursorInfo> {
+        Some(CursorInfo {
+            position: self.cursor.get(),
+            font_size: self
+                .current_pane()
+                .and_then(|pane| pane.zoom)
+                .map_or(self.prefs.font_size, |(size, _)| size)
+                .into(),
+        })
+    }
+    fn render(&self, _: &AppContext) -> Box<dyn Element> {
+        let mut row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Stretch);
+        row.add_child(self.sidebar());
+        let mut right = Flex::column().with_cross_axis_alignment(CrossAxisAlignment::Stretch);
+        for err in self.settings_warning.iter().chain(&self.error) {
+            right.add_child(
+                Text::new_inline(err.clone(), self.ui, 13.)
+                    .with_color(self.colors.fg)
+                    .finish(),
+            );
+        }
+        if let Some(t) = self.current() {
+            right.add_child(Expanded::new(1., t.root.render(t, self)).finish());
+        }
+        row.add_child(
+            Expanded::new(
+                1.,
+                Container::new(right.finish())
+                    .with_uniform_padding(PANE_PADDING)
+                    .finish(),
+            )
+            .finish(),
+        );
+        let window = Flex::column()
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+            .with_child(self.title_bar())
+            .with_child(Expanded::new(1., row.finish()).finish())
+            .finish();
+        let content = Container::new(window)
+            .with_background_color(self.colors.bg)
+            .finish();
+        let content = EventHandler::new(content)
+            .with_always_handle()
+            .on_mouse_dragged(move |ctx, _, pos| {
+                ctx.dispatch_typed_action(Action::Resize(Some(pos)));
+                DispatchEventResult::PropagateToParent
+            })
+            .on_left_mouse_up(move |ctx, _, _| {
+                ctx.dispatch_typed_action(Action::Resize(None));
+                DispatchEventResult::PropagateToParent
+            })
+            .finish();
+        self.with_menu(content)
+    }
+}
+
+impl TypedActionView for Workspace {
+    type Action = Action;
+    fn handle_action(&mut self, action: &Action, ctx: &mut ViewContext<Self>) {
+        match *action {
+            Action::Settings => {
+                self.find = None;
+                self.show_settings();
+            }
+            Action::Apply(ref prefs) => self.save_preferences(prefs.clone(), ctx),
+            Action::ToggleFonts => self.toggle_fonts(),
+            Action::SettingsPage(page) => self.select_settings_page(page),
+            Action::EditSetting(field) => {
+                self.marked.clear();
+                self.settings.edit = Some((field, String::new()));
+                self.settings.error = None;
+            }
+            Action::Key(ref key, ref sequence) => self.key(key, sequence.as_ref(), ctx),
+            Action::Marked(ref text, _) if matches!(self.panel.menu, Some(Menu::Settings)) => {
+                if self.settings.edit.is_some() {
+                    self.marked.clone_from(text);
+                }
+            }
+            Action::Marked(ref text, caret) => {
+                self.marked.clone_from(text);
+                self.marked_caret = caret;
+            }
+            Action::Dismiss => {
+                self.marked.clear();
+                self.panel.cancel();
+            }
+            Action::Text(ref text) => {
+                self.marked.clear();
+                if matches!(self.panel.menu, Some(Menu::Settings)) {
+                    if let Some((_, input)) = &mut self.settings.edit {
+                        input.push_str(text);
+                    }
+                } else if let Some(find) = &mut self.find {
+                    find.query.push_str(text);
+                    self.search_output(false, false);
+                } else if let Some(input) = self.panel.input() {
+                    input.push_str(text);
+                } else if self.panel.menu.is_none()
+                    && let Some(t) = self.current_pane()
+                {
+                    t.session.input(text.clone());
+                }
+            }
+            Action::Split(direction) => self.split(direction),
+            Action::Focus(id) => {
+                if let Some(i) = self.owner(id) {
+                    self.tabs[i].focused = id;
+                    self.select(self.tabs[i].id);
+                }
+            }
+            Action::ClosePane(id) => self.request_close(workspace::Close::Pane(id), ctx),
+            Action::Divider(id, reset) => {
+                self.grid_pressed = None;
+                self.resizing = (!reset).then_some(id);
+                if reset && let Some(i) = self.index(self.active) {
+                    self.tabs[i].root.resize(id, None, ctx);
+                }
+            }
+            Action::Resize(position) => {
+                if self.resizing.is_none() {
+                    return;
+                }
+                if let (Some(id), Some(pos), Some(i)) =
+                    (self.resizing, position, self.index(self.active))
+                {
+                    self.tabs[i].root.resize(id, Some(pos), ctx);
+                } else {
+                    self.resizing = None;
+                }
+            }
+            Action::ZoomPane(id, delta, precise) => {
+                if self.panel.menu.is_some() {
+                    return;
+                }
+                let Some(i) = self.index(self.active) else {
+                    return;
+                };
+                let Some(pane) = self.tabs[i].panes.iter_mut().find(|pane| pane.id == id) else {
+                    return;
+                };
+                match pane.zoom_by(&self.prefs, delta, precise) {
+                    Ok(false) => return,
+                    Ok(true) => (),
+                    Err(err) => self.error = Some(format!("Cannot resize terminal font: {err}")),
+                }
+            }
+            Action::Mouse(id, x, y, event, shift) => {
+                if self.panel.menu.is_some() {
+                    return;
+                }
+                match event {
+                    Pointer::Press => self.grid_pressed = Some(id),
+                    Pointer::Drag | Pointer::Release if self.grid_pressed != Some(id) => return,
+                    Pointer::Release | Pointer::Right(_) => self.grid_pressed = None,
+                    _ => (),
+                }
+                let Some(i) = self.index(self.active) else {
+                    return;
+                };
+                if !self.tabs[i].panes.iter().any(|p| p.id == id) {
+                    return;
+                }
+                if matches!(event, Pointer::Press | Pointer::Right(_)) {
+                    self.find = None;
+                    self.panel.cancel();
+                    self.resizing = None;
+                    if self.tabs[i].focused != id {
+                        self.marked.clear();
+                        self.tabs[i].focused = id;
+                    }
+                }
+                let t = self.tabs[i].pane(id);
+                if let Some(selected) = t.session.pointer(x, y, event, shift)
+                    && let Pointer::Right(position) = event
+                {
+                    if !shift && self.panel.right_paste {
+                        t.session.paste(ctx.clipboard().read().plain_text);
+                    } else {
+                        self.panel.menu = Some(Menu::Terminal(position, selected));
+                    }
+                }
+            }
+            Action::SelectAll => {
+                self.panel.cancel();
+                if let Some(t) = self.current_pane() {
+                    t.session.select_all();
+                }
+            }
+            Action::Density(_)
+            | Action::Primary(_)
+            | Action::Secondary(_)
+            | Action::HoverDetails => {
+                self.panel.configure(action);
+                if self.panel.needs_branch() {
+                    for tab in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+                        tab.refresh_branch(ctx);
+                    }
+                }
+            }
+            Action::Close(id) => self.request_close(workspace::Close::Tab(id), ctx),
+            Action::ConfirmClose => {
+                if let Some(Menu::Confirm(target, ..)) = self.panel.menu.take() {
+                    self.finish_close(target, ctx);
+                }
+            }
+            Action::Add => self.add(None),
+            Action::Toggle => self.toggle(),
+            _ => {
+                self.find = None;
+                self.panel_action(action)
+            }
+        }
+        ctx.notify();
+    }
+}
+
+pub fn app_builder() -> platform::AppBuilder {
+    let builder = platform::AppBuilder::new(workspace::callbacks(), Box::new(Assets), None);
+    #[cfg(target_os = "macos")]
+    let builder = {
+        let mut builder = builder;
+        about::install_menu(&mut builder);
+        builder
+    };
+    builder
+}
+
+pub fn run() -> anyhow::Result<()> {
+    tty::setup_env();
+    let mut args = std::env::args().skip(1);
+    let mut hold = false;
+    let mut shell = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--hold" => hold = true,
+            "--version" => {
+                println!(
+                    "fterm {} (WarpUI Metal + Alacritty OpenGL)",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Ok(());
+            }
+            "-e" | "--command" => {
+                shell = Some(tty::Shell::new(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("expected command after -e"))?,
+                    args.collect(),
+                ));
+                break;
+            }
+            _ => anyhow::bail!("Unsupported argument: {arg}"),
+        }
+    }
+    app_builder().run(move |ctx| {
+        if shell.is_some() {
+            open(ctx, shell, hold);
+        } else {
+            workspace::reopen(ctx, hold);
+        }
+    })
+}

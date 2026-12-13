@@ -1,0 +1,751 @@
+use std::cell::Cell;
+use std::os::fd::{AsRawFd, RawFd};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Boundary, Direction, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::TermMode;
+use alacritty_terminal::term::search::RegexSearch;
+use alacritty_terminal::{Term, tty};
+use async_channel::Sender;
+use warpui::keymap::Keystroke;
+
+use crate::proc;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct GridSize(pub usize, pub usize, pub [u16; 2]);
+
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.1
+    }
+    fn screen_lines(&self) -> usize {
+        self.1
+    }
+    fn columns(&self) -> usize {
+        self.0
+    }
+}
+
+impl GridSize {
+    pub fn window(self) -> WindowSize {
+        WindowSize {
+            num_lines: self.1 as u16,
+            num_cols: self.0 as u16,
+            cell_width: self.2[0],
+            cell_height: self.2[1],
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Proxy {
+    id: u64,
+    tx: Sender<(u64, Event)>,
+}
+
+impl EventListener for Proxy {
+    fn send_event(&self, event: Event) {
+        // The receiver is dropped when Warp closes the owning window.
+        let _ = self.tx.try_send((self.id, event));
+    }
+}
+
+pub struct Session {
+    pub grid: Arc<FairMutex<Term<Proxy>>>,
+    pub size: Cell<GridSize>,
+    sender: EventLoopSender,
+    pid: i32,
+    master: RawFd,
+}
+
+impl Session {
+    pub fn start(
+        id: u64,
+        tx: Sender<(u64, Event)>,
+        size: GridSize,
+        options: tty::Options,
+    ) -> anyhow::Result<Self> {
+        let proxy = Proxy { id, tx };
+        let grid = Arc::new(FairMutex::new(Term::new(
+            alacritty_terminal::term::Config {
+                kitty_keyboard: true,
+                ..Default::default()
+            },
+            &size,
+            proxy.clone(),
+        )));
+        let pty = tty::new(&options, size.window(), id)?;
+        let pid = pty.child().id() as i32;
+        let master = pty.file().as_raw_fd();
+        let io = EventLoop::new(grid.clone(), proxy, pty, true, false)?;
+        let sender = io.channel();
+        io.spawn();
+        Ok(Self {
+            grid,
+            size: Cell::new(size),
+            sender,
+            pid,
+            master,
+        })
+    }
+
+    pub fn directory(&self) -> Option<PathBuf> {
+        // The login wrapper may be the child while the shell owns the terminal.
+        let foreground = unsafe { libc::tcgetpgrp(self.master) };
+        proc::cwd(if foreground > 0 { foreground } else { self.pid }).ok()
+    }
+
+    pub fn busy(&self) -> bool {
+        // The default macOS PTY launches login, whose child is the interactive shell.
+        let foreground = unsafe { libc::tcgetpgrp(self.master) };
+        if foreground <= 0 {
+            return true;
+        }
+        let mut name = [0u8; 64];
+        let len =
+            unsafe { libc::proc_name(foreground, name.as_mut_ptr().cast(), name.len() as u32) };
+        if len <= 0
+            || !matches!(
+                &name[..len as usize],
+                b"bash" | b"zsh" | b"sh" | b"fish" | b"dash" | b"ksh" | b"tcsh" | b"nu"
+            )
+        {
+            return true;
+        }
+        let child = |pid| {
+            let mut children = [0i32; 2];
+            let n = unsafe {
+                libc::proc_listchildpids(
+                    pid,
+                    children.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&children) as i32,
+                )
+            };
+            (n, children[0])
+        };
+        if foreground != self.pid && child(self.pid) != (1, foreground) {
+            return true;
+        }
+        child(foreground).0 != 0
+    }
+
+    fn send(&self, msg: Msg) {
+        if let Err(err) = self.sender.send(msg) {
+            eprintln!("PTY {}: {err:?}", self.pid);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Find {
+    pub query: String,
+    pub status: String,
+}
+
+impl Find {
+    pub fn search(&mut self, session: &Session, advance: bool, forward: bool) {
+        let mut term = session.grid.lock();
+        let last = term.selection.take().and_then(|s| s.to_range(&term));
+        self.status.clear();
+        if self.query.is_empty() {
+            return;
+        }
+        let Ok(mut regex) = RegexSearch::new(&regex_syntax::escape(&self.query)) else {
+            self.status = "Search too complex".into();
+            return;
+        };
+        let mut origin = Point::new(term.bottommost_line(), term.last_column());
+        if advance && let Some(last) = last {
+            origin = if forward {
+                last.end.add(&*term, Boundary::None, 1)
+            } else {
+                last.start.sub(&*term, Boundary::None, 1)
+            };
+        }
+        let (direction, side) = if forward {
+            (Direction::Right, Side::Left)
+        } else {
+            (Direction::Left, Side::Right)
+        };
+        if let Some(found) = term.search_next(&mut regex, origin, direction, side, None) {
+            term.scroll_to_point(*found.start());
+            let mut selection = Selection::new(SelectionType::Simple, *found.start(), Side::Left);
+            selection.update(*found.end(), Side::Right);
+            term.selection = Some(selection);
+        } else {
+            self.status = "No matches".into();
+        }
+    }
+}
+impl Session {
+    pub fn resize(&self, size: GridSize) {
+        if self.size.replace(size) != size {
+            self.grid.lock().resize(size);
+            self.send(Msg::Resize(size.window()));
+        }
+    }
+
+    pub fn write(&self, text: String) {
+        self.send(Msg::Input(text.into_bytes().into()));
+    }
+
+    pub fn input(&self, text: String) {
+        let mut grid = self.grid.lock();
+        grid.selection = None;
+        grid.scroll_display(Scroll::Bottom);
+        drop(grid);
+        self.write(text);
+    }
+
+    pub fn paste(&self, text: String) {
+        let bracketed = self.grid.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        if bracketed {
+            self.input(format!(
+                "\x1b[200~{}\x1b[201~",
+                text.replace(['\x1b', '\x03'], "")
+            ));
+        } else {
+            self.input(text.replace("\r\n", "\r").replace('\n', "\r"));
+        }
+    }
+
+    pub fn select_all(&self) {
+        let mut grid = self.grid.lock();
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            Point::new(grid.topmost_line(), alacritty_terminal::index::Column(0)),
+            Side::Left,
+        );
+        selection.update(
+            Point::new(grid.bottommost_line(), grid.last_column()),
+            Side::Right,
+        );
+        grid.selection = Some(selection);
+    }
+
+    // Only a local context-menu request returns a selection hit test.
+    pub fn pointer(&self, x: f32, y: f32, event: Pointer, shift: bool) -> Option<bool> {
+        let mut grid = self.grid.lock();
+        let [width, height] = self.size.get().2.map(f32::from);
+        let col = (x / width).floor().clamp(0., (grid.columns() - 1) as f32) as usize;
+        let row = (y / height)
+            .floor()
+            .clamp(0., (grid.screen_lines() - 1) as f32) as usize;
+        let mode = *grid.mode();
+        if !shift && mode.intersects(TermMode::MOUSE_MODE) {
+            let (code, end) = match event {
+                Pointer::Press => (0, 'M'),
+                Pointer::Right(_) => (2, 'M'),
+                Pointer::Motion if mode.contains(TermMode::MOUSE_MOTION) => (35, 'M'),
+                Pointer::Motion => return None,
+                Pointer::Release => (0, 'm'),
+                Pointer::Drag if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) => {
+                    (32, 'M')
+                }
+                Pointer::Drag => return None,
+                Pointer::Scroll(d) => (if d > 0 { 64 } else { 65 }, 'M'),
+            };
+            drop(grid);
+            let mut bytes = Vec::new();
+            let mut report = |end| {
+                if mode.contains(TermMode::SGR_MOUSE) {
+                    bytes.extend_from_slice(
+                        format!("\x1b[<{code};{};{}{end}", col + 1, row + 1).as_bytes(),
+                    );
+                } else {
+                    let utf8 = mode.contains(TermMode::UTF8_MOUSE);
+                    let limit = if utf8 { 2015 } else { 223 };
+                    if col >= limit || row >= limit {
+                        return;
+                    }
+                    bytes.extend_from_slice(&[27, 91, 77, 32 + if end == 'm' { 3 } else { code }]);
+                    for n in [col + 33, row + 33] {
+                        if utf8 {
+                            bytes.extend_from_slice(
+                                char::from_u32(n as u32)
+                                    .unwrap()
+                                    .encode_utf8(&mut [0; 4])
+                                    .as_bytes(),
+                            );
+                        } else {
+                            bytes.push(n as u8);
+                        }
+                    }
+                }
+            };
+            let repeats = if let Pointer::Scroll(d) = event {
+                d.unsigned_abs().min(100)
+            } else {
+                1
+            };
+            for _ in 0..repeats {
+                report(end);
+            }
+            // WarpUI delivers right clicks without a separate right-button-up event.
+            if matches!(event, Pointer::Right(_)) {
+                report('m');
+            }
+            if !bytes.is_empty() {
+                self.send(Msg::Input(bytes.into()));
+            }
+            return None;
+        }
+        let point = Point::new(
+            alacritty_terminal::index::Line(row as i32 - grid.grid().display_offset() as i32),
+            alacritty_terminal::index::Column(col),
+        );
+        let side = if x % width < width / 2. {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        match event {
+            Pointer::Motion => (),
+            Pointer::Right(_) => {
+                return Some(
+                    grid.selection
+                        .as_ref()
+                        .and_then(|s| s.to_range(&grid))
+                        .is_some_and(|range| range.contains(point)),
+                );
+            }
+            Pointer::Press => {
+                grid.selection = Some(Selection::new(SelectionType::Simple, point, side))
+            }
+            Pointer::Drag | Pointer::Release => {
+                if let Some(s) = &mut grid.selection {
+                    s.update(point, side);
+                }
+            }
+            Pointer::Scroll(delta)
+                if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) && !shift =>
+            {
+                drop(grid);
+                let prefix = if mode.contains(TermMode::APP_CURSOR) {
+                    "\x1bO"
+                } else {
+                    "\x1b["
+                };
+                self.write(
+                    format!("{prefix}{}", if delta > 0 { 'A' } else { 'B' })
+                        .repeat(delta.unsigned_abs() as usize),
+                );
+            }
+            Pointer::Scroll(delta) => grid.scroll_display(Scroll::Delta(delta)),
+        }
+        None
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // A naturally exited shell has already closed its receiver.
+        let _ = self.sender.send(Msg::Shutdown);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Pointer {
+    Motion,
+    Right(pathfinder_geometry::vector::Vector2F),
+    Press,
+    Drag,
+    Release,
+    Scroll(i32),
+}
+
+pub fn encode(key: &Keystroke, mode: TermMode, base: Option<&str>, text: &str) -> Option<String> {
+    let name = key.key.as_str();
+    let app_cursor = mode.contains(TermMode::APP_CURSOR);
+    let modifier = 1 + key.shift as u8 + 2 * key.alt as u8 + 4 * key.ctrl as u8;
+    let kitty =
+        mode.intersects(TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_ALL_KEYS_AS_ESC);
+    if mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC)
+        || (kitty
+            && (key.ctrl
+                || key.alt
+                || name == "escape"
+                || (key.shift && matches!(name, "enter" | "tab" | "backspace"))))
+    {
+        let code = match name {
+            "enter" => Some(13),
+            "numpadenter" => Some(57414),
+            "tab" => Some(9),
+            "escape" => Some(27),
+            "space" => Some(32),
+            "backspace" => Some(127),
+            _ if name.chars().count() == 1 => {
+                name.chars().next().map(|c| c.to_ascii_lowercase() as u32)
+            }
+            _ => None,
+        };
+        if let Some(mut code) = code {
+            let mut payload = String::new();
+            if key.shift && name.chars().count() == 1 {
+                if let Some(unshifted) = base
+                    .filter(|s| s.chars().count() == 1)
+                    .and_then(|s| s.chars().next())
+                {
+                    code = unshifted as u32;
+                }
+                let shifted = name.chars().next().unwrap() as u32;
+                if mode.contains(TermMode::REPORT_ALTERNATE_KEYS) && code != shifted {
+                    payload.push_str(&format!(":{shifted}"));
+                }
+            }
+            let associated = mode.contains(TermMode::REPORT_ASSOCIATED_TEXT)
+                && !text.is_empty()
+                && !text.chars().any(char::is_control);
+            if modifier > 1 || associated {
+                payload.push_str(&format!(";{modifier}"));
+            }
+            if associated {
+                for (i, c) in text.chars().enumerate() {
+                    payload.push(if i == 0 { ';' } else { ':' });
+                    payload.push_str(&(c as u32).to_string());
+                }
+            }
+            return Some(format!("\x1b[{code}{payload}u"));
+        }
+    }
+    if modifier > 1 || kitty {
+        let parameter = if modifier > 1 {
+            format!(";{modifier}")
+        } else {
+            String::new()
+        };
+        let number = match name {
+            "insert" => 2,
+            "delete" => 3,
+            "pageup" => 5,
+            "pagedown" => 6,
+            "f3" if kitty => 13,
+            "f5" => 15,
+            "f6" => 17,
+            "f7" => 18,
+            "f8" => 19,
+            "f9" => 20,
+            "f10" => 21,
+            "f11" => 23,
+            "f12" => 24,
+            _ => 0,
+        };
+        if number != 0 {
+            return Some(format!("\x1b[{number}{parameter}~"));
+        }
+        if let Some(n @ 1..=4) = name.strip_prefix('f').and_then(|s| s.parse::<u8>().ok()) {
+            return Some(format!("\x1b[1{parameter}{}", char::from(b'P' + n - 1)));
+        }
+    }
+    let sequence = match name {
+        "enter" | "numpadenter" => "\r",
+        "tab" if key.shift => "\x1b[Z",
+        "tab" => "\t",
+        "escape" => "\x1b",
+        "backspace" if key.alt => "\x1b\x7f",
+        "backspace" => "\x7f",
+        "delete" => "\x1b[3~",
+        "insert" => "\x1b[2~",
+        "pageup" => "\x1b[5~",
+        "pagedown" => "\x1b[6~",
+        "up" | "down" | "right" | "left" | "home" | "end" => {
+            let end = match name {
+                "up" => 'A',
+                "down" => 'B',
+                "right" => 'C',
+                "left" => 'D',
+                "home" => 'H',
+                _ => 'F',
+            };
+            let prefix = if modifier > 1 {
+                format!("[1;{modifier}")
+            } else if app_cursor && !kitty {
+                "O".into()
+            } else {
+                "[".into()
+            };
+            return Some(format!("\x1b{prefix}{end}"));
+        }
+        "f1" => "\x1bOP",
+        "f2" => "\x1bOQ",
+        "f3" => "\x1bOR",
+        "f4" => "\x1bOS",
+        "f5" => "\x1b[15~",
+        "f6" => "\x1b[17~",
+        "f7" => "\x1b[18~",
+        "f8" => "\x1b[19~",
+        "f9" => "\x1b[20~",
+        "f10" => "\x1b[21~",
+        "f11" => "\x1b[23~",
+        "f12" => "\x1b[24~",
+        "space" if key.ctrl => "\0",
+        _ if key.ctrl && name.len() == 1 => {
+            return Some(char::from(name.as_bytes()[0] & 31).to_string());
+        }
+        _ => return None,
+    };
+    Some(sequence.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !condition() {
+            assert!(start.elapsed().as_secs() < 5, "PTY timed out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn command(script: &str) -> (Session, async_channel::Receiver<(u64, Event)>) {
+        let (tx, rx) = async_channel::unbounded();
+        let session = Session::start(
+            1,
+            tx,
+            GridSize(80, 10, [8, 18]),
+            tty::Options {
+                shell: Some(tty::Shell::new(
+                    "/bin/sh".into(),
+                    vec!["-c".into(), script.into()],
+                )),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (session, rx)
+    }
+
+    #[test]
+    fn history_search_is_literal_and_wraps_over_unicode() {
+        let (session, rx) = command(
+            "printf '中文[1]\\n中文[1]\\n'; i=0; while [ $i -lt 25 ]; do echo fill; i=$((i+1)); done; printf '\\033]2;ready\\007'; read x",
+        );
+        wait_until(|| matches!(rx.try_recv(),Ok((_,Event::Title(s))) if s=="ready"));
+        let mut find = Find {
+            query: "中文[1]".into(),
+            ..Default::default()
+        };
+        let position = || {
+            let grid = session.grid.lock();
+            assert_eq!(grid.selection_to_string().as_deref(), Some("中文[1]"));
+            assert!(grid.grid().display_offset() > 0);
+            grid.selection
+                .as_ref()
+                .unwrap()
+                .to_range(&grid)
+                .unwrap()
+                .start
+        };
+        find.search(&session, false, false);
+        let latest = position();
+        find.search(&session, true, false);
+        assert!(position() < latest);
+        find.search(&session, true, true);
+        assert_eq!(position(), latest);
+        find.search(&session, true, true);
+        assert!(position() < latest);
+        find.query = "not found".into();
+        find.search(&session, false, false);
+        assert_eq!(find.status, "No matches");
+        assert!(session.grid.lock().selection.is_none());
+    }
+
+    #[test]
+    fn kitty_negotiation_and_mouse_reports_reach_raw_pty() {
+        let (session, rx) = command(
+            "stty raw -echo; printf '\\033[>1u\\033[?1003h\\033[?1006h\\033]2;ready\\007'; dd bs=1 count=36 2>/dev/null | od -An -tx1; printf '\\033[<u\\033]2;done\\007'; read x",
+        );
+        wait_until(|| matches!(rx.try_recv(),Ok((_,Event::Title(s))) if s=="ready"));
+        let mode = *session.grid.lock().mode();
+        let key = Keystroke::parse("ctrl-a").unwrap();
+        let sequence = encode(&key, mode, None, "").unwrap();
+        assert_eq!(sequence, "\x1b[97;5u");
+        session.input(sequence);
+        session.pointer(8., 36., Pointer::Motion, false);
+        session.pointer(
+            8.,
+            36.,
+            Pointer::Right(pathfinder_geometry::vector::Vector2F::zero()),
+            false,
+        );
+        session.input("\r".into());
+        wait_until(|| matches!(rx.try_recv(),Ok((_,Event::Title(s))) if s=="done"));
+        let grid = session.grid.lock();
+        assert_eq!(encode(&key, *grid.mode(), None, "").unwrap(), "\x01");
+        let hex: String = grid
+            .renderable_content()
+            .display_iter
+            .map(|c| c.c)
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            hex.contains(
+                "1b5b39373b35751b5b3c33353b323b334d1b5b3c323b323b334d1b5b3c323b323b336d0d"
+            ),
+            "{hex}"
+        );
+    }
+
+    #[test]
+    fn shifted_key_with_associated_text() {
+        let key = Keystroke::parse("shift-!").unwrap();
+        let mode = TermMode::REPORT_ALL_KEYS_AS_ESC
+            | TermMode::REPORT_ALTERNATE_KEYS
+            | TermMode::REPORT_ASSOCIATED_TEXT;
+        assert_eq!(
+            encode(&key, mode, Some("1"), "!").as_deref(),
+            Some("\x1b[49:33;2;33u")
+        );
+        assert!(encode(&key, TermMode::empty(), Some("1"), "!").is_none());
+    }
+
+    #[test]
+    fn vim_and_less_receive_mouse_wheel() {
+        for (script, quit) in [
+            (
+                "export TERM=xterm-256color; seq 1 100 | /usr/bin/vim -Nu NONE -i NONE -n -X -c 'set mouse=a ttymouse=sgr' -",
+                ":qa!\r",
+            ),
+            (
+                "export TERM=xterm-256color LESSHISTFILE=-; seq 1 100 | /usr/bin/less --mouse -X",
+                "q",
+            ),
+        ] {
+            let (session, rx) = command(script);
+            wait_until(|| session.grid.lock().mode().intersects(TermMode::MOUSE_MODE));
+            let first = || {
+                session
+                    .grid
+                    .lock()
+                    .renderable_content()
+                    .display_iter
+                    .take(10)
+                    .map(|c| c.c)
+                    .collect::<String>()
+            };
+            wait_until(|| first().contains('1'));
+            let before = first();
+            session.pointer(16., 36., Pointer::Scroll(-3), false);
+            wait_until(|| first() != before);
+            assert_eq!(
+                session.pointer(
+                    16.,
+                    36.,
+                    Pointer::Right(pathfinder_geometry::vector::Vector2F::zero()),
+                    true
+                ),
+                Some(false)
+            );
+            session.input(quit.into());
+            wait_until(|| matches!(rx.try_recv(), Ok((_, Event::Exit))));
+        }
+    }
+
+    #[test]
+    fn shell_with_background_job_is_not_idle() {
+        let (tx, rx) = async_channel::unbounded();
+        let mut options = tty::Options {
+            shell: Some(tty::Shell::new("/bin/sh".into(), vec![])),
+            ..Default::default()
+        };
+        options.env.insert("SHELL".into(), "/bin/sh".into());
+        let session = Session::start(1, tx, GridSize(80, 24, [8, 18]), options).unwrap();
+        session.input("printf '\\033]2;idle\\007'\r".into());
+        wait_until(|| matches!(rx.try_recv(),Ok((_,Event::Title(s))) if s=="idle"));
+        assert!(!session.busy());
+        session.input("sleep 3 & printf '\\033]2;busy\\007'\r".into());
+        wait_until(|| matches!(rx.try_recv(),Ok((_,Event::Title(s))) if s=="busy"));
+        assert!(session.busy());
+    }
+    #[test]
+    fn right_click_respects_mouse_capture_and_shift() {
+        let (tx, rx) = async_channel::unbounded();
+        let session = Session::start(1, tx, GridSize(80,24,[8,18]), tty::Options {
+            shell: Some(tty::Shell::new("/bin/sh".into(), vec!["-c".into(),
+                "stty raw -echo; printf '\\033[?1000h\\033[?1006h\\033]2;ready\\007'; dd bs=1 count=9 2>/dev/null | od -An -tx1".into()])),
+            ..Default::default()
+        }).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            assert!(start.elapsed().as_secs() < 5, "missing mouse report");
+            match rx.try_recv() {
+                Ok((_, Event::Title(title))) if title == "ready" => {
+                    let right = Pointer::Right(pathfinder_geometry::vector::vec2f(8., 36.));
+                    assert_eq!(session.pointer(8., 36., right, true), Some(false));
+                    assert_eq!(session.pointer(8., 36., right, false), None);
+                }
+                Ok((_, Event::Exit)) => break,
+                _ => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+        let text: String = session
+            .grid
+            .lock()
+            .renderable_content()
+            .display_iter
+            .map(|c| c.c)
+            .collect();
+        assert!(text.contains("1b 5b 3c 32 3b 32 3b 33 4d"), "{text}");
+    }
+    #[test]
+    fn independent_pty_output_and_resize() {
+        let (tx, rx) = async_channel::unbounded();
+        let start = |id| {
+            Session::start(
+                id,
+                tx.clone(),
+                GridSize(80, 24, [8, 18]),
+                tty::Options {
+                    shell: Some(tty::Shell::new(
+                        "/bin/sh".into(),
+                        vec![
+                            "-c".into(),
+                            format!(
+                                "read line; printf '\\033]2;tab{id}\\007'; stty size; echo MARK{id}"
+                            ),
+                        ],
+                    )),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let sessions = [start(1), start(2)];
+        sessions[0].resize(GridSize(83, 25, [8, 18]));
+        for s in &sessions {
+            s.input("\r".into());
+        }
+        let timeout = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut titles = [String::new(), String::new()];
+        let mut exits = 0;
+        while exits < 2 && std::time::Instant::now() < timeout {
+            match rx.try_recv() {
+                Ok((id, Event::Title(t))) => titles[id as usize - 1] = t,
+                Ok((_, Event::Exit)) => exits += 1,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                _ => (),
+            }
+        }
+        assert_eq!(exits, 2);
+        assert_eq!(titles, ["tab1", "tab2"]);
+        for (i, s) in sessions.iter().enumerate() {
+            let text: String = s
+                .grid
+                .lock()
+                .renderable_content()
+                .display_iter
+                .map(|cell| cell.c)
+                .collect();
+            assert!(text.contains(["25 83", "24 80"][i]), "{text}");
+            assert!(text.contains(["MARK1", "MARK2"][i]));
+            assert!(!text.contains(["MARK2", "MARK1"][i]));
+        }
+    }
+}

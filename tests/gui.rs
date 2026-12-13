@@ -1,0 +1,752 @@
+use alacritty_terminal::tty;
+use pathfinder_geometry::vector::vec2f;
+use std::time::Duration;
+use warpui::{
+    Event,
+    r#async::Timer,
+    keymap::Keystroke,
+    platform::TerminationMode,
+};
+
+fn key(name: &str) -> Event {
+    Event::KeyDown {
+        keystroke: Keystroke::parse(name).unwrap(),
+        chars: String::new(),
+        is_composing: false,
+        details: Default::default(),
+    }
+}
+
+fn click(ctx: &mut warpui::AppContext, id: warpui::WindowId, x: f32, y: f32) {
+    let position = vec2f(x, y);
+    for event in [
+        Event::LeftMouseDown {
+            position,
+            modifiers: Default::default(),
+            click_count: 1,
+            is_first_mouse: false,
+        },
+        Event::LeftMouseUp {
+            position,
+            modifiers: Default::default(),
+        },
+    ] {
+        ctx.simulate_window_event(event, id, ctx.presenter(id).unwrap());
+    }
+}
+
+fn choose(ctx: &mut warpui::AppContext, id: warpui::WindowId, name: &str) {
+    let pos = ctx
+        .element_position_by_id_at_last_frame(id, name)
+        .unwrap_or_else(|| panic!("missing {name}"))
+        .center();
+    click(ctx, id, pos.x(), pos.y());
+}
+
+fn right(ctx: &mut warpui::AppContext, id: warpui::WindowId, x: f32, y: f32, shift: bool) {
+    assert!(ctx.simulate_window_event(
+        Event::RightMouseDown {
+            position: vec2f(x, y),
+            shift,
+            cmd: false,
+            click_count: 1,
+        },
+        id,
+        ctx.presenter(id).unwrap()
+    ));
+}
+
+fn drag(
+    ctx: &mut warpui::AppContext,
+    id: warpui::WindowId,
+    start: pathfinder_geometry::vector::Vector2F,
+    end: pathfinder_geometry::vector::Vector2F,
+) {
+    for event in [
+        Event::LeftMouseDown {
+            position: start,
+            modifiers: Default::default(),
+            click_count: 1,
+            is_first_mouse: false,
+        },
+        Event::LeftMouseDragged {
+            position: end,
+            modifiers: Default::default(),
+        },
+        Event::LeftMouseUp {
+            position: end,
+            modifiers: Default::default(),
+        },
+    ] {
+        ctx.simulate_window_event(event, id, ctx.presenter(id).unwrap());
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    tty::setup_env();
+    fterm::app_builder().run(|ctx|{
+        let settings_dir=tempfile::Builder::new().prefix("fterm-test-").tempdir().unwrap();
+        let settings_path=settings_dir.path().join("settings.json");
+        fterm::install_settings(ctx,settings_path.clone());
+        let shell=tty::Shell::new("/bin/sh".into(),vec!["-c".into(),"printf '\\033]2;Local shell\\007\\033[32mReady\\033[m\\r\\n'; read line; printf '\\033]2;%s\\007' \"$line\"; read next".into()]);
+        fterm::open(ctx,Some(shell),false);
+        let id=ctx.window_ids().next().unwrap();
+        let weak=ctx.weak_app();
+        ctx.foreground_executor().spawn(async move {
+            let mut app=weak.upgrade().unwrap();
+            let (tx,rx)=async_channel::bounded(1);
+            let wait=||Timer::after(Duration::from_millis(350));
+            let (startup_tx,startup_rx)=async_channel::bounded(1);
+            let backing=app.update(|ctx|{
+                let window=ctx.windows().platform_window(id).unwrap();
+                let native=window.as_ctx();
+                native.request_frame_capture(Box::new(move|frame|startup_tx.try_send(frame).unwrap()));
+                native.backing_scale_factor()
+            });
+            wait().await;
+            let startup=startup_rx.try_recv().expect("initial Metal drawable");
+            assert_eq!((startup.width as f32,startup.height as f32),(1040.*backing,660.*backing));
+            let (ready_tx,ready_rx)=async_channel::bounded(1);
+            app.update(|ctx|{
+                ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(Box::new(move|frame|ready_tx.try_send(frame).unwrap()));
+            });
+            wait().await;
+            let mut ready=ready_rx.try_recv().expect("startup text before user input");
+            ready.ensure_rgba();
+            app.update(|ctx|{
+                let tab=ctx.element_position_by_id_at_last_frame(id,"tab_1").expect("first Warp tab");
+                assert!(tab.width()>180. && tab.width()<=248. && tab.height()>30.,"{tab:?}");
+                for event in [Event::TypedCharacters{chars:"Session A".into()},key("enter"),key("cmd-t")] {
+                    assert!(ctx.simulate_window_event(event,id,ctx.presenter(id).unwrap()));
+                }
+            });
+            wait().await;
+            app.update(|ctx|{
+                let tab=ctx.element_position_by_id_at_last_frame(id,"tab_2").expect("second Warp tab");
+                assert!(tab.origin().y()>ctx.element_position_by_id_at_last_frame(id,"tab_1").unwrap().origin().y());
+                assert!(ctx.simulate_window_event(key("cmd-1"),id,ctx.presenter(id).unwrap()));
+                ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(Box::new(move|frame|tx.try_send(frame).unwrap()));
+                ctx.invalidate_all_views();
+            });
+            wait().await;
+            let mut frame=rx.try_recv().expect("WarpUI Metal frame");
+            frame.ensure_rgba();
+            assert!(frame.width>=1000 && frame.height>=600);
+            let stride = frame.width as usize * 4;
+            let scale = frame.width as f32 / 1040.;
+            let green = frame.data.chunks_exact(stride)
+                .skip((40. * scale) as usize).take((18. * scale) as usize)
+                .flat_map(|row| row.chunks_exact(4).skip((260. * scale) as usize).take((40. * scale) as usize))
+                .filter(|p| p[1] > 110 && p[1].saturating_sub(p[0]) > 35)
+                .count();
+            assert!(green > 10, "missing green Ready text in the first Alacritty row");
+            if let Some(path)=std::env::var_os("FTERM_TEST_FRAME"){
+            image::save_buffer(path,&frame.data,frame.width,frame.height,image::ColorType::Rgba8).unwrap();
+            }
+            let sample=|bytes:&[u8]| bytes.chunks_exact(stride)
+                .skip((40.*scale) as usize).take((18.*scale) as usize)
+                .flat_map(|row|row[(260.*scale) as usize*4..(300.*scale) as usize*4].iter().copied())
+                .collect::<Vec<_>>();
+            let original=sample(&frame.data);
+            assert!(sample(&ready.data)==original,"startup text changed after tab switch");
+            app.update(|ctx|choose(ctx,id,"preferences"));
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"font_picker").is_none());
+                choose(ctx,id,"nav_font");
+            });
+            wait().await;
+            app.update(|ctx|choose(ctx,id,"font_picker"));
+            wait().await;
+            app.update(|ctx|choose(ctx,id,"nav_theme"));
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"font_Monaco").is_none());
+                assert!(ctx.element_position_by_id_at_last_frame(id,"Warp Light").is_some());
+                choose(ctx,id,"nav_font");
+            });
+            wait().await;
+            app.update(|ctx|choose(ctx,id,"font_picker"));
+            wait().await;
+            app.update(|ctx|choose(ctx,id,"font_Monaco"));
+            wait().await;
+            let (font_tx,font_rx)=async_channel::bounded(1);
+            app.update(|ctx|{
+                choose(ctx,id,"settings_done");
+                ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(Box::new(move|frame|font_tx.try_send(frame).unwrap()));
+                ctx.invalidate_all_views();
+            });
+            wait().await;
+            let mut changed=font_rx.try_recv().unwrap();
+            changed.ensure_rgba();
+            assert_ne!(sample(&changed.data),original,"font switch kept the old glyphs");
+            app.update(|ctx|choose(ctx,id,"preferences"));
+            wait().await;
+            app.update(|ctx|choose(ctx,id,"font_larger"));
+            wait().await;
+            let selected: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+            assert_eq!(selected["font_family"],"Monaco");
+            assert_eq!(selected["font_size"],14);
+            app.update(|ctx|choose(ctx,id,"reset_settings"));
+            wait().await;
+            app.update(|ctx|choose(ctx,id,"settings_done"));
+            wait().await;
+            let (reset_tx,reset_rx)=async_channel::bounded(1);
+            app.update(|ctx|{
+                ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(Box::new(move|frame|reset_tx.try_send(frame).unwrap()));
+                ctx.invalidate_all_views();
+            });
+            wait().await;
+            let mut reset=reset_rx.try_recv().unwrap();
+            reset.ensure_rgba();
+            assert!(sample(&reset.data)==original,"initial Menlo text differs from re-rasterized text");
+            println!("Startup {}x{} at {backing}x, Menlo to Monaco glyph and font size changes passed",startup.width,startup.height);
+            app.update(|ctx|{
+                click(ctx,id,172.,44.);
+                if let Some(path)=std::env::var_os("FTERM_VIEW_FRAME") {
+                    ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(Box::new(move|mut frame|{
+                        frame.ensure_rgba();
+                        image::save_buffer(path,&frame.data,frame.width,frame.height,image::ColorType::Rgba8).unwrap();
+                    }));
+                    ctx.invalidate_all_views();
+                }
+            });
+            wait().await;
+            app.update(|ctx|{
+                let popup=ctx.element_position_by_id_at_last_frame(id,"popup").expect("view options popup");
+                assert!((popup.origin().x()-160.).abs()<2. && (popup.origin().y()-60.).abs()<2., "{popup:?}");
+                choose(ctx,id,"option_1_Expanded");
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"tab_1").unwrap().height()>52.);
+                choose(ctx,id,"option_0_Compact");
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"tab_1").unwrap().height()<52.);
+                ctx.simulate_window_event(key("escape"),id,ctx.presenter(id).unwrap());
+            });
+            wait().await;
+            app.update(|ctx|{
+                right(ctx,id,35.,80.,false);
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"popup").is_some());
+                assert!(ctx.element_position_by_id_at_last_frame(id,"tab_2").unwrap().origin().y()<120.);
+                click(ctx,id,700.,300.);
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"popup").is_none());
+                right(ctx,id,1000.,630.,false);
+            });
+            wait().await;
+            app.update(|ctx|{
+                let menu=ctx.element_position_by_id_at_last_frame(id,"popup").unwrap();
+                assert!(menu.origin().x()+menu.width()<=1040. && menu.origin().y()+menu.height()<=660.);
+                choose(ctx,id,"option_0_Select all");
+            });
+            wait().await;
+            app.update(|ctx|{
+                right(ctx,id,268.,48.,true);
+                if let Some(path) = std::env::var_os("FTERM_MENU_FRAME") {
+                    ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(Box::new(move |mut frame| {
+                        frame.ensure_rgba();
+                        image::save_buffer(path,&frame.data,frame.width,frame.height,image::ColorType::Rgba8).unwrap();
+                    }));
+                    ctx.invalidate_all_views();
+                }
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"option_0_Copy").is_some());
+                ctx.simulate_window_event(key("escape"),id,ctx.presenter(id).unwrap());
+            });
+            wait().await;
+            app.update(|ctx|{
+                click(ctx,id,200.,44.);
+                for event in [Event::TypedCharacters{chars:"Local".into()},key("enter")] {
+                    assert!(ctx.simulate_window_event(event,id,ctx.presenter(id).unwrap()));
+                }
+            });
+            wait().await;
+            app.update(|ctx|{
+                let member=ctx.element_position_by_id_at_last_frame(id,"tab_1").unwrap();
+                assert!(member.origin().x()>=20.,"expected grouped tab: {member:?}");
+                click(ctx,id,30.,member.origin().y()-18.);
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"tab_1").is_none());
+                assert!(ctx.element_position_by_id_at_last_frame(id,"tab_2").is_some());
+                assert!(ctx.simulate_window_event(key("cmd-1"),id,ctx.presenter(id).unwrap()));
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"tab_1").is_some());
+                assert!(ctx.simulate_window_event(key("cmd-w"),id,ctx.presenter(id).unwrap()));
+            });
+            wait().await;
+            app.update(|ctx|{
+                choose(ctx,id,"option_0_Cancel");
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"tab_1").is_some());
+                for e in [key("cmd-f"),Event::SetMarkedText{marked_text:"中文".into(),selected_range:2..2},Event::ClearMarkedText,Event::TypedCharacters{chars:"Ready".into()}] {
+                    ctx.simulate_window_event(e,id,ctx.presenter(id).unwrap());
+                }
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"history_find").is_some());
+                for e in [key("escape"),key("cmd-w")] {ctx.simulate_window_event(e,id,ctx.presenter(id).unwrap());}
+            });
+            wait().await;
+            app.update(|ctx|choose(ctx,id,"option_1_Close anyway"));
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.simulate_window_event(key("cmd-shift-B"),id,ctx.presenter(id).unwrap()));
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"tab_2").is_none());
+                let gear=ctx.element_position_by_id_at_last_frame(id,"preferences").unwrap();
+                assert!(gear.origin().x()>990. && gear.origin().y()>=0. && gear.origin().y()+gear.height()<=28.);
+                choose(ctx,id,"preferences");
+            });
+            wait().await;
+            app.update(|ctx|{
+                let panel=ctx.element_position_by_id_at_last_frame(id,"popup").unwrap();
+                click(ctx,id,panel.center().x(),panel.origin().y()+10.);
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"settings_done").is_some(),"click inside settings dismissed it");
+                choose(ctx,id,"preferences");
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"settings_done").is_none(),"second gear click did not dismiss settings");
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.simulate_window_event(key("cmd-shift-B"),id,ctx.presenter(id).unwrap()));
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"tab_1").is_none());
+                assert!(ctx.element_position_by_id_at_last_frame(id,"tab_2").is_some());
+                assert!(ctx.simulate_window_event(key("cmd-n"),id,ctx.presenter(id).unwrap()));
+                click(ctx,id,227.,44.);
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert_eq!(ctx.window_ids().count(),2);
+                let other=ctx.window_ids().find(|w|*w!=id).unwrap();
+                assert!(ctx.element_position_by_id_at_last_frame(other,"tab_1").is_some());
+                assert!(ctx.element_position_by_id_at_last_frame(other,"tab_2").is_none());
+                let start=ctx.element_position_by_id_at_last_frame(id,"tab_2").unwrap().center();
+                let end=ctx.element_position_by_id_at_last_frame(id,"tab_3").unwrap().center();
+                drag(ctx,id,start,end);
+            });
+            wait().await;
+            app.update(|ctx|{
+                let top=ctx.element_position_by_id_at_last_frame(id,"tab_3").unwrap();
+                let bottom=ctx.element_position_by_id_at_last_frame(id,"tab_2").unwrap();
+                assert!(top.origin().y()<bottom.origin().y(),"drag did not reorder tabs");
+                assert!(ctx.simulate_window_event(key("cmd-2"),id,ctx.presenter(id).unwrap()));
+                assert!(ctx.simulate_window_event(key("cmd-d"),id,ctx.presenter(id).unwrap()));
+            });
+            wait().await;
+            app.update(|ctx|{
+                let left=ctx.element_position_by_id_at_last_frame(id,"pane_2").expect("left pane");
+                let right_pane=ctx.element_position_by_id_at_last_frame(id,"pane_4").expect("right pane");
+                assert!(right_pane.origin().x()>left.center().x() && (left.width()-right_pane.width()).abs()<2., "{left:?} {right_pane:?}");
+                let start=vec2f((left.center().x()+right_pane.center().x())/2.,left.center().y());
+                let end=start+vec2f(-70.,0.);
+                drag(ctx,id,start,end);
+            });
+            wait().await;
+            app.update(|ctx|{
+                let left=ctx.element_position_by_id_at_last_frame(id,"pane_2").unwrap();
+                assert!(left.width()<330., "divider did not resize {left:?}");
+                assert!(ctx.simulate_window_event(key("cmd-shift-D"),id,ctx.presenter(id).unwrap()));
+            });
+            wait().await;
+            app.update(|ctx|{
+                let top=ctx.element_position_by_id_at_last_frame(id,"pane_4").unwrap();
+                let bottom=ctx.element_position_by_id_at_last_frame(id,"pane_5").unwrap();
+                assert!(top.center().y()<bottom.origin().y() && top.width()==bottom.width());
+                let pos=ctx.element_position_by_id_at_last_frame(id,"tab_2").unwrap().center();
+                right(ctx,id,pos.x(),pos.y(),false);
+            });
+            wait().await;
+            app.update(|ctx|choose(ctx,id,"tab_menu_Close Tab"));
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"option_1_Close anyway").is_some());
+                ctx.simulate_window_event(key("escape"),id,ctx.presenter(id).unwrap());
+            });
+            wait().await;
+            app.update(|ctx|{
+                for n in [2,4,5] {assert!(ctx.element_position_by_id_at_last_frame(id,format!("pane_{n}")).is_some());}
+                click(ctx,id,172.,44.);
+            });
+            wait().await;
+            app.update(|ctx| choose(ctx,id,"option_8_Panes"));
+            wait().await;
+            app.update(|ctx|{
+                ctx.simulate_window_event(key("escape"),id,ctx.presenter(id).unwrap());
+            });
+            wait().await;
+            app.update(|ctx|{
+                choose(ctx,id,"pane_item_4");
+                if let Some(path)=std::env::var_os("FTERM_SPLIT_FRAME") {
+                    ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(Box::new(move|mut frame|{
+                        frame.ensure_rgba();
+                        image::save_buffer(path,&frame.data,frame.width,frame.height,image::ColorType::Rgba8).unwrap();
+                    }));
+                    ctx.invalidate_all_views();
+                }
+            });
+            wait().await;
+            app.update(|ctx|{
+                for name in ["cmd-1","cmd-2","cmd-w"] {
+                    ctx.simulate_window_event(key(name),id,ctx.presenter(id).unwrap());
+                }
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"pane_4").is_none());
+                assert!(ctx.element_position_by_id_at_last_frame(id,"pane_5").unwrap().height()>550.);
+                right(ctx,id,320.,150.,true);
+            });
+            wait().await;
+            app.update(|ctx|choose(ctx,id,"option_6_Split Pane Up"));
+            wait().await;
+            app.update(|ctx|{
+                let upper=ctx.element_position_by_id_at_last_frame(id,"pane_6").unwrap();
+                let lower=ctx.element_position_by_id_at_last_frame(id,"pane_2").unwrap();
+                assert!(upper.center().y()<lower.origin().y());
+                click(ctx,id,lower.center().x(),lower.center().y());
+                ctx.simulate_window_event(key("cmd-w"),id,ctx.presenter(id).unwrap());
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"pane_2").is_none());
+                assert!(ctx.element_position_by_id_at_last_frame(id,"pane_6").is_some());
+                for event in [Event::TypedCharacters{chars:"exit".into()},key("enter")] {
+                    assert!(ctx.simulate_window_event(event,id,ctx.presenter(id).unwrap()));
+                }
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"pane_5").unwrap().width()>750.);
+                assert!(ctx.element_position_by_id_at_last_frame(id,"tab_2").is_some());
+                println!("Split panes: resize, nested layout, sidebar focus, context menu, collapse and tab restore passed");
+            });
+            let output=std::env::temp_dir().join(format!("fterm-size-{}",uuid::Uuid::new_v4()));
+            let size_window=app.update(|ctx|{
+                let previous=ctx.window_ids().collect::<Vec<_>>();
+                let shell=tty::Shell::new("/bin/sh".into(),vec!["-c".into(),
+                    "read line; stty size > \"$1\"; read line; stty size >> \"$1\"; IFS= read -r line; { stty size; printf '%s' \"$line\"; } >> \"$1\"; read line".into(),"sh".into(),output.to_str().unwrap().into()]);
+                fterm::open(ctx,Some(shell),false);
+                ctx.window_ids().find(|w|!previous.contains(w)).unwrap()
+            });
+            wait().await;
+            app.update(|ctx|{
+                ctx.simulate_window_event(key("cmd-d"),size_window,ctx.presenter(size_window).unwrap());
+            });
+            wait().await;
+            app.update(|ctx|drag(ctx,size_window,vec2f(644.,300.),vec2f(574.,300.)));
+            wait().await;
+            app.update(|ctx|{
+                click(ctx,size_window,320.,200.);
+            });
+            wait().await;
+            let zoom=|ctx:&mut warpui::AppContext,x,cmd,dy,precise|{
+                let event=Event::ScrollWheel{
+                    position:vec2f(x,200.),delta:vec2f(0.,dy),precise,
+                    modifiers:warpui::event::ModifiersState{cmd,ctrl:!cmd,..Default::default()},
+                };
+                assert!(ctx.simulate_window_event(event,size_window,ctx.presenter(size_window).unwrap()));
+            };
+            let before_zoom=std::fs::read(&settings_path).unwrap();
+            app.update(|ctx|zoom(ctx,800.,true,1.,false));
+            wait().await;
+            app.update(|ctx|ctx.simulate_window_event(key("enter"),size_window,ctx.presenter(size_window).unwrap()));
+            wait().await;
+            assert_eq!(std::fs::read_to_string(&output).unwrap(),"33 37\n","zooming the right pane changed left geometry or keyboard focus");
+            app.update(|ctx|zoom(ctx,320.,false,1.,false));
+            wait().await;
+            app.update(|ctx|ctx.simulate_window_event(key("enter"),size_window,ctx.presenter(size_window).unwrap()));
+            wait().await;
+            let sizes=std::fs::read_to_string(&output).unwrap();
+            let larger:Vec<usize>=sizes.lines().nth(1).unwrap().split_whitespace().map(|v|v.parse().unwrap()).collect();
+            assert!(larger[0]<33 && larger[1]<37,"Ctrl-scroll did not enlarge left pane text: {sizes}");
+            app.update(|ctx|{
+                zoom(ctx,320.,true,-20.,true);
+                zoom(ctx,320.,true,-20.,true);
+            });
+            wait().await;
+            assert_eq!(std::fs::read(&settings_path).unwrap(),before_zoom);
+            app.update(|ctx|{
+                ctx.simulate_window_event(Event::SetMarkedText{marked_text:"zhong".into(),selected_range:5..5},size_window,ctx.presenter(size_window).unwrap());
+            });
+            wait().await;
+            app.update(|ctx|{
+                for e in [Event::ClearMarkedText,Event::TypedCharacters{chars:"中文e\u{301}👩‍💻".into()}] {
+                    ctx.simulate_window_event(e,size_window,ctx.presenter(size_window).unwrap());
+                }
+                ctx.simulate_window_event(key("enter"),size_window,ctx.presenter(size_window).unwrap());
+            });
+            wait().await;
+            let dimensions=std::fs::read_to_string(&output).expect("focused pane did not receive Enter");
+            std::fs::remove_file(&output).unwrap();
+            assert_eq!(dimensions,format!("{sizes}33 37\n中文e\u{301}👩‍💻"));
+            println!("Resized split PTY: {}",dimensions.trim());
+            app.update(|ctx|{
+                assert!(ctx.simulate_window_event(key("cmd-,"),size_window,ctx.presenter(size_window).unwrap()));
+            });
+            wait().await;
+            app.update(|ctx|choose(ctx,size_window,"nav_about"));
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(size_window,"about_title").is_some());
+                assert!(ctx.element_position_by_id_at_last_frame(size_window,"reset_settings").is_none());
+                choose(ctx,size_window,"nav_theme");
+            });
+            assert_eq!(std::fs::read(&settings_path).unwrap(),before_zoom);
+            wait().await;
+            app.update(|ctx|choose(ctx,size_window,"Warp Light"));
+            wait().await;
+            app.update(|ctx|choose(ctx,size_window,"nav_shell"));
+            wait().await;
+            app.update(|ctx|choose(ctx,size_window,"bash"));
+            wait().await;
+            let saved: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+            assert_eq!(saved["theme"],"light");
+            assert_eq!(saved["shell"],"/bin/bash");
+            let (tx,rx)=async_channel::bounded(1);
+            app.update(|ctx|{
+                ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(Box::new(move|frame|tx.try_send(frame).unwrap()));
+                if let Some(path)=std::env::var_os("FTERM_SETTINGS_FRAME") {
+                    ctx.windows().platform_window(size_window).unwrap().as_ctx().request_frame_capture(Box::new(move|mut frame|{
+                        frame.ensure_rgba();
+                        image::save_buffer(path,&frame.data,frame.width,frame.height,image::ColorType::Rgba8).unwrap();
+                    }));
+                }
+                ctx.invalidate_all_views();
+            });
+            wait().await;
+            let mut light=rx.try_recv().expect("second window theme");
+            light.ensure_rgba();
+            let offset=(light.width as usize*450+850)*4;
+            assert_eq!(&light.data[offset..offset+3], &[255,255,255]);
+            app.update(|ctx|{
+                choose(ctx,size_window,"settings_done");
+                ctx.simulate_window_event(key("cmd-t"),size_window,ctx.presenter(size_window).unwrap());
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(size_window,"pane_3").is_some());
+                for event in [Event::TypedCharacters{chars:"[ -n \"$BASH_VERSION\" ] && shopt -q login_shell && exit".into()},key("enter")] {
+                    assert!(ctx.simulate_window_event(event,size_window,ctx.presenter(size_window).unwrap()));
+                }
+            });
+            for _ in 0..16 {
+                wait().await;
+                if app.update(|ctx|ctx.element_position_by_id_at_last_frame(size_window,"pane_3").is_none()) {
+                    break;
+                }
+            }
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(size_window,"pane_3").is_none(),"new tab did not run Bash");
+                assert!(ctx.element_position_by_id_at_last_frame(size_window,"pane_1").is_some());
+                assert!(ctx.element_position_by_id_at_last_frame(size_window,"pane_2").is_some());
+                choose(ctx,size_window,"preferences");
+            });
+            wait().await;
+            app.update(|ctx|choose(ctx,size_window,"shell_custom"));
+            wait().await;
+            app.update(|ctx|{
+                for event in [Event::TypedCharacters{chars:"/missing/fterm-shell".into()},key("enter")] {
+                    ctx.simulate_window_event(event,size_window,ctx.presenter(size_window).unwrap());
+                }
+            });
+            wait().await;
+            let unchanged: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+            assert_eq!(saved,unchanged);
+            app.update(|ctx|choose(ctx,size_window,"zsh"));
+            wait().await;
+            app.update(|ctx|choose(ctx,size_window,"login_shell"));
+            wait().await;
+            app.update(|ctx|{
+                choose(ctx,size_window,"settings_done");
+                ctx.simulate_window_event(key("cmd-d"),size_window,ctx.presenter(size_window).unwrap());
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(size_window,"pane_4").is_some());
+                for event in [Event::TypedCharacters{chars:"[[ -n $ZSH_VERSION && ! -o login ]] && exit".into()},key("enter")] {
+                    assert!(ctx.simulate_window_event(event,size_window,ctx.presenter(size_window).unwrap()));
+                }
+            });
+            for _ in 0..16 {
+                wait().await;
+                if app.update(|ctx|ctx.element_position_by_id_at_last_frame(size_window,"pane_4").is_none()) {
+                    break;
+                }
+            }
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(size_window,"pane_4").is_none(),"new split did not run non-login zsh");
+                choose(ctx,size_window,"preferences");
+            });
+            wait().await;
+            app.update(|ctx|choose(ctx,size_window,"reset_settings"));
+            wait().await;
+            let reset: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+            assert_eq!(reset["theme"],"classic");
+            assert!(reset["shell"].is_null());
+            let normal=app.update(|ctx|ctx.window_ids().find(|w|*w!=id && *w!=size_window).unwrap());
+            app.update(|ctx|{
+                for e in [Event::TypedCharacters{chars:"cd /private/tmp".into()},key("enter")] {
+                    ctx.simulate_window_event(e,normal,ctx.presenter(normal).unwrap());
+                }
+            });
+            wait().await;
+            app.update(|ctx|{
+                ctx.simulate_window_event(key("cmd-d"),normal,ctx.presenter(normal).unwrap());
+            });
+            wait().await;
+            app.update(|ctx|{
+                ctx.simulate_window_event(key("cmd-shift-D"),normal,ctx.presenter(normal).unwrap());
+            });
+            wait().await;
+            app.update(|ctx|drag(ctx,normal,vec2f(644.,300.),vec2f(574.,300.)));
+            wait().await;
+            app.update(|ctx|{
+                click(ctx,normal,200.,44.);
+                for e in [Event::TypedCharacters{chars:"Saved group".into()},key("enter")] {
+                    ctx.simulate_window_event(e,normal,ctx.presenter(normal).unwrap());
+                }
+            });
+            wait().await;
+            let restored=app.update(|ctx|{
+                fterm::save_workspace(ctx).unwrap();
+                let saved=std::fs::read_to_string(settings_path.with_file_name("workspace.json")).unwrap();
+                assert!(saved.contains("Saved group") && !saved.contains("Session A") && saved.contains("/private/tmp"));
+                let old=ctx.window_ids().collect::<Vec<_>>();
+                fterm::reopen(ctx,false);
+                ctx.window_ids().find(|w|!old.contains(w)).unwrap()
+            });
+            wait().await;
+            app.update(|ctx|{
+                let pane=|n|ctx.element_position_by_id_at_last_frame(restored,format!("pane_{n}")).unwrap();
+                assert!(pane(1).center().x()<pane(2).origin().x());
+                assert!(pane(2).center().y()<pane(3).origin().y());
+                let old = ctx.element_position_by_id_at_last_frame(normal,"pane_1").unwrap();
+                assert!(old.width()<330. && (pane(1).width()-old.width()).abs()<1.);
+                fterm::save_workspace(ctx).unwrap();
+                let file=settings_path.with_file_name("workspace.json");
+                assert_eq!(std::fs::read_to_string(&file).unwrap().matches("/private/tmp").count(),6);
+                std::fs::write(&file,b"{broken").unwrap();
+                assert!(fterm::save_workspace(ctx).is_err());
+                assert_eq!(std::fs::read(&file).unwrap(),b"{broken");
+                println!("Guarded close, IME search, group and nested split restore passed");
+            });
+            app.update(|ctx|choose(ctx,size_window,"nav_window"));
+            wait().await;
+            app.update(|ctx|choose(ctx,size_window,"window_size"));
+            wait().await;
+            app.update(|ctx|{
+                for event in [Event::TypedCharacters{chars:"960x600".into()},key("enter")] {
+                    ctx.simulate_window_event(event,size_window,ctx.presenter(size_window).unwrap());
+                }
+            });
+            wait().await;
+            let resized=app.update(|ctx|{
+                let old=ctx.window_ids().collect::<Vec<_>>();
+                fterm::open(ctx,None,false);
+                ctx.window_ids().find(|w|!old.contains(w)).unwrap()
+            });
+            wait().await;
+            let (tx,rx)=async_channel::bounded(2);
+            app.update(|ctx|{
+                for (window,expected) in [(size_window,(1040,660)),(resized,(960,600))] {
+                    let tx=tx.clone();
+                    ctx.windows().platform_window(window).unwrap().as_ctx().request_frame_capture(Box::new(move|frame|{
+                        tx.try_send((expected,frame.width,frame.height)).unwrap();
+                    }));
+                }
+                ctx.invalidate_all_views();
+            });
+            wait().await;
+            for _ in 0..2 {
+                let ((w,h),width,height)=rx.try_recv().unwrap();
+                assert_eq!((width as f32,height as f32),(w as f32*scale,h as f32*scale));
+            }
+            app.update(|ctx|choose(ctx,size_window,"default_size"));
+            wait().await;
+            let defaults: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+            assert_eq!(defaults["window_size"],serde_json::json!([1040,660]));
+            app.update(|ctx|ctx.windows().close_window(resized,TerminationMode::ForceTerminate));
+            wait().await;
+            app.update(|ctx|{
+                assert!(!ctx.window_ids().any(|w|w==resized),"closed window still registered");
+                assert!(ctx.windows().platform_window(resized).is_none());
+                ctx.invalidate_all_views();
+            });
+            wait().await;
+            app.update(|ctx|assert!(ctx.element_position_by_id_at_last_frame(id,"pane_5").is_some()));
+            println!("Native close: window removed and surviving windows redrawn");
+            app.update(|ctx|{
+                for window in ctx.window_ids().collect::<Vec<_>>() {
+                    ctx.windows().close_window(window,TerminationMode::ForceTerminate);
+                }
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert_eq!(ctx.window_ids().count(),0);
+                fterm::open(ctx,None,false);
+            });
+            wait().await;
+            app.update(|ctx|{
+                let window=ctx.window_ids().next().unwrap();
+                assert!(ctx.element_position_by_id_at_last_frame(window,"pane_1").is_some());
+                println!("Last native window closed and a new terminal rendered");
+            });
+            #[cfg(target_os = "macos")]
+            {
+                use objc2::MainThreadMarker;
+                use objc2_app_kit::NSApplication;
+                use objc2_foundation::NSString;
+
+                let native_app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+                let menu = native_app.mainMenu().unwrap()
+                    .itemAtIndex(0).unwrap()
+                    .submenu().unwrap();
+                assert_eq!(menu.title().to_string(), "fterm");
+                let index = menu.indexOfItemWithTitle(&NSString::from_str("About fterm"));
+                assert!(index >= 0, "missing About fterm menu item");
+                let visible_before = native_app.windows().iter()
+                    .filter(|window| window.isVisible()).count();
+                menu.performActionForItemAtIndex(index);
+                wait().await;
+                let visible_after = native_app.windows().iter()
+                    .filter(|window| window.isVisible()).count();
+                assert_eq!(visible_after, visible_before + 1, "native About panel did not appear");
+            }
+            settings_dir.close().unwrap();
+            println!("Settings: live cross-window theme, login Bash tab, non-login Zsh split, validation and reset passed");
+            app.update(|ctx|{
+                assert!(warpui::telemetry::flush_events().is_empty());
+                println!("WarpUI: two windows, input, selection, Metal frame, group, collapse, close, hide, reveal and drag passed");
+                ctx.terminate_app(TerminationMode::ForceTerminate,Some(Ok(())));
+            });
+        }).detach();
+    })
+}
