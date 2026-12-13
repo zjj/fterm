@@ -45,4 +45,6 @@ make
 
 ## 许可证
 
-fterm 以 [AGPL-3.0-only](LICENSE) 发布。仓库中随附的第三方组件保留各自的许可证，包括 [WarpUI（MIT）](vendor/warp/LICENSE-MIT) 和 [Alacritty（Apache-2.0 / MIT）](vendor/alacritty/)。分发二进制时，请按 AGPL 要求向接收者提供对应源码，并保留第三方许可声明。
+fterm 以 [AGPL-3.0-only](LICENSE) 发布，因为它不只使用 WarpUI，还直接编译了 [Warp 应用源码](vendor/warp/app/src/)中的纵向标签布局、标签分组、分屏树和 ANSI 调色板。构建也会引入 [sum_tree](vendor/warp/crates/sum_tree/Cargo.toml) 等继承 [Warp 工作区 AGPL-3.0-only 许可](vendor/warp/Cargo.toml)的依赖。因此，虽然 WarpUI 本身使用 MIT 许可，包含这些 AGPL 代码的完整应用不能仅按 MIT 许可分发。`-only` 表示适用 AGPL 第 3 版，不包含自动采用后续版本的许可。
+
+第三方组件保留各自的许可证，包括 [WarpUI（MIT）](vendor/warp/LICENSE-MIT) 和 [Alacritty（Apache-2.0 / MIT）](vendor/alacritty/)。分发二进制时，请按 AGPL 要求向接收者提供对应源码，并保留第三方许可声明。
