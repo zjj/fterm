@@ -2,7 +2,7 @@
 
 ## 目标
 
-在 macOS 上以 WarpUI 和 Warp 的纵向标签源码构建本地工作区，终端使用 Alacritty 0.17.0 的 `alacritty_terminal`。打开窗口直接进入本地 shell：左边是可折叠分组的纵向标签，右边是当前终端。左侧栏是唯一的标签栏。
+在 macOS 和原生 Wayland（Linux）上以 WarpUI 和 Warp 的纵向标签源码构建本地工作区，终端使用 Alacritty 0.17.0 的 `alacritty_terminal`。打开窗口直接进入本地 shell：左边是可折叠分组的纵向标签，右边是当前终端。左侧栏是唯一的标签栏。不支持 X11 或 XWayland。
 
 四项硬约束：**无 Agent、无云服务、无遥测、无应用登录**。不集成 Agent 或模型调用，不创建账号或匿名标识，不上传日志或崩溃信息，不自动联网检查更新。应用首次启动和日常使用都不依赖网络；用户主动在 shell 里运行 `ssh`、`curl` 等不受限制。
 
@@ -14,7 +14,7 @@
 | 设置 | `⌘,` 或顶部齿轮打开 Settings。顶部导航分为 Theme、Font、Window、Shell 和 About，单个窗口记住上次打开的页；切页取消未提交的输入。导航和底栏固定，只有内容区滚动。点击面板内的文字或空白不会关闭，点击面板外、Done 或 Esc 可关闭。Restore all defaults 重置全部偏好，不会重启 Shell。 |
 | 关于 | Settings → About 显示应用图标、当前构建版本、项目许可证和离线隐私说明，并借玛丽·雪莱的《科学怪人》介绍 fterm 如何将 WarpUI 界面与 Alacritty 终端核心拼接在一起。页面只读，不提供重置操作。macOS 顶部菜单栏的 fterm → About fterm 打开原生关于窗口，使用同一张应用图标。 |
 | 主题 | fterm、Warp Dark、Warp Light、Dracula、Solarized Dark/Light 和 Gruvbox Dark/Light。色卡预览前景、背景和 ANSI 色。切换即时同步应用内所有窗口、侧栏、菜单和窗格；程序显式指定的 RGB 颜色保留。 |
-| 启动 Shell | 默认沿用 macOS 登录 Shell。可选系统 zsh、bash、sh，以及在常见安装位置检测到的 fish；Custom 输入绝对可执行路径，Return 保存或 Esc 取消。指定 Shell 可切换登录模式（`-l`）。修改只影响新窗口、新标签和新分屏；`-e`/`--command` 优先。 |
+| 启动 Shell | 默认使用系统 Shell。可选已安装的 zsh、bash、sh，以及在常见安装位置检测到的 fish；Custom 输入绝对可执行路径，Return 保存或 Esc 取消。指定 Shell 可切换登录模式（`-l`）。修改只影响新窗口、新标签和新分屏；`-e`/`--command` 优先。 |
 | 标签 | `⌘T` 或侧栏 `+` 新建并激活；右键点击侧栏空白处或 `+` 可选 **New Tab** 或 **New Tab with Name…**，输入名称后回车创建，Esc 取消。tmux 模式下名称也会写入 tmux window。点击标签切换；双击标签名重命名；右键标签可恢复动态标题、移动到分组或关闭。手动命名的标签始终优先显示名称，不受侧栏主标题设置影响。 |
 | 分组 | 可创建、重命名、折叠分组。标签可拖拽排序、移入其他分组或移出分组。折叠只隐藏列表行，不停止进程或切换当前终端；删除分组只解组，不关闭标签。 |
 | 键盘 | `⌘N` 新窗口、`⌘T` 新标签、`⌘W` 关闭当前窗格、`⌘Q` 退出应用；沿用 Alacritty 的前后切换绑定、`⌘1` 至 `⌘8` 跳到对应标签、`⌘9` 跳到最后一个标签。编号按完整侧栏顺序计算，折叠不改变编号；切到折叠组中的标签时展开该组。 |
@@ -22,17 +22,19 @@
 | 会话生命周期 | 每个窗格有独立的 shell、PTY、终端状态和滚动历史。切换标签保留布局和焦点。窗格关闭或 shell 退出时合并空位，最后一个窗格关闭时关闭标签。最后一个标签关闭后关闭该窗口。支持 `-e` 和 `--hold`，不加载旧版 Alacritty GUI 配置或 daemon。 |
 | 防误关 | 侧栏 Close Tab 关闭整个标签，多窗格必确认。`⌘W` 和 Close Pane 只针对当前窗格。发现前台任务、Shell 子进程、显式命令或无法确定空闲时提示。居中的确认框说明关闭范围和风险，底部并排显示 **Cancel** 和醒目的 **Close Anyway**；按 Esc 或回车均取消。用户关闭窗口或退出时也检查受影响的窗格。进程检查不保证识别 Shell 内建任务或已脱离 PTY 的进程。系统关机不阻塞。 |
 | 终端查找 | `⌘F` 搜索当前窗格的网格与滚动历史，按字面匹配，含大写时区分大小写。自动选中并滚动至最近命中，`↩` / `⌘G` 向后、`⇧↩` / `⌘⇧G` 向前循环，`⌘C` 复制，Esc 退出。侧栏搜索保持独立。 |
-| 输入与 TUI | 输入法预编辑不写入 PTY，按 UTF-16 范围和字符列宽定位候选框。支持 Kitty CSI-u 按键协商、修饰键、替代键和关联文本；WarpUI 不提供完整按键释放和重复事件。支持 SGR、传统及 UTF-8 鼠标报告、移动、拖动、多步滚轮。右键以按下和释放一对上报，Shift 强制本地操作。 |
-| 新标签目录 | 用 Alacritty 的 macOS 进程查询读取当前前台进程目录；取不到时沿用上次已知目录或用户主目录。不要把终端标题当作文件路径。 |
+| 输入与 TUI | 输入法预编辑不写入 PTY，macOS 的 UTF-16 偏移或 Wayland 的 UTF-8 字节偏移都转换为终端列。支持 Kitty CSI-u 按键协商、修饰键、替代键和关联文本；WarpUI 不提供完整按键释放和重复事件。支持 SGR、传统及 UTF-8 鼠标报告、移动、拖动、多步滚轮。右键以按下和释放一对上报，Shift 强制本地操作。 |
+| 新标签目录 | macOS 用 Alacritty 的进程查询、Linux 用 `/proc/<pid>/cwd` 读取前台进程目录；取不到时沿用上次已知目录或用户主目录。不要把终端标题当作文件路径。 |
 | 侧栏工具 | 搜索当前窗口的标题和目录，Return 切到首项，Esc 退出搜索。文件夹按钮将当前标签放入新组。拖拽以鼠标松开的位置为准：放到其他标签或组标题可移动，放到列表下方可移出组。 |
 | View options | 搜索框右侧按钮打开 Warp 浮层。Tabs 展示标签和当前窗格信息，Panes 额外列出可点击的子窗格。Compact 可选主标题与一项附加信息；Expanded 展示其余可用信息。Command 使用终端动态标题，Working Directory 使用前台目录，Branch 用本地 Git 查询，缺少分支时标题回退到终端标题。可开启悬停详情。 |
 | 右键 | 标签和组在点击位置弹出菜单，不改变布局。终端选区内提供 Copy，其他位置提供 Select all（含滚动历史），均提供 Paste 和 Paste on right-click 开关。程序请求鼠标上报时优先转发；Shift + 右键强制打开本地菜单。Esc 或点击外部关闭。 |
+
+上表使用 macOS 键位。Linux 的应用快捷键使用 `Ctrl+Shift`，向下分屏和反向查找额外加 `Alt`；单独的 `Ctrl` 组合（包括 `Ctrl+C` 和 `Ctrl+D`）仍由终端接收。常用键位见 [README.md](./README.md#常用快捷键)。
 
 ### 工作区恢复
 
 本地终端只在本次运行期间保留。退出后不保存或恢复本地窗口、标签、分组、目录、分屏或终端内容；旧存档中的本地布局也会忽略。Shell 自己的历史设置不变。
 
-正常退出应用或关闭最后一个窗口时，仅为当前显示 tmux 的窗口在 `~/Library/Application Support/NewTerm/workspace.json` 记录会话名和侧栏显隐。没有正在显示的 tmux 会话时清除旧记录，下次普通启动只打开一个新的本地终端。若有记录则直接重连，不预启动本地 Shell；连接失败时显示原因并打开新的本地终端，不新建同名会话。显式 `-e` 窗口不参与保存或恢复。损坏的文件不会被自动覆盖或删除。
+正常退出应用或关闭最后一个窗口时，仅为当前显示 tmux 的窗口在 `workspace.json` 记录会话名和侧栏显隐。文件与 `settings.json` 均位于 macOS 的 `~/Library/Application Support/NewTerm/`，或 Linux 的 `$XDG_CONFIG_HOME/fterm/`（未指定绝对路径时用 `~/.config/fterm/`）。没有正在显示的 tmux 会话时清除旧记录，下次普通启动只打开一个新的本地终端。若有记录则直接重连，不预启动本地 Shell；连接失败时显示原因并打开新的本地终端，不新建同名会话。显式 `-e` 窗口不参与保存或恢复。损坏的文件不会被自动覆盖或删除。
 
 不做：命令块、独立命令编辑器、置顶、PR 链接、差异统计、Agent 状态、跨窗口搬移标签。
 
@@ -71,7 +73,7 @@ tmux 窗格使用共同的终端字体和字号，不做单窗格缩放；拖动
 
 在 Settings → Window → New window size 点击当前尺寸，输入 `1200x720`，回车保存、Esc 取消。宽 640–8192、高 400–8192，单位为 macOS 逻辑点。Default 单独恢复 1040×660。仅影响新建和启动时恢复的窗口，不调整已有窗口，也不记忆拖动后的大小。
 
-Settings → Font → Terminal font 列出本机安装的等宽字体，点击字体名选择，使用 − / + 调整字号（9–32 pt，默认 Menlo 13 pt）。即时应用到所有窗口的终端网格，侧栏和菜单字体不变。字体不可用时提示并回退到 Menlo 13 pt。启动定位后核对显示器缩放，按物理像素对齐 OpenGL 窗格与 Metal 合成区域。
+Settings → Font → Terminal font 列出本机安装的等宽字体，点击字体名选择，使用 − / + 调整字号（9–32 pt，默认 13 pt）。macOS 默认 Menlo，Linux 从系统 Fontconfig 发现默认的无衬线界面字体和等宽终端字体。修改即时应用到所有窗口的终端网格，侧栏和菜单字体不变。已保存的字体不可用时提示并回退到平台默认字体和字号。按物理像素对齐 OpenGL 窗格与合成区域；分数缩放下也对齐栅格化字形，不改变行列布局。
 
 按住 `Ctrl` 或 `⌘` 滚动鼠标，向上放大、向下缩小鼠标所在窗格的字号（每格 1 pt，9–32 pt）。触控板累积滚动距离后调整。不改变键盘焦点，不向 TUI 发送该次滚动。局部缩放仅在当前窗格存活期间生效，修改全局字体或字号后统一重置。
 
@@ -88,7 +90,7 @@ Settings → Font → Terminal font 列出本机安装的等宽字体，点击�
 - **分屏：** [fterm 窗格视图](./src/panes.rs) 复用 Warp 的[拆分、排序和折叠逻辑](./vendor/warp/app/src/pane_group/split_tree.rs)，用本地 PTY 编号标识叶节点。
 - **主题与设置：** [fterm 设置](./src/settings.rs) 复用 Warp 的[七套 ANSI 调色板](./vendor/warp/app/src/themes/ansi_palettes.rs)。Settings 面板、偏好存储与 Alacritty 启动选项由 fterm 适配。
 
-- **界面：** [WarpUI](./vendor/warp/crates/warpui/) 负责 macOS 窗口、输入、布局和 Metal 绘制。直接引入 [Warp 垂直标签布局](./vendor/warp/app/src/workspace/view/vertical_tabs/layout.rs)、[TabGroup](./vendor/warp/app/src/workspace/tab_group.rs) 和本地图标。
+- **界面：** [WarpUI](./vendor/warp/crates/warpui/) 负责窗口、输入、布局和合成（macOS 使用 Metal，Linux 使用 winit/Wayland 和 wgpu）。直接引入 [Warp 垂直标签布局](./vendor/warp/app/src/workspace/view/vertical_tabs/layout.rs)、[TabGroup](./vendor/warp/app/src/workspace/tab_group.rs) 和本地图标。
 - **本地工作区：** [fterm](./src/lib.rs) 与[侧栏适配器](./src/sidebar.rs)连接上述组件和 PTY，不启动完整 Warp 客户端，也不注册身份、联网、遥测、崩溃上报或自动更新回调。此次复用的是实际源码子集，不是完整的 Warp Workspace。
 - **终端：** [Alacritty](./vendor/alacritty/alacritty_terminal/) 负责 PTY、VT 解析、终端网格、选区与滚动历史。[终端视图](./src/grid.rs)把窗格内容转换为 `RenderableCell`，交给 [Alacritty 原生 OpenGL 渲染器](./vendor/alacritty/alacritty/src/renderer/mod.rs)绘制。不启动 Alacritty 的 winit 窗口或事件循环。
 - **许可：** 组合工程使用 [AGPL-3.0-only](./vendor/warp/LICENSE-AGPL)，保留 [WarpUI MIT](./vendor/warp/LICENSE-MIT) 和 [Alacritty Apache-2.0](./vendor/alacritty/LICENSE-APACHE) 等许可。对外分发时需提供相应源码、修改和构建说明，不能只发应用包。
@@ -108,7 +110,7 @@ Settings → Font → Terminal font 列出本机安装的等宽字体，点击�
 
 ## 终端渲染与基准
 
-[原生渲染适配器](./src/native.rs)按窗口共享 CGL 上下文、Alacritty 字形缓存和离屏帧缓冲。每个窗格独立提交字符、背景、光标、输入法预编辑与装饰线，按显示比例渲染。纯输出更新复用视图树，窗格内容、尺寸和比例未变时复用上一张图。变化的窗格通过 `glReadPixels` 读回 RGBA，翻转行序后由 WarpUI Metal 合成，保留裁剪、分隔条和菜单层级。这不是零拷贝，也不是独立 Alacritty 窗口直出。
+[原生渲染适配器](./src/native.rs)按窗口共享离屏 OpenGL 上下文（macOS 用 CGL，Linux 用 Wayland EGL）、Alacritty 字形缓存和帧缓冲。每个窗格独立提交字符、背景、光标、输入法预编辑与装饰线，按显示比例渲染。纯输出更新复用视图树，窗格内容、尺寸和比例未变时复用上一张图。变化的窗格通过 `glReadPixels` 读回 RGBA，翻转行序后由 WarpUI 合成，保留裁剪、分隔条和菜单层级。这不是零拷贝，也不是独立 Alacritty 窗口直出。
 
 在 [fterm](./) 运行 `sh build.sh bench --offline --locked --bench render`。可设置 `FTERM_BENCH_FRAME="$PWD/target/render.png"` 保存结束后的 Metal 对照帧，或设置 `FTERM_BURST=1` 取消限速。
 
@@ -137,6 +139,6 @@ make bundle     # 发布构建并打包
 make dmg        # 生成 target/fterm.dmg
 ```
 
-也可以直接运行 `cargo build --locked`。WarpUI 通过 `xcrun` 获取 macOS SDK 和 Clang 头文件，不从 `PATH` 上的其他 Clang 安装搜索头文件。
+也可以直接运行 `cargo build --locked`。WarpUI 在 macOS 通过 `xcrun` 获取 SDK 和 Clang 头文件，不从 `PATH` 上的其他 Clang 安装搜索头文件；Linux 的构建和运行依赖见 [README.md](./README.md#从源码运行)。
 
-GUI 测试需要 macOS 图形会话，会打开真实窗口和本地 shell。打包脚本从 [1024×1024 图标](./assets/fterm.png) 生成标准和 Retina 图标，输出临时目录中的签名包 `fterm.app`，不覆盖现有版本。
+GUI 测试需要 macOS 图形会话或原生 Wayland 会话，会打开真实窗口和本地 shell。macOS 打包脚本从 [1024×1024 图标](./assets/fterm.png) 生成标准和 Retina 图标，输出临时目录中的签名包 `fterm.app`，不覆盖现有版本。

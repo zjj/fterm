@@ -1,6 +1,9 @@
 pub const ICON_PATH: &str = "fterm.png";
 pub const ICON_BYTES: &[u8] = include_bytes!("../assets/fterm.png");
+#[cfg(target_os = "macos")]
 pub const DESCRIPTION: &str = "A local terminal workspace for macOS.";
+#[cfg(target_os = "linux")]
+pub const DESCRIPTION: &str = "A local terminal workspace for Wayland.";
 pub const DETAILS: &[&str] = &[
     "A nod to Mary Shelley's Frankenstein:",
     "fterm stitches WarpUI's interface to Alacritty's terminal core.",

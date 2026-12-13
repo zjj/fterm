@@ -2490,6 +2490,7 @@ impl AppContext {
             window_style,
             window_bounds,
             title,
+            native_title_bar,
             fullscreen_state,
             background_blur_radius_pixels,
             background_backdrop,
@@ -2516,7 +2517,7 @@ impl AppContext {
         let window_options = WindowOptions {
             bounds: window_bounds,
             fullscreen_state,
-            hide_title_bar: true,
+            hide_title_bar: !native_title_bar,
             title,
             style: window_style,
             background_blur_radius_pixels,

@@ -5,6 +5,7 @@ mod panes;
 mod settings;
 mod workspace;
 pub use settings::install as install_settings;
+#[cfg(target_os = "macos")]
 #[path = "../vendor/alacritty/alacritty/src/macos/proc.rs"]
 mod proc;
 mod sidebar;
@@ -281,11 +282,7 @@ pub use workspace::{reopen, save as save_workspace};
 
 fn ensure_settings(ctx: &mut AppContext) {
     if !ctx.has_singleton_model::<Store>() {
-        let home = std::env::home_dir().expect("Cannot locate the macOS home directory");
-        install_settings(
-            ctx,
-            home.join("Library/Application Support/NewTerm/settings.json"),
-        );
+        install_settings(ctx, settings::path());
     }
 }
 
@@ -300,6 +297,7 @@ fn open_window(
     let [width, height] = Store::as_ref(ctx).prefs.window_size;
     let options = AddWindowOptions {
         title: Some("fterm".into()),
+        native_title_bar: cfg!(target_os = "linux"),
         window_bounds: WindowBounds::ExactSize(vec2f(width.into(), height.into())),
         ..Default::default()
     };
@@ -315,13 +313,14 @@ fn open_window(
             |_, _| {},
         );
         let (ui, mono) = Cache::handle(ctx).update(ctx, |cache, _| {
+            let (ui, mono) = settings::default_fonts().expect("Cannot discover default fonts");
             (
                 cache
-                    .get_or_load_system_font("Helvetica Neue")
-                    .expect("missing Helvetica Neue"),
+                    .get_or_load_system_font(ui)
+                    .unwrap_or_else(|err| panic!("Cannot load UI font {ui}: {err}")),
                 cache
-                    .get_or_load_system_font("Menlo")
-                    .expect("missing Menlo"),
+                    .get_or_load_system_font(mono)
+                    .unwrap_or_else(|err| panic!("Cannot load monospace UI font {mono}: {err}")),
             )
         });
         let store = Store::as_ref(ctx);
@@ -870,9 +869,8 @@ impl Workspace {
             ..Default::default()
         };
         if let Err(err) = self.prefs.apply_shell(&mut options) {
-            self.settings_warning = Some(format!(
-                "{err}. Using system shell. Open Settings (⌘,) to fix."
-            ));
+            self.settings_warning =
+                Some(format!("{err}. Using system shell. Open Settings to fix."));
         }
         let session = match Session::start(id, self.tx.clone(), size, options) {
             Ok(session) => Rc::new(session),
@@ -1117,15 +1115,22 @@ impl Workspace {
     }
     fn key(&mut self, k: &Keystroke, sequence: Option<&String>, ctx: &mut ViewContext<Self>) {
         let tmux_prefix = std::mem::take(&mut self.tmux_prefix);
+        let shortcut = is_app_shortcut(k);
+        let key = k.key.to_ascii_lowercase();
+        let secondary = if cfg!(target_os = "macos") {
+            k.shift
+        } else {
+            k.alt
+        };
         if self.panel.naming() {
-            match k.key.as_str() {
+            match key.as_str() {
                 "escape" => {
                     self.marked.clear();
                     self.panel.cancel();
                 }
                 "enter" | "numpadenter" => self.submit_name(ctx),
                 "backspace" => delete_grapheme(&mut self.panel.name_input),
-                "v" if k.cmd => self
+                "v" if shortcut => self
                     .panel
                     .name_input
                     .push_str(ctx.clipboard().read().plain_text.trim()),
@@ -1139,13 +1144,13 @@ impl Workspace {
             }
             return;
         }
-        if k.cmd && k.key == "," {
+        if shortcut && key == "," {
             self.find = None;
             self.show_settings();
             return;
         }
         if matches!(self.panel.menu, Some(Menu::Settings)) {
-            match k.key.as_str() {
+            match key.as_str() {
                 "escape" if self.settings.choosing_font => self.toggle_fonts(),
                 "escape" => {
                     self.marked.clear();
@@ -1160,27 +1165,27 @@ impl Workspace {
                         delete_grapheme(input);
                     }
                 }
-                "v" if k.cmd => {
+                "v" if shortcut => {
                     if let Some((_, input)) = &mut self.settings.edit {
                         input.push_str(ctx.clipboard().read().plain_text.trim());
                     }
                 }
-                "q" if k.cmd => ctx.terminate_app(TerminationMode::Cancellable, None),
+                "q" if shortcut => ctx.terminate_app(TerminationMode::Cancellable, None),
                 _ => (),
             }
             return;
         }
-        if self.panel.menu.take().is_some() && !k.cmd {
+        if self.panel.menu.take().is_some() && !shortcut {
             return;
         }
-        if k.cmd && k.key.eq_ignore_ascii_case("f") {
+        if shortcut && key == "f" {
             self.panel.cancel();
             self.marked.clear();
             self.find = Some(Default::default());
             return;
         }
         if let Some(find) = &mut self.find {
-            match k.key.to_ascii_lowercase().as_str() {
+            match key.as_str() {
                 "escape" => {
                     self.find = None;
                     self.marked.clear();
@@ -1195,11 +1200,11 @@ impl Workspace {
                     self.search_output(true, !k.shift);
                     return;
                 }
-                "g" if k.cmd => {
-                    self.search_output(true, !k.shift);
+                "g" if shortcut => {
+                    self.search_output(true, !secondary);
                     return;
                 }
-                "v" if k.cmd => {
+                "v" if shortcut => {
                     find.query.push_str(
                         ctx.clipboard()
                             .read()
@@ -1211,7 +1216,7 @@ impl Workspace {
                     self.search_output(false, false);
                     return;
                 }
-                _ if !k.cmd => return,
+                _ if !shortcut => return,
                 _ => (),
             }
         }
@@ -1249,12 +1254,12 @@ impl Workspace {
                 return;
             }
         }
-        if k.cmd {
-            match k.key.to_ascii_lowercase().as_str() {
+        if shortcut {
+            match key.as_str() {
                 "q" => ctx.terminate_app(TerminationMode::Cancellable, None),
                 "n" => open(ctx, None, false),
                 "t" => self.add(None),
-                "d" => self.split(if k.shift {
+                "d" => self.split(if secondary {
                     Direction::Down
                 } else {
                     Direction::Right
@@ -1310,6 +1315,7 @@ impl Workspace {
                 _ => (),
             }
         } else if let Some(t) = self.current_pane()
+            && !k.cmd
             && let Some(text) = sequence
         {
             t.session.input(text.clone());
@@ -1617,7 +1623,80 @@ pub fn app_builder() -> platform::AppBuilder {
         about::install_menu(&mut builder);
         builder
     };
+    #[cfg(target_os = "linux")]
+    let builder = {
+        use platform::linux::AppBuilderExt;
+        let mut builder = builder;
+        builder.set_window_class("fterm".into());
+        builder
+    };
     builder
+}
+
+fn is_app_shortcut(key: &Keystroke) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        key.cmd
+    }
+    #[cfg(target_os = "linux")]
+    {
+        key.ctrl
+            && key.shift
+            && !key.cmd
+            && !key.meta
+            && if key.alt {
+                matches!(key.key.as_str(), "d" | "g")
+            } else {
+                matches!(
+                    key.key.as_str(),
+                    "q" | "n"
+                        | "t"
+                        | "d"
+                        | "w"
+                        | "b"
+                        | "c"
+                        | "v"
+                        | "f"
+                        | "g"
+                        | ","
+                        | "["
+                        | "]"
+                        | "1"
+                        | "2"
+                        | "3"
+                        | "4"
+                        | "5"
+                        | "6"
+                        | "7"
+                        | "8"
+                        | "9"
+                )
+            }
+    }
+}
+
+fn clipboard_shortcut(key: &str) -> Keystroke {
+    let binding = if cfg!(target_os = "macos") {
+        format!("cmd-{key}")
+    } else {
+        format!("ctrl-shift-{}", key.to_ascii_uppercase())
+    };
+    let mut shortcut = Keystroke::parse(binding).expect("valid clipboard shortcut");
+    shortcut.key.make_ascii_lowercase();
+    shortcut
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn wayland_shortcuts_leave_terminal_control_keys_available() {
+    for key in ["c", "d", "v", "w"] {
+        assert!(!is_app_shortcut(
+            &Keystroke::parse(format!("ctrl-{key}")).unwrap()
+        ));
+    }
+    for key in ["c", "v"] {
+        assert!(is_app_shortcut(&clipboard_shortcut(key)));
+    }
 }
 
 pub fn run() -> anyhow::Result<()> {
@@ -1637,8 +1716,13 @@ pub fn run() -> anyhow::Result<()> {
                 tmux_name = Some(name);
             }
             "--version" => {
+                let compositor = if cfg!(target_os = "macos") {
+                    "Metal"
+                } else {
+                    "Wayland"
+                };
                 println!(
-                    "fterm {} (WarpUI Metal + Alacritty OpenGL)",
+                    "fterm {} (WarpUI {compositor} + Alacritty OpenGL)",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -1658,6 +1742,13 @@ pub fn run() -> anyhow::Result<()> {
         tmux_name.is_none() || (!hold && shell.is_none()),
         "--tmux cannot be combined with -e or --hold"
     );
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        std::env::var("WAYLAND_DISPLAY").is_ok_and(|name| !name.is_empty()),
+        "fterm requires a native Wayland session on Linux (WAYLAND_DISPLAY; X11 is not supported)"
+    );
+    #[cfg(target_os = "linux")]
+    settings::default_fonts()?;
     app_builder().run(move |ctx| {
         if let Some(name) = tmux_name {
             open_window(ctx, None, false, false, Some(tmux::Target::Open(name)));

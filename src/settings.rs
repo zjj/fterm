@@ -4,6 +4,7 @@ mod ansi;
 use crate::{Action, Workspace, sidebar::Menu};
 use alacritty_terminal::tty;
 use anyhow::{Context, Result, ensure};
+#[cfg(target_os = "macos")]
 use core_text::{
     font_collection,
     font_descriptor::{SymbolicTraitAccessors, TraitAccessors},
@@ -157,7 +158,72 @@ impl Colors {
 
 const DEFAULT_SIZE: [u16; 2] = [1040, 660];
 
-fn font_families() -> Result<Vec<(String, MouseStateHandle)>> {
+#[cfg(target_os = "macos")]
+const MONO_FONT: &str = "Menlo";
+
+#[cfg(target_os = "macos")]
+pub(super) fn default_fonts() -> Result<(&'static str, &'static str)> {
+    Ok(("Helvetica Neue", MONO_FONT))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn default_fonts() -> Result<(&'static str, &'static str)> {
+    use fontconfig::{FC_FAMILY, FC_LANG, FontFormat, Pattern, sort_fonts};
+    use std::{ffi::CStr, sync::OnceLock};
+
+    static FONTS: OnceLock<Result<(String, String), String>> = OnceLock::new();
+    fn discover() -> Result<(String, String)> {
+        let fc = system_fontconfig()?;
+        let find = |generic: &CStr, require_mono: bool| -> Result<String> {
+            let mut pattern = Pattern::new(&fc);
+            pattern.add_string(FC_FAMILY, generic);
+            pattern.add_string(FC_LANG, c"en");
+            let usable_family = |font: &Pattern<'_>| {
+                if matches!(font.format(), Ok(FontFormat::TrueType | FontFormat::CFF))
+                    && font
+                        .lang_set()
+                        .is_some_and(|langs| langs.into_iter().any(|lang| lang == "en"))
+                    && (!require_mono || is_monospace(font))
+                {
+                    font.get_string(FC_FAMILY).map(str::to_owned)
+                } else {
+                    None
+                }
+            };
+            let matched_family = usable_family(&pattern.font_match());
+            matched_family
+                .or_else(|| {
+                    sort_fonts(&pattern, false)
+                        .iter()
+                        .find_map(|font| usable_family(&font))
+                })
+                .with_context(|| {
+                    format!("No usable system {} font found", generic.to_string_lossy())
+                })
+        };
+        Ok((find(c"sans-serif", false)?, find(c"monospace", true)?))
+    }
+    FONTS
+        .get_or_init(|| discover().map_err(|err| format!("{err:#}")))
+        .as_ref()
+        .map(|(ui, mono)| (ui.as_str(), mono.as_str()))
+        .map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+pub fn path() -> PathBuf {
+    let home = || std::env::home_dir().expect("Cannot locate the home directory");
+    #[cfg(target_os = "macos")]
+    return home().join("Library/Application Support/NewTerm/settings.json");
+    #[cfg(target_os = "linux")]
+    return std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home().join(".config"))
+        .join("fterm/settings.json");
+}
+
+#[cfg(target_os = "macos")]
+fn monospace_names() -> Result<Vec<String>> {
     let names = font_collection::create_for_all_families()
         .get_descriptors()
         .context("Cannot list installed monospace fonts")?;
@@ -176,6 +242,55 @@ fn font_families() -> Result<Vec<(String, MouseStateHandle)>> {
         rank(a).cmp(&rank(b)).then(a.cmp(b))
     });
     families.dedup();
+    Ok(families)
+}
+
+#[cfg(target_os = "linux")]
+fn system_fontconfig() -> Result<fontconfig::Fontconfig> {
+    use fontconfig_sys::{FcConfigGetCurrent, FcConfigGetFonts, FcSetSystem};
+    let fc = fontconfig::Fontconfig::new().context("Cannot initialize Fontconfig")?;
+    // The current Fontconfig owns the set. The 0.8 iterator cannot handle an empty set.
+    let has_fonts = unsafe {
+        let config = FcConfigGetCurrent();
+        !config.is_null()
+            && FcConfigGetFonts(config, FcSetSystem)
+                .as_ref()
+                .is_some_and(|fonts| fonts.nfont > 0)
+    };
+    ensure!(
+        has_fonts,
+        "No system fonts found. Install a sans-serif and a monospace font."
+    );
+    Ok(fc)
+}
+
+#[cfg(target_os = "linux")]
+fn is_monospace(font: &fontconfig::Pattern<'_>) -> bool {
+    use fontconfig::{FC_CHARCELL, FC_MONO, FC_SPACING};
+    matches!(font.get_int(FC_SPACING), Some(FC_MONO | FC_CHARCELL))
+}
+
+#[cfg(target_os = "linux")]
+fn monospace_names() -> Result<Vec<String>> {
+    use fontconfig::{FC_FAMILY, FC_SPACING, ObjectSet, Pattern, list_fonts};
+
+    let fc = system_fontconfig()?;
+    let pattern = Pattern::new(&fc);
+    let mut objects = ObjectSet::new(&fc);
+    objects.add(FC_FAMILY);
+    objects.add(FC_SPACING);
+    let mut families: Vec<_> = list_fonts(&pattern, Some(&objects))
+        .iter()
+        .filter(is_monospace)
+        .filter_map(|font| font.get_string(FC_FAMILY).map(str::to_owned))
+        .collect();
+    families.sort_unstable();
+    families.dedup();
+    Ok(families)
+}
+
+fn font_families() -> Result<Vec<(String, MouseStateHandle)>> {
+    let families = monospace_names()?;
     ensure!(!families.is_empty(), "No monospace fonts found");
     Ok(families
         .into_iter()
@@ -206,7 +321,10 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            font_family: "Menlo".into(),
+            #[cfg(target_os = "macos")]
+            font_family: MONO_FONT.into(),
+            #[cfg(target_os = "linux")]
+            font_family: String::new(),
             font_size: 13,
             cell: [8, 18],
             window_size: DEFAULT_SIZE,
@@ -237,15 +355,22 @@ impl Preferences {
             (9..=32).contains(&self.font_size),
             "Font size must be 9–32 pt"
         );
-        // Crossfont silently substitutes Menlo when the requested family is missing.
-        let faces = font_collection::create_for_family(&self.font_family)
-            .and_then(|family| family.get_descriptors())
-            .context("Font not installed")?;
+        #[cfg(target_os = "macos")]
+        {
+            let faces = font_collection::create_for_family(&self.font_family)
+                .and_then(|family| family.get_descriptors())
+                .context("Font not installed")?;
+            ensure!(
+                faces
+                    .iter()
+                    .any(|face| face.traits().symbolic_traits().is_monospace()),
+                "Expected a monospace font"
+            );
+        }
+        #[cfg(target_os = "linux")]
         ensure!(
-            faces
-                .iter()
-                .any(|face| face.traits().symbolic_traits().is_monospace()),
-            "Expected a monospace font"
+            monospace_names()?.contains(&self.font_family),
+            "Expected an installed monospace font"
         );
         let size = Size::new(self.font_size.into());
         let desc = FontDesc::new(
@@ -327,6 +452,27 @@ impl Entity for Store {
 }
 impl SingletonEntity for Store {}
 
+fn resolve_font(prefs: &mut Preferences, default_mono: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if prefs.font_family.is_empty() {
+        prefs.font_family = default_mono.into();
+    }
+    prefs.measure_font().err().map(|err| {
+        let message = format!(
+            "Cannot load {}: {err}. Using {default_mono} 13 pt.",
+            prefs.font_family,
+        );
+        let defaults = Preferences::default();
+        prefs.font_family = default_mono.into();
+        prefs.font_size = defaults.font_size;
+        prefs.cell = defaults.cell;
+        if let Err(err) = prefs.measure_font() {
+            return format!("{message} Default font failed: {err}.");
+        }
+        message
+    })
+}
+
 pub fn install(ctx: &mut AppContext, path: PathBuf) {
     ctx.add_singleton_model(move |_| {
         let (mut prefs, error) = match Preferences::load(&path) {
@@ -339,17 +485,8 @@ pub fn install(ctx: &mut AppContext, path: PathBuf) {
                 )),
             ),
         };
-        let font_warning = prefs.measure_font().err().map(|err| {
-            let message = format!(
-                "Cannot load {}: {err}. Using Menlo 13 pt.",
-                prefs.font_family
-            );
-            let defaults = Preferences::default();
-            prefs.font_family = defaults.font_family;
-            prefs.font_size = defaults.font_size;
-            prefs.cell = defaults.cell;
-            message
-        });
+        let (_, default_mono) = default_fonts().expect("Cannot discover default fonts");
+        let font_warning = resolve_font(&mut prefs, default_mono);
         Store {
             path,
             prefs,
@@ -455,10 +592,16 @@ impl Workspace {
             if let Some(error) = &store.error {
                 anyhow::bail!("{error}");
             }
+            #[cfg(target_os = "linux")]
+            if prefs.font_family.is_empty() {
+                prefs.font_family = default_fonts()?.1.into();
+            }
             if prefs.font_family != store.prefs.font_family
                 || prefs.font_size != store.prefs.font_size
             {
                 prefs.measure_font()?;
+            } else {
+                prefs.cell = store.prefs.cell;
             }
             prefs.save(&store.path)?;
             store.font_warning = None;
@@ -787,7 +930,10 @@ impl Workspace {
                 .into_iter()
                 .enumerate()
                 {
-                    if i == 4 && path.is_none() {
+                    if (i == 4 && path.is_none())
+                        || (cfg!(target_os = "linux")
+                            && path.is_some_and(|shell| validate_shell(shell).is_err()))
+                    {
                         continue;
                     }
                     shell_row.add_child(item(
@@ -911,12 +1057,35 @@ impl Workspace {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn automatic_and_removed_fonts_use_the_system_monospace() {
+        let (_, mono) = default_fonts().unwrap();
+        let mut prefs = Preferences::default();
+        assert_eq!(resolve_font(&mut prefs, mono), None);
+        assert_eq!(prefs.font_family, mono);
+        assert!(prefs.cell[0] > 0 && prefs.cell[1] > 0);
+        prefs.font_size = 20;
+        assert_eq!(resolve_font(&mut prefs, mono), None);
+        assert_eq!(prefs.font_size, 20);
+        prefs.font_family = "fterm Missing Font".into();
+        let warning = resolve_font(&mut prefs, mono).unwrap();
+        assert!(warning.contains("fterm Missing Font") && warning.contains(mono));
+        assert_eq!(prefs.font_family, mono);
+        assert_eq!(prefs.font_size, 13);
+    }
+
     #[test]
     fn font_metrics_and_size_survive_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let mut prefs = Preferences {
-            font_family: "Monaco".into(),
+            font_family: if cfg!(target_os = "macos") {
+                "Monaco"
+            } else {
+                default_fonts().unwrap().1
+            }
+            .into(),
             font_size: 20,
             ..Default::default()
         };
@@ -952,7 +1121,7 @@ mod tests {
         let file = dir.path().join("fterm/settings.json");
         let prefs = Preferences {
             theme: Theme::Dracula,
-            shell: Some("/bin/zsh".into()),
+            shell: Some("/bin/sh".into()),
             login_shell: true,
             ..Preferences::default()
         };
@@ -963,7 +1132,7 @@ mod tests {
         loaded.apply_shell(&mut options).unwrap();
         assert_eq!(
             options.shell,
-            Some(tty::Shell::new("/bin/zsh".into(), vec!["-l".into()]))
+            Some(tty::Shell::new("/bin/sh".into(), vec!["-l".into()]))
         );
         let command = tty::Shell::new("/bin/echo".into(), vec!["hello".into()]);
         let mut explicit = tty::Options {

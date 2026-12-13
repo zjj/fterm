@@ -886,7 +886,7 @@ fn create_surface_config(
     let caps = surface.get_capabilities(adapter);
     // COPY_SRC is only needed to support integration test frame capture via
     // request_frame_capture. It is not required for normal rendering.
-    #[cfg(feature = "integration_tests")]
+    #[cfg(any(feature = "integration_tests", feature = "test-util"))]
     if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
         config.usage |= wgpu::TextureUsages::COPY_SRC;
     }

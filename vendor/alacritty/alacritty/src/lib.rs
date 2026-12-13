@@ -1,5 +1,4 @@
-//! Native display components for macOS hosts that own their window and event loop.
-#![cfg(target_os = "macos")]
+//! Native display components for hosts that own their window and event loop.
 
 use config::UiConfig;
 use config::monitor::ConfigMonitor;
@@ -12,11 +11,13 @@ pub mod display;
 pub mod event;
 pub mod input;
 pub mod logging;
+#[cfg(target_os = "macos")]
 pub mod macos;
 pub mod message_bar;
 pub mod polling;
 pub mod renderer;
 pub mod scheduler;
+#[cfg(target_os = "macos")]
 pub mod sidebar;
 pub mod string;
 pub mod window_context;

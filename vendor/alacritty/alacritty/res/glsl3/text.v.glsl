@@ -66,7 +66,9 @@ void main() {
         vec2 glyphOffset = glyph.xy;
         glyphOffset.y = cellDim.y - glyphOffset.y;
 
-        vec2 finalPosition = cellPosition + glyphSize * position + glyphOffset;
+        // Position the rasterized glyph on whole pixels without changing the cell grid.
+        vec2 glyphOrigin = floor(cellPosition + glyphOffset + 0.5);
+        vec2 finalPosition = glyphOrigin + glyphSize * position;
         gl_Position =
             vec4(projectionOffset + projectionScale * finalPosition, 0.0, 1.0);
 

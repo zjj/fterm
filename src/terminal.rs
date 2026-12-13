@@ -15,7 +15,55 @@ use alacritty_terminal::{Term, tty, vte::ansi};
 use async_channel::Sender;
 use warpui::keymap::Keystroke;
 
+#[cfg(target_os = "macos")]
 use crate::proc;
+
+fn known_shell(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"bash" | b"zsh" | b"sh" | b"fish" | b"dash" | b"ksh" | b"tcsh" | b"nu"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn idle_shell(pid: i32, foreground: i32) -> bool {
+    let mut name = [0u8; 64];
+    let len = unsafe { libc::proc_name(foreground, name.as_mut_ptr().cast(), name.len() as u32) };
+    if len <= 0 || !known_shell(&name[..len as usize]) {
+        return false;
+    }
+    let child = |pid| {
+        let mut children = [0i32; 2];
+        let n = unsafe {
+            libc::proc_listchildpids(
+                pid,
+                children.as_mut_ptr().cast(),
+                std::mem::size_of_val(&children) as i32,
+            )
+        };
+        (n, children[0])
+    };
+    // The default macOS PTY launches login, whose child is the interactive shell.
+    (foreground == pid || child(pid) == (1, foreground)) && child(foreground).0 == 0
+}
+
+#[cfg(target_os = "linux")]
+fn idle_shell(pid: i32, foreground: i32) -> bool {
+    if pid != foreground {
+        return false;
+    }
+    let process = format!("/proc/{pid}");
+    std::fs::read(format!("{process}/comm"))
+        .is_ok_and(|name| known_shell(name.strip_suffix(b"\n").unwrap_or(&name)))
+        && std::fs::read_dir(format!("{process}/task")).is_ok_and(|mut tasks| {
+            tasks.all(|task| {
+                task.is_ok_and(|task| {
+                    std::fs::read(task.path().join("children"))
+                        .is_ok_and(|children| children.iter().all(u8::is_ascii_whitespace))
+                })
+            })
+        })
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct GridSize(pub usize, pub usize, pub [u16; 2]);
@@ -159,7 +207,10 @@ impl Session {
             }
             Backend::Tmux { pid, .. } => pid,
         };
-        proc::cwd(pid).ok()
+        #[cfg(target_os = "macos")]
+        return proc::cwd(pid).ok();
+        #[cfg(target_os = "linux")]
+        return std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
     }
 
     pub fn busy(&self) -> bool {
@@ -167,37 +218,8 @@ impl Session {
             // Without the master PTY, the foreground process group is unknown.
             return true;
         };
-        // The default macOS PTY launches login, whose child is the interactive shell.
         let foreground = unsafe { libc::tcgetpgrp(master) };
-        if foreground <= 0 {
-            return true;
-        }
-        let mut name = [0u8; 64];
-        let len =
-            unsafe { libc::proc_name(foreground, name.as_mut_ptr().cast(), name.len() as u32) };
-        if len <= 0
-            || !matches!(
-                &name[..len as usize],
-                b"bash" | b"zsh" | b"sh" | b"fish" | b"dash" | b"ksh" | b"tcsh" | b"nu"
-            )
-        {
-            return true;
-        }
-        let child = |pid| {
-            let mut children = [0i32; 2];
-            let n = unsafe {
-                libc::proc_listchildpids(
-                    pid,
-                    children.as_mut_ptr().cast(),
-                    std::mem::size_of_val(&children) as i32,
-                )
-            };
-            (n, children[0])
-        };
-        if foreground != pid && child(pid) != (1, foreground) {
-            return true;
-        }
-        child(foreground).0 != 0
+        foreground <= 0 || !idle_shell(pid, foreground)
     }
 
     fn write_bytes(&self, bytes: Vec<u8>) {

@@ -11,10 +11,19 @@ use alacritty::{
     gl,
     renderer::{GlyphCache, Renderer, platform, rects::RenderLines},
 };
+#[cfg(target_os = "linux")]
+use anyhow::Context;
 use anyhow::{Result, ensure};
 use crossfont::{Rasterize, Rasterizer, Size};
-use glutin::context::{NotCurrentContext, PossiblyCurrentContext, PossiblyCurrentGlContext};
-use raw_window_handle::{AppKitDisplayHandle, RawDisplayHandle};
+use glutin::{
+    context::{NotCurrentContext, PossiblyCurrentContext, PossiblyCurrentGlContext},
+    display::Display,
+};
+#[cfg(target_os = "macos")]
+use raw_window_handle::AppKitDisplayHandle;
+use raw_window_handle::RawDisplayHandle;
+#[cfg(target_os = "linux")]
+use raw_window_handle::WaylandDisplayHandle;
 use warpui::image_cache::StaticImage;
 
 use crate::Preferences;
@@ -22,6 +31,38 @@ use crate::Preferences;
 pub struct TerminalRenderer {
     surface: Option<Surface>,
     errors: Option<async_channel::Sender<String>>,
+}
+
+#[cfg(target_os = "macos")]
+fn terminal_display() -> Result<Display> {
+    let handle = RawDisplayHandle::AppKit(AppKitDisplayHandle::new());
+    Ok(platform::create_gl_display(handle, None, false)?)
+}
+
+#[cfg(target_os = "linux")]
+fn terminal_display() -> Result<Display> {
+    use std::{cell::RefCell, ptr::NonNull};
+    use wayland_client::Connection;
+
+    // WarpUI can terminate its EGL display when closing a window. Keep a separate
+    // Wayland connection for all of the main thread's terminal contexts.
+    thread_local! {
+        static EGL: RefCell<Option<(Display, Connection)>> = const { RefCell::new(None) };
+    }
+    EGL.with(|egl| {
+        let mut egl = egl.borrow_mut();
+        if let Some((display, _)) = egl.as_ref() {
+            return Ok(display.clone());
+        }
+        let connection = Connection::connect_to_env()
+            .context("Cannot open a Wayland connection for terminal rendering")?;
+        let display = NonNull::new(connection.backend().display_ptr().cast())
+            .context("Missing native Wayland display")?;
+        let handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display));
+        let display = platform::create_gl_display(handle, None, true)?;
+        *egl = Some((display.clone(), connection));
+        Ok(display)
+    })
 }
 
 // A window shares one context and glyph atlas. Each pane owns its resulting scene image.
@@ -43,16 +84,22 @@ fn font(prefs: &Preferences, scale: f32) -> Font {
 
 impl Surface {
     fn new(scale: f32, prefs: &Preferences) -> Result<Self> {
-        let handle = RawDisplayHandle::AppKit(AppKitDisplayHandle::new());
-        let display = platform::create_gl_display(handle, None, false)?;
+        let display = terminal_display()?;
         let config = platform::pick_gl_config(&display, None).map_err(anyhow::Error::msg)?;
-        let NotCurrentContext::Cgl(context) = platform::create_gl_context(&display, &config, None)?;
+        let context = platform::create_gl_context(&display, &config, None)?;
+        #[cfg(target_os = "macos")]
+        let NotCurrentContext::Cgl(context) = context;
+        #[cfg(target_os = "macos")]
         let context = PossiblyCurrentContext::Cgl(context.make_current_surfaceless()?);
+        #[cfg(target_os = "linux")]
+        let NotCurrentContext::Egl(context) = context;
+        #[cfg(target_os = "linux")]
+        let context = PossiblyCurrentContext::Egl(context.make_current_surfaceless()?);
         let mut renderer = Renderer::new(&context, None)?;
         let mut glyphs = GlyphCache::new(Rasterizer::new()?, &font(prefs, scale))?;
         renderer.with_loader(|mut loader| glyphs.load_common_glyphs(&mut loader));
         let (mut framebuffer, mut buffer) = (0, 0);
-        // SAFETY: Alacritty loaded GL for the current main-thread CGL context.
+        // SAFETY: Alacritty loaded GL for the current main-thread context.
         unsafe {
             gl::GenFramebuffers(1, &mut framebuffer);
             gl::GenRenderbuffers(1, &mut buffer);
@@ -70,7 +117,10 @@ impl Surface {
 
     fn activate(&self) -> Result<()> {
         if !self.context.is_current() {
+            #[cfg(target_os = "macos")]
             let PossiblyCurrentContext::Cgl(context) = &self.context;
+            #[cfg(target_os = "linux")]
+            let PossiblyCurrentContext::Egl(context) = &self.context;
             context.make_current_surfaceless()?;
         }
         Ok(())

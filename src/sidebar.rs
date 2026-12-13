@@ -10,7 +10,6 @@ use crate::{
 use pathfinder_geometry::vector::{Vector2F, vec2f};
 use std::any::Any;
 use unicode_segmentation::UnicodeSegmentation;
-use warpui::keymap::Keystroke;
 use warpui::{color::ColorU, elements::*, text_layout::ClipConfig};
 
 use crate::settings::Colors;
@@ -78,7 +77,12 @@ impl Pane {
         self.branch_check = Some(checked);
         ctx.spawn(
             async move {
-                match std::process::Command::new("/usr/bin/git")
+                let git = if cfg!(target_os = "macos") {
+                    "/usr/bin/git"
+                } else {
+                    "git"
+                };
+                match std::process::Command::new(git)
                     .arg("-C")
                     .arg(path)
                     .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
@@ -1015,11 +1019,29 @@ impl Workspace {
             Close::Pane(_) => "Close pane?",
             Close::Tab(_) if count > 1 => "Close all panes in this tab?",
             Close::Tab(_) => "Close tab?",
+            #[cfg(target_os = "linux")]
+            Close::App {
+                window: Some(_), ..
+            } => "Close window?",
+            #[cfg(target_os = "linux")]
+            Close::App { window: None, .. } => "Quit fterm?",
         };
-        let detail = match (count, busy) {
-            (1, _) => "Closing this pane may stop running processes.".to_owned(),
-            (_, 0) => format!("This will close all {count} panes in the tab."),
-            _ => format!("This closes all {count} panes and may stop running jobs."),
+        let detail = match target {
+            #[cfg(target_os = "linux")]
+            Close::App { save_failed, .. } => {
+                let mut detail = format!(
+                    "{count} local pane(s), {busy} with active or unknown jobs. Local terminals will not be restored; tmux sessions stay running."
+                );
+                if save_failed {
+                    detail.push_str("\nWorkspace could not be saved; see stderr.");
+                }
+                detail
+            }
+            _ => match (count, busy) {
+                (1, _) => "Closing this pane may stop running processes.".to_owned(),
+                (_, 0) => format!("This will close all {count} panes in the tab."),
+                _ => format!("This closes all {count} panes and may stop running jobs."),
+            },
         };
         let mut actions = Flex::row()
             .with_main_axis_alignment(MainAxisAlignment::End)
@@ -1082,7 +1104,8 @@ impl Workspace {
                 .finish(),
         );
         body.add_child(
-            Text::new_inline(detail, self.ui, 13.)
+            Text::new(detail, self.ui, 13.)
+                .soft_wrap(cfg!(target_os = "linux"))
                 .with_color(colors.muted)
                 .finish(),
         );
@@ -1168,7 +1191,7 @@ impl Workspace {
                 0,
                 "Copy",
                 false,
-                Action::Key(Keystroke::parse("cmd-c").unwrap(), None),
+                Action::Key(crate::clipboard_shortcut("c"), None),
             ));
         } else {
             col.add_child(self.option(0, "Select all", false, Action::SelectAll));
@@ -1177,7 +1200,7 @@ impl Workspace {
             1,
             "Paste",
             false,
-            Action::Key(Keystroke::parse("cmd-v").unwrap(), None),
+            Action::Key(crate::clipboard_shortcut("v"), None),
         ));
         col.add_child(self.option(
             2,
@@ -1187,13 +1210,21 @@ impl Workspace {
         ));
         col.add_child(self.option(
             3,
-            "Split Pane Right    ⌘D",
+            if cfg!(target_os = "macos") {
+                "Split Pane Right    ⌘D"
+            } else {
+                "Split Pane Right    Ctrl+Shift+D"
+            },
             false,
             Action::Split(Direction::Right),
         ));
         col.add_child(self.option(
             4,
-            "Split Pane Down    ⌘⇧D",
+            if cfg!(target_os = "macos") {
+                "Split Pane Down    ⌘⇧D"
+            } else {
+                "Split Pane Down    Ctrl+Shift+Alt+D"
+            },
             false,
             Action::Split(Direction::Down),
         ));
@@ -1204,7 +1235,11 @@ impl Workspace {
         {
             col.add_child(self.option(
                 7,
-                "Close Pane    ⌘W",
+                if cfg!(target_os = "macos") {
+                    "Close Pane    ⌘W"
+                } else {
+                    "Close Pane    Ctrl+Shift+W"
+                },
                 false,
                 Action::ClosePane(tab.focused),
             ));

@@ -369,10 +369,12 @@ impl GlExtensions {
     /// Load available OpenGL extensions.
     fn load_extensions() -> HashSet<&'static str, RandomState> {
         unsafe {
-            // macOS core contexts reject GL_EXTENSIONS and leave GL_INVALID_ENUM pending.
-            let extensions = if cfg!(target_os = "macos")
-                && gl_get_string(gl::VERSION, "OpenGL version").is_ok_and(|v| v.as_ref() >= "3")
-            {
+            // Core profiles reject GL_EXTENSIONS. Indexed enumeration is available in GL/ES 3+.
+            let indexed = gl_get_string(gl::VERSION, "OpenGL version").is_ok_and(|version| {
+                let version = version.strip_prefix("OpenGL ES ").unwrap_or(&version);
+                matches!(version.as_bytes().first(), Some(b'3'..=b'9'))
+            });
+            let extensions = if indexed {
                 ptr::null()
             } else {
                 gl::GetString(gl::EXTENSIONS)

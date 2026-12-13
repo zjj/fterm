@@ -190,11 +190,9 @@ open = "5.0.0"
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 blocking.workspace = true
 dirs.workspace = true
-fontconfig = { version = "0.8.0", features = ["dlopen"] }
-# On Linux, use dlopen to locate fontconfig at runtime. Other platforms should not depend on fontconfig at all.
-font-kit = { workspace = true, default-features = false, features = [
-    "source-fontconfig-dlopen",
-] }
+fontconfig = "0.8.0"
+# Match Crossfont's linked Fontconfig bindings; its FFI cannot be built with dlopen enabled.
+font-kit = { workspace = true, default-features = false, features = ["source-fontconfig"] }
 futures-lite.workspace = true
 nix = { workspace = true, features = ["user"] }
 notify-rust = "4.10.0"

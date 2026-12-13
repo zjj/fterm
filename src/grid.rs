@@ -1,9 +1,9 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::Action;
 use crate::native::TerminalRenderer;
 use crate::terminal::{GridSize, Pointer, Session};
+use crate::{Action, is_app_shortcut};
 use alacritty::display::content::{RenderableCell, RenderableCellExtra, RenderableCursor};
 use alacritty_terminal::term::{cell::Flags, color::Colors};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, Rgb};
@@ -35,6 +35,21 @@ fn ime_caret_respects_surrogate_pairs_and_cluster_widths() {
     assert_eq!(caret_columns("中🦀e\u{301}", 3), 4);
     assert_eq!(caret_columns("中🦀e\u{301}", 5), 5);
     assert_eq!(caret_columns("👩‍💻字", 5), 2);
+}
+
+#[cfg(target_os = "linux")]
+fn ime_caret_units(text: &str, byte_offset: usize) -> usize {
+    text[..text.floor_char_boundary(byte_offset)]
+        .encode_utf16()
+        .count()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn wayland_ime_caret_uses_utf8_offsets() {
+    let text = "中🦀e\u{301}";
+    assert_eq!(caret_columns(text, ime_caret_units(text, 7)), 4);
+    assert_eq!(caret_columns(text, ime_caret_units(text, 9)), 5);
 }
 
 pub fn palette(theme: crate::Colors, index: usize) -> Rgb {
@@ -408,7 +423,7 @@ impl Element for Grid {
             });
         }
         let image = self.previous.as_ref().unwrap().image.clone();
-        // Match each GL texel to a single Metal pixel, including fractional split positions.
+        // Match each GL texel to a device pixel, including fractional split positions.
         ctx.scene
             .draw_image(pixels * (1. / scale), image, 1., Default::default());
     }
@@ -439,7 +454,20 @@ impl Element for Grid {
                 chars,
                 details,
             } => {
-                let mode = if self.terminal_input && !keystroke.cmd {
+                #[cfg(target_os = "linux")]
+                let shortcut_key = {
+                    let mut key = keystroke.clone();
+                    key.key = details
+                        .key_without_modifiers
+                        .as_deref()
+                        .unwrap_or(&key.key)
+                        .to_ascii_lowercase();
+                    key
+                };
+                #[cfg(target_os = "macos")]
+                let shortcut_key = keystroke.clone();
+                let shortcut = is_app_shortcut(&shortcut_key);
+                let mode = if self.terminal_input && !shortcut && !keystroke.cmd {
                     *self.session.grid.lock().mode()
                 } else {
                     alacritty_terminal::term::TermMode::empty()
@@ -450,16 +478,26 @@ impl Element for Grid {
                     details.key_without_modifiers.as_deref(),
                     chars,
                 );
-                if !keystroke.cmd && !keystroke.ctrl && sequence.is_none() {
+                if !shortcut && !keystroke.cmd && !keystroke.ctrl && sequence.is_none() {
                     return false;
                 }
-                Action::Key(keystroke.clone(), sequence)
+                if shortcut {
+                    Action::Key(shortcut_key, None)
+                } else {
+                    Action::Key(keystroke.clone(), sequence)
+                }
             }
             Event::TypedCharacters { chars } => Action::Text(chars.clone()),
             Event::SetMarkedText {
                 marked_text,
                 selected_range,
-            } => Action::Marked(marked_text.clone(), selected_range.end),
+            } => {
+                #[cfg(target_os = "macos")]
+                let caret = selected_range.end;
+                #[cfg(target_os = "linux")]
+                let caret = ime_caret_units(marked_text, selected_range.end);
+                Action::Marked(marked_text.clone(), caret)
+            }
             Event::ClearMarkedText => Action::Marked(String::new(), 0),
             Event::ScrollWheel {
                 position,

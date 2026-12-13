@@ -165,6 +165,8 @@ pub struct AddWindowOptions {
     pub window_style: WindowStyle,
     pub window_bounds: WindowBounds,
     pub title: Option<String>,
+    /// Let the platform draw its usual window decorations.
+    pub native_title_bar: bool,
     pub fullscreen_state: FullscreenState,
 
     /// If true, new windows created immediately after this window is closed
