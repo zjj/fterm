@@ -4,12 +4,14 @@ mod layout;
 
 pub(super) const DEFAULT_WIDTH: f32 = layout::PANEL_WIDTH;
 
-use crate::{Action, Group, Pane, TabGroup, Target, Workspace, panes::Direction, tmux};
+use crate::{
+    Action, Group, Pane, TabGroup, Target, Workspace, panes::Direction, tmux, workspace::Close,
+};
 use pathfinder_geometry::vector::{Vector2F, vec2f};
 use std::any::Any;
 use unicode_segmentation::UnicodeSegmentation;
 use warpui::keymap::Keystroke;
-use warpui::{elements::*, text_layout::ClipConfig};
+use warpui::{color::ColorU, elements::*, text_layout::ClipConfig};
 
 use crate::settings::Colors;
 
@@ -970,6 +972,102 @@ impl Workspace {
             .finish()
     }
 
+    fn close_dialog(&self, target: Close, count: usize, busy: usize) -> Box<dyn Element> {
+        let colors = self.colors;
+        let ui = self.ui;
+        let title = match target {
+            Close::Pane(_) => "Close pane?",
+            Close::Tab(_) if count > 1 => "Close all panes in this tab?",
+            Close::Tab(_) => "Close tab?",
+        };
+        let detail = match (count, busy) {
+            (1, _) => "Closing this pane may stop running processes.".to_owned(),
+            (_, 0) => format!("This will close all {count} panes in the tab."),
+            _ => format!("This closes all {count} panes and may stop running jobs."),
+        };
+        let mut actions = Flex::row()
+            .with_main_axis_alignment(MainAxisAlignment::End)
+            .with_spacing(8.);
+        let warning = ColorU::from_u32(colors.ansi[0][1]);
+        for (index, label, action) in [
+            (0, "Cancel", Action::Dismiss),
+            (1, "Close Anyway", Action::ConfirmClose),
+        ] {
+            let item = Hoverable::new(self.panel.menu_items[index].clone(), move |state| {
+                let hovered = state.is_hovered();
+                let (background, border) = if index == 1 {
+                    (
+                        ColorU {
+                            a: if hovered { 76 } else { 48 },
+                            ..warning
+                        },
+                        ColorU { a: 168, ..warning },
+                    )
+                } else {
+                    (
+                        colors.overlay(if hovered { 30 } else { 16 }),
+                        colors.overlay(46),
+                    )
+                };
+                Container::new(
+                    Text::new_inline(label, ui, 13.)
+                        .with_color(colors.fg)
+                        .finish(),
+                )
+                .with_horizontal_padding(14.)
+                .with_vertical_padding(8.)
+                .with_background_color(background)
+                .with_border(Border::all(1.).with_border_fill(Fill::Solid(border)))
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+                .finish()
+            })
+            .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
+            .finish();
+            actions.add_child(
+                SavePosition::new(
+                    item,
+                    if index == 0 {
+                        "close_cancel"
+                    } else {
+                        "close_anyway"
+                    },
+                )
+                .for_single_frame()
+                .finish(),
+            );
+        }
+        let mut body = Flex::column()
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+            .with_spacing(8.);
+        body.add_child(
+            Text::new_inline(title, self.ui, 17.)
+                .with_color(colors.fg)
+                .finish(),
+        );
+        body.add_child(
+            Text::new_inline(detail, self.ui, 13.)
+                .with_color(colors.muted)
+                .finish(),
+        );
+        body.add_child(
+            Container::new(actions.finish())
+                .with_padding_top(10.)
+                .finish(),
+        );
+        ConstrainedBox::new(
+            Container::new(body.finish())
+                .with_uniform_padding(18.)
+                .with_background_color(colors.surface())
+                .with_border(Border::all(1.).with_border_fill(Fill::Solid(colors.overlay(50))))
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(12.)))
+                .with_drop_shadow(DropShadow::default())
+                .finish(),
+        )
+        .with_width(360.)
+        .finish()
+    }
+
     fn view_options(&self) -> Box<dyn Element> {
         let colors = self.colors;
         let p = &self.panel;
@@ -1146,35 +1244,15 @@ impl Workspace {
                     ChildAnchor::Center,
                 ),
             ),
-            Menu::Confirm(target, count, busy) => {
-                let title = match target {
-                    crate::workspace::Close::Pane(_) => "Close pane?",
-                    crate::workspace::Close::Tab(_) => "Close entire tab?",
-                };
-                let mut col = Flex::column().with_main_axis_size(MainAxisSize::Min);
-                for label in [
-                    title.to_owned(),
-                    format!("{count} pane(s), {busy} with active or unknown jobs."),
-                    "Closing may stop running processes.".to_owned(),
-                ] {
-                    col.add_child(
-                        Text::new_inline(label, self.ui, 13.)
-                            .with_color(colors.fg)
-                            .finish(),
-                    );
-                }
-                col.add_child(self.option(0, "Cancel", false, Action::Dismiss));
-                col.add_child(self.option(1, "Close anyway", false, Action::ConfirmClose));
-                (
-                    col.finish(),
-                    OffsetPositioning::offset_from_parent(
-                        vec2f(0., 0.),
-                        ParentOffsetBounds::WindowByPosition,
-                        ParentAnchor::Center,
-                        ChildAnchor::Center,
-                    ),
-                )
-            }
+            Menu::Confirm(target, count, busy) => (
+                self.close_dialog(target, count, busy),
+                OffsetPositioning::offset_from_parent(
+                    vec2f(0., 0.),
+                    ParentOffsetBounds::WindowByPosition,
+                    ParentAnchor::Center,
+                    ChildAnchor::Center,
+                ),
+            ),
             Menu::Settings => (
                 self.preferences_panel(),
                 OffsetPositioning::offset_from_parent(
@@ -1197,7 +1275,7 @@ impl Workspace {
             Menu::Item(target, pos) => (self.item_menu(target), at(pos)),
             Menu::Terminal(pos, selected) => (self.terminal_menu(selected), at(pos)),
         };
-        let popup = if matches!(menu, Menu::Settings) {
+        let popup = if matches!(menu, Menu::Settings | Menu::Confirm(..)) {
             body
         } else {
             layout::popup(

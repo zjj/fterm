@@ -295,7 +295,7 @@ fn main() -> anyhow::Result<()> {
             });
             wait().await;
             app.update(|ctx|{
-                choose(ctx,id,"option_0_Cancel");
+                choose(ctx,id,"close_cancel");
             });
             wait().await;
             app.update(|ctx|{
@@ -310,7 +310,7 @@ fn main() -> anyhow::Result<()> {
                 for e in [key("escape"),key("cmd-w")] {ctx.simulate_window_event(e,id,ctx.presenter(id).unwrap());}
             });
             wait().await;
-            app.update(|ctx|choose(ctx,id,"option_1_Close anyway"));
+            app.update(|ctx|choose(ctx,id,"close_anyway"));
             wait().await;
             app.update(|ctx|{
                 assert!(ctx.simulate_window_event(key("cmd-shift-B"),id,ctx.presenter(id).unwrap()));
@@ -392,7 +392,7 @@ fn main() -> anyhow::Result<()> {
             app.update(|ctx|choose(ctx,id,"tab_menu_Close Tab"));
             wait().await;
             app.update(|ctx|{
-                assert!(ctx.element_position_by_id_at_last_frame(id,"option_1_Close anyway").is_some());
+                assert!(ctx.element_position_by_id_at_last_frame(id,"close_anyway").is_some());
                 ctx.simulate_window_event(key("escape"),id,ctx.presenter(id).unwrap());
             });
             wait().await;
@@ -1006,6 +1006,22 @@ fn main() -> anyhow::Result<()> {
                     app.update(|ctx| choose(ctx, window, "tmux_session_0"));
                     wait().await;
                     app.update(|ctx| {
+                        let tab = ctx.element_position_by_id_at_last_frame(window, "tab_1").unwrap().center();
+                        right(ctx, window, tab.x(), tab.y(), false);
+                    });
+                    wait().await;
+                    app.update(|ctx| choose(ctx, window, "tab_menu_Close Tab"));
+                    wait().await;
+                    app.update(|ctx| {
+                        let cancel = ctx.element_position_by_id_at_last_frame(window, "close_cancel").unwrap();
+                        let confirm = ctx.element_position_by_id_at_last_frame(window, "close_anyway").unwrap();
+                        assert_eq!(cancel.center().y(), confirm.center().y());
+                        assert!(cancel.origin_x() + cancel.width() < confirm.origin_x());
+                        choose(ctx, window, "close_cancel");
+                    });
+                    wait().await;
+                    app.update(|ctx| {
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "popup").is_none());
                         let tab = ctx.element_position_by_id_at_last_frame(window, "tab_1").unwrap().center();
                         right(ctx, window, tab.x(), tab.y(), false);
                     });
