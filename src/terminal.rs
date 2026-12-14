@@ -827,14 +827,10 @@ mod tests {
             let before = first();
             session.pointer(16., 36., Pointer::Scroll(-3), false);
             wait_until(|| first() != before);
+            let position = pathfinder_geometry::vector::Vector2F::zero();
             assert_eq!(
-                session.pointer(
-                    16.,
-                    36.,
-                    Pointer::Right(pathfinder_geometry::vector::Vector2F::zero()),
-                    true
-                ),
-                Some(false)
+                session.pointer(16., 36., Pointer::Right(position), true),
+                Some(PointerAction::ContextMenu(position, false))
             );
             session.input(quit.into());
             wait_until(|| matches!(rx.try_recv(), Ok((_, Event::Exit))));
