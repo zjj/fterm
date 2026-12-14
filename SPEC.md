@@ -74,14 +74,14 @@ tmux 窗格使用共同的终端字体和字号，不做单窗格缩放；拖动
 
 在 Settings → Window → New window size 点击当前尺寸，输入 `1200x720`，回车保存、Esc 取消。宽 640–8192、高 400–8192，单位为 macOS 逻辑点。Default 单独恢复 1040×660。仅影响新建和启动时恢复的窗口，不调整已有窗口，也不记忆拖动后的大小。
 
-Settings → Font → Terminal font 列出本机安装的等宽字体，点击字体名选择，使用 − / + 调整字号（9–32 pt，默认 13 pt）。同页的 Line spacing 使用 − / + 在每行默认高度上额外增加 0–12 pt（默认 0 pt），不改变字号或列宽。macOS 默认 Menlo，Linux 从系统 Fontconfig 发现默认的无衬线界面字体和等宽终端字体。修改即时应用到所有窗口的终端网格，侧栏和菜单字体不变。已保存的字体不可用时提示并回退到平台默认字体和字号。按物理像素对齐 OpenGL 窗格与合成区域；分数缩放下也对齐栅格化字形，不改变行列布局。
+Settings → Font → Terminal font 列出本机安装的等宽字体，点击字体名选择，使用 − / + 调整字号（9–32 pt，默认 13 pt）。Line spacing 默认根据字体度量和字号计算基础行高，并加约 10% 的留白（向下取整为逻辑点）。用 − / + 微调留白（−4 至 +12 pt，不低于基础行高）；Reset 恢复自动计算并清除微调。旧配置的数字行距仍按固定附加值使用，不改变字号或列宽。macOS 默认 Menlo，Linux 从系统 Fontconfig 发现默认的无衬线界面字体和等宽终端字体。修改即时应用到所有窗口的终端网格，侧栏和菜单字体不变。已保存的字体不可用时提示并回退到平台默认字体和字号。按物理像素对齐 OpenGL 窗格与合成区域；分数缩放下也对齐栅格化字形，不改变行列布局。
 
 按住 `Ctrl` 或 `⌘` 滚动鼠标，向上放大、向下缩小鼠标所在窗格的字号（每格 1 pt，9–32 pt）。触控板累积滚动距离后调整。不改变键盘焦点，不向 TUI 发送该次滚动。局部缩放仅在当前窗格存活期间生效，修改全局字体、字号或行距后统一重置。
 
 窗口尺寸、终端字体、主题与启动 Shell 首次修改时写入 `~/Library/Application Support/NewTerm/settings.json`，通过同目录临时文件原子替换。示例：
 
 ```json
-{"window_size":[1200,720],"font_family":"Menlo","font_size":13,"line_spacing":2,"theme":"dracula","shell":"/bin/zsh","login_shell":true}
+{"window_size":[1200,720],"font_family":"Menlo","font_size":13,"line_spacing":{"adjustment":0},"theme":"dracula","shell":"/bin/zsh","login_shell":true}
 ```
 
 `theme` 支持 `classic`、`dark`、`light`、`dracula`、`solarized-dark`、`solarized-light`、`gruvbox-dark`、`gruvbox-light`。`shell` 为 `null` 时使用系统默认；自定义路径（例如 `/opt/homebrew/bin/bash`）不解析命令行或脚本参数。手动编辑后重启应用。配置无法解析时提示错误、使用默认值且不覆盖原文件。已保存的程序被移除时提示并使用系统 Shell。

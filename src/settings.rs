@@ -306,14 +306,54 @@ fn validate_size([width, height]: [u16; 2]) -> Result<()> {
     Ok(())
 }
 
-const MAX_LINE_SPACING: u8 = 12;
+const MAX_LINE_SPACING: i8 = 12;
+const MIN_LINE_ADJUSTMENT: i8 = -4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum LineSpacing {
+    Auto { adjustment: i8 },
+    Fixed(u8),
+}
+
+impl LineSpacing {
+    const AUTO: Self = Self::Auto { adjustment: 0 };
+
+    fn padding(self, base: f64) -> f64 {
+        match self {
+            Self::Auto { adjustment } => ((base * 0.1).floor() + f64::from(adjustment)).max(0.),
+            Self::Fixed(points) => f64::from(points),
+        }
+    }
+
+    fn step(self, delta: i8) -> Self {
+        match self {
+            Self::Auto { adjustment } => Self::Auto {
+                adjustment: (adjustment + delta).clamp(MIN_LINE_ADJUSTMENT, MAX_LINE_SPACING),
+            },
+            Self::Fixed(points) => Self::Fixed(
+                points
+                    .saturating_add_signed(delta)
+                    .min(MAX_LINE_SPACING as u8),
+            ),
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::AUTO => "Auto".into(),
+            Self::Auto { adjustment } => format!("Auto {adjustment:+} pt"),
+            Self::Fixed(points) => format!("Fixed +{points} pt"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
     pub font_family: String,
     pub font_size: u8,
-    pub line_spacing: u8,
+    pub line_spacing: LineSpacing,
     #[serde(skip)]
     pub cell: [u16; 2],
     pub window_size: [u16; 2],
@@ -329,8 +369,8 @@ impl Default for Preferences {
             #[cfg(target_os = "linux")]
             font_family: String::new(),
             font_size: 13,
-            line_spacing: 0,
-            cell: [8, 18],
+            line_spacing: LineSpacing::AUTO,
+            cell: [8, 19],
             window_size: DEFAULT_SIZE,
             theme: Theme::Classic,
             shell: None,
@@ -360,8 +400,12 @@ impl Preferences {
             "Font size must be 9–32 pt"
         );
         ensure!(
-            self.line_spacing <= MAX_LINE_SPACING,
-            "Line spacing must be 0–{MAX_LINE_SPACING} pt"
+            match self.line_spacing {
+                LineSpacing::Auto { adjustment } =>
+                    (MIN_LINE_ADJUSTMENT..=MAX_LINE_SPACING).contains(&adjustment),
+                LineSpacing::Fixed(points) => points <= MAX_LINE_SPACING as u8,
+            },
+            "Line spacing adjustment must be {MIN_LINE_ADJUSTMENT} to {MAX_LINE_SPACING} pt (0 to {MAX_LINE_SPACING} pt for fixed spacing)"
         );
         Ok(())
     }
@@ -396,13 +440,13 @@ impl Preferences {
         let mut rasterizer = Rasterizer::new()?;
         let key = rasterizer.load_font(&desc, size)?;
         let metrics = rasterizer.metrics(key, size)?;
+        let base = metrics
+            .line_height
+            .max(f64::from(self.font_size) * 1.35)
+            .ceil();
         self.cell = [
             metrics.average_advance.ceil().max(1.) as u16,
-            (metrics
-                .line_height
-                .max(f64::from(self.font_size) * 1.35)
-                .ceil()
-                + f64::from(self.line_spacing)) as u16,
+            (base + self.line_spacing.padding(base)) as u16,
         ];
         Ok(())
     }
@@ -539,6 +583,7 @@ pub struct SettingsPanel {
     larger: MouseStateHandle,
     tighter: MouseStateHandle,
     looser: MouseStateHandle,
+    auto_spacing: MouseStateHandle,
     font_scroll: ClippedScrollStateHandle,
     themes: [MouseStateHandle; 8],
     shells: [MouseStateHandle; 5],
@@ -789,23 +834,38 @@ impl Workspace {
                                 false,
                                 text("−", 13., c.fg),
                                 Action::Apply(Preferences {
-                                    line_spacing: prefs.line_spacing.saturating_sub(1),
+                                    line_spacing: prefs.line_spacing.step(-1),
                                     ..prefs.clone()
                                 }),
                             ))
-                            .with_child(text(&format!("+{} pt", prefs.line_spacing), 12., c.fg))
+                            .with_child(text(&prefs.line_spacing.label(), 12., c.fg))
                             .with_child(item(
                                 &self.settings.looser,
                                 "line_spacing_looser",
                                 false,
                                 text("+", 13., c.fg),
                                 Action::Apply(Preferences {
-                                    line_spacing: (prefs.line_spacing + 1).min(MAX_LINE_SPACING),
+                                    line_spacing: prefs.line_spacing.step(1),
+                                    ..prefs.clone()
+                                }),
+                            ))
+                            .with_child(item(
+                                &self.settings.auto_spacing,
+                                "line_spacing_auto",
+                                prefs.line_spacing == LineSpacing::AUTO,
+                                text("Reset", 12., c.fg),
+                                Action::Apply(Preferences {
+                                    line_spacing: LineSpacing::AUTO,
                                     ..prefs.clone()
                                 }),
                             ))
                             .finish(),
                     );
+                    col.add_child(text(
+                        "Auto follows the font and size. Reset clears the adjustment.",
+                        12.,
+                        c.muted,
+                    ));
                     col.add_child(text(
                         "Choose an installed monospace font. Changes apply to all panes.",
                         12.,
@@ -1147,25 +1207,38 @@ mod tests {
     }
 
     #[test]
-    fn line_spacing_defaults_to_zero_and_only_changes_cell_height() {
+    fn line_spacing_scales_with_font_and_preserves_legacy_fixed_values() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         fs::write(&path, br#"{"font_size":13}"#).unwrap();
         let mut prefs = Preferences::load(&path).unwrap();
-        assert_eq!(prefs.line_spacing, 0);
+        assert_eq!(prefs.line_spacing, LineSpacing::AUTO);
         let (_, mono) = default_fonts().unwrap();
         assert_eq!(resolve_font(&mut prefs, mono), None);
         let [width, height] = prefs.cell;
 
-        prefs.line_spacing = 4;
+        fs::write(&path, br#"{"line_spacing":0}"#).unwrap();
+        prefs.line_spacing = Preferences::load(&path).unwrap().line_spacing;
+        assert_eq!(prefs.line_spacing, LineSpacing::Fixed(0));
         prefs.measure_font().unwrap();
-        assert_eq!(prefs.cell, [width, height + 4]);
+        assert_eq!(
+            [width, height],
+            [prefs.cell[0], prefs.cell[1] + prefs.cell[1] / 10]
+        );
+        prefs.font_size = 32;
+        prefs.measure_font().unwrap();
+        let [wide_width, wide_height] = prefs.cell;
+        prefs.line_spacing = LineSpacing::Auto { adjustment: -1 };
+        prefs.measure_font().unwrap();
+        assert_eq!(prefs.cell, [wide_width, wide_height + wide_height / 10 - 1]);
         prefs.save(&path).unwrap();
         let mut loaded = Preferences::load(&path).unwrap();
         loaded.measure_font().unwrap();
         assert_eq!(loaded, prefs);
 
-        loaded.line_spacing = MAX_LINE_SPACING + 1;
+        loaded.line_spacing = LineSpacing::Auto {
+            adjustment: MIN_LINE_ADJUSTMENT - 1,
+        };
         assert!(loaded.save(&path).is_err());
         fs::write(&path, br#"{"line_spacing":13}"#).unwrap();
         assert!(Preferences::load(&path).is_err());
