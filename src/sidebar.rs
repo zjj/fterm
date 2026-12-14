@@ -132,6 +132,7 @@ impl Pane {
 struct Folder {
     workspace: WorkspaceConfig,
     connection: Option<ssh::Connection>,
+    pending_ssh: Option<(Option<WorkspaceId>, Action)>,
     collapsed: bool,
     toggle: MouseStateHandle,
     label: MouseStateHandle,
@@ -146,6 +147,7 @@ impl Folder {
         Self {
             workspace,
             connection: None,
+            pending_ssh: None,
             collapsed,
             toggle: Default::default(),
             label: Default::default(),
@@ -397,21 +399,30 @@ impl Workspace {
         if matches!(action, Action::SelectWorkspace(_)) && self.workspace_id() != Some(id) {
             self.select_workspace(id, ctx);
         }
+        let previous = self.workspace_id();
         let folder = self.panel.folder_mut(id);
-        if let Some(connection) = &folder.connection {
-            return connection.transport.is_none();
+        if folder
+            .connection
+            .as_ref()
+            .is_some_and(|c| c.transport.is_some())
+        {
+            return false;
+        }
+        // A selection made during authentication supersedes the initial folder expansion.
+        folder.pending_ssh = Some((previous, action.clone()));
+        if folder.connection.is_some() {
+            return true;
         }
         let (connection, events) = ssh::Connection::start(config);
         folder.connection = Some(connection);
         folder.error = None;
-        let mut pending = Some(action.clone());
-        let previous = self.workspace_id();
         ctx.spawn_stream_local(
             events,
             move |view: &mut Workspace, result, ctx| {
                 let folder = view.panel.folder_mut(id);
                 match result {
                     Err(err) => {
+                        folder.pending_ssh = None;
                         folder.connection = None;
                         folder.request += 1;
                         folder.sessions.clear();
@@ -420,10 +431,11 @@ impl Workspace {
                     }
                     Ok(transport) => {
                         folder.connection.as_mut().unwrap().transport = Some(transport);
+                        let pending = folder.pending_ssh.take();
                         if !folder.collapsed {
                             view.refresh_sessions(id, ctx);
                         }
-                        if let Some(action) = pending.take()
+                        if let Some((previous, action)) = pending
                             && view.workspace_id() == previous
                         {
                             view.handle_action(&action, ctx);
@@ -810,7 +822,9 @@ impl Workspace {
         let colors = self.colors;
         let id = folder.workspace.id;
         let active = self.workspace_id() == Some(id);
-        let toggle = active && (folder.workspace.ssh.is_none() || folder.connection.is_some());
+        let toggle = active
+            && (folder.workspace.ssh.is_none() || folder.connection.is_some())
+            && !self.restore_pending(id);
         let title = if folder.workspace.ssh.is_some() {
             let state = match &folder.connection {
                 Some(c) if c.transport.is_some() => "● SSH",

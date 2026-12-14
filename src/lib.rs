@@ -640,6 +640,13 @@ impl Workspace {
         tmux.session.map(|_| tmux.name.as_str())
     }
 
+    fn restore_pending(&self, id: WorkspaceId) -> bool {
+        self.deferred_restore
+            .as_ref()
+            .is_some_and(|(workspace, _)| *workspace == id)
+            && (self.workspace_id() != Some(id) || self.tmux.is_none())
+    }
+
     fn tmux_command(&mut self, command: String) -> bool {
         let Some(tmux) = &self.tmux else { return false };
         match tmux.client.commands().send(command) {
@@ -683,6 +690,8 @@ impl Workspace {
             return;
         }
         if let tmux::Update::Session(id, name) = &update {
+            self.deferred_restore
+                .take_if(|(workspace, _)| *workspace == source.workspace);
             self.panel.record_session(source.workspace, *id, name);
             self.refresh_sessions(source.workspace, ctx);
             ctx.notify();
@@ -1615,11 +1624,10 @@ impl TypedActionView for Workspace {
             Action::ToggleWorkspace(id) => self.toggle_workspace(id, ctx),
             Action::SelectWorkspace(id) => {
                 self.select_workspace(id, ctx);
-                if let Some((_, name)) = self
-                    .deferred_restore
-                    .take_if(|(workspace, _)| *workspace == id)
+                if self.restore_pending(id)
+                    && let Some((_, name)) = &self.deferred_restore
                 {
-                    self.switch_tmux(tmux::Target::Restore(name), ctx);
+                    self.switch_tmux(tmux::Target::Restore(name.clone()), ctx);
                 }
             }
             Action::LocalAction(id, ref action) => {

@@ -390,9 +390,10 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             assert!(!settings_path.with_file_name("workspace.json").exists());
             let remote_file = settings_path.with_file_name("workspace.json");
+            let ssh_fixture = std::env::var("FTERM_TEST_SSH_HOST").ok();
             std::fs::write(&remote_file, serde_json::json!({
                 "version":4,
-                "workspaces":[{"id":42,"name":"Server","ssh":{"host":"example.invalid","user":"tester","port":22}}],
+                "workspaces":[{"id":42,"name":"Server","ssh":{"host":ssh_fixture.as_deref().unwrap_or("example.invalid"),"user":"","port":null}}],
                 "windows":[{"workspace":42,"hidden":true,"tmux_session":"dev"}]
             }).to_string()).unwrap();
             let deferred = app.update(|ctx| {
@@ -407,6 +408,23 @@ pub fn run() -> anyhow::Result<()> {
                 fterm::save_workspace(ctx).unwrap();
                 let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&remote_file).unwrap()).unwrap();
                 assert_eq!(saved["windows"][0]["tmux_session"], "dev");
+            });
+            if ssh_fixture.is_some() {
+                app.update(|ctx| choose(ctx, deferred, "toggle_fterm-ws-000000000000002a"));
+                Timer::after(Duration::from_millis(50)).await;
+                app.update(|ctx| choose(ctx, deferred, "workspace_fterm-ws-000000000000002a"));
+                for _ in 0..30 {
+                    wait().await;
+                    if app.update(|ctx| ctx.element_position_by_id_at_last_frame(deferred, "pane_0").is_some()) {
+                        break;
+                    }
+                }
+                app.update(|ctx| {
+                    assert!(ctx.element_position_by_id_at_last_frame(deferred, "pane_0").is_some(),
+                        "remote tmux was not restored after selecting the folder during SSH authentication");
+                });
+            }
+            app.update(|ctx| {
                 ctx.windows().close_window(deferred, TerminationMode::ForceTerminate);
             });
             std::fs::remove_file(&remote_file).unwrap();
