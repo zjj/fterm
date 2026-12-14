@@ -37,7 +37,7 @@
 
 本地终端只在本次运行期间保留。退出后不保存或恢复本地窗口、标签、分组、目录、分屏或终端内容；旧存档中的本地布局也会忽略。Shell 自己的历史设置不变。
 
-`workspace.json` 与 `settings.json` 均位于 macOS 的 `~/Library/Application Support/NewTerm/`，或 Linux 的 `$XDG_CONFIG_HOME/fterm/`（未指定绝对路径时用 `~/.config/fterm/`）。正常退出应用或关闭最后一个窗口时，为前台显示已确认 tmux 会话的窗口记录工作区 ID、会话名和侧栏显隐。本地会话下次启动直接重连，远程会话显示侧栏并等待用户选择工作区。只在原工作区按完整名称重连，不预启动 Shell；失败时提示原因，不新建同名会话。显式 `-e` 窗口不参与保存或恢复。损坏的文件不会被自动覆盖或删除。
+`workspace.json` 与 `settings.json` 均位于 `~/.config/fterm/`；Linux 上若 `XDG_CONFIG_HOME` 为绝对路径，则使用 `$XDG_CONFIG_HOME/fterm/`。正常退出应用或关闭最后一个窗口时，为前台显示已确认 tmux 会话的窗口记录工作区 ID、会话名和侧栏显隐。本地会话下次启动直接重连，远程会话显示侧栏并等待用户选择工作区。只在原工作区按完整名称重连，不预启动 Shell；失败时提示原因，不新建同名会话。显式 `-e` 窗口不参与保存或恢复。损坏的文件不会被自动覆盖或删除。
 
 不做：命令块、独立命令编辑器、置顶、PR 链接、差异统计、Agent 状态、跨窗口搬移标签。
 
@@ -88,7 +88,7 @@ Settings → Font → Terminal font 列出本机安装的等宽字体，点击�
 
 按住 `Ctrl` 或 `⌘` 滚动鼠标，向上放大、向下缩小鼠标所在窗格的字号（每格 1 pt，9–32 pt）。触控板累积滚动距离后调整。不改变键盘焦点，不向 TUI 发送该次滚动。局部缩放仅在当前窗格存活期间生效，修改全局字体、字号、行距或字距后统一重置。
 
-窗口尺寸、终端字体、主题与启动 Shell 首次修改时写入 `~/Library/Application Support/NewTerm/settings.json`，通过同目录临时文件原子替换。示例：
+窗口尺寸、终端字体、主题与启动 Shell 首次修改时写入配置目录中的 `settings.json`（路径见[工作区恢复](#工作区恢复)），通过同目录临时文件原子替换。示例：
 
 ```json
 {"window_size":[1200,720],"font_family":"Menlo","font_size":13,"line_spacing":{"adjustment":0},"theme":"dracula","shell":"/bin/zsh","login_shell":true}

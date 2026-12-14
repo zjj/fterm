@@ -213,7 +213,7 @@ pub(super) fn default_fonts() -> Result<(&'static str, &'static str)> {
 pub fn path() -> PathBuf {
     let home = || std::env::home_dir().expect("Cannot locate the home directory");
     #[cfg(target_os = "macos")]
-    return home().join("Library/Application Support/NewTerm/settings.json");
+    return home().join(".config/fterm/settings.json");
     #[cfg(target_os = "linux")]
     return std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -1350,6 +1350,17 @@ mod tests {
         assert_eq!(Preferences::load(&file).unwrap().window_size, [1200, 720]);
         fs::write(&file, br#"{"window_size":[9000,720]}"#).unwrap();
         assert!(Preferences::load(&file).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_settings_path_uses_home_config_directory() {
+        assert_eq!(
+            path(),
+            std::env::home_dir()
+                .unwrap()
+                .join(".config/fterm/settings.json")
+        );
     }
 
     #[test]
