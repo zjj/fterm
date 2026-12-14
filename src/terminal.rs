@@ -335,8 +335,7 @@ impl Session {
         grid.selection = Some(selection);
     }
 
-    // Only a local context-menu request returns a selection hit test.
-    pub fn pointer(&self, x: f32, y: f32, event: Pointer, shift: bool) -> Option<bool> {
+    pub fn pointer(&self, x: f32, y: f32, event: Pointer, shift: bool) -> Option<PointerAction> {
         let mut grid = self.grid.lock();
         let [width, height] = self.size.get().2.map(f32::from);
         let col = (x / width).floor().clamp(0., (grid.columns() - 1) as f32) as usize;
@@ -347,6 +346,7 @@ impl Session {
         if !shift && mode.intersects(TermMode::MOUSE_MODE) {
             let (code, end) = match event {
                 Pointer::Press(_) => (0, 'M'),
+                Pointer::Middle => (1, 'M'),
                 Pointer::Right(_) => (2, 'M'),
                 Pointer::Motion if mode.contains(TermMode::MOUSE_MOTION) => (35, 'M'),
                 Pointer::Motion => return None,
@@ -393,8 +393,8 @@ impl Session {
             for _ in 0..repeats {
                 report(end);
             }
-            // WarpUI delivers right clicks without a separate right-button-up event.
-            if matches!(event, Pointer::Right(_)) {
+            // WarpUI has no separate middle- or right-button-up event.
+            if matches!(event, Pointer::Middle | Pointer::Right(_)) {
                 report('m');
             }
             if !bytes.is_empty() {
@@ -413,13 +413,14 @@ impl Session {
         };
         match event {
             Pointer::Motion => (),
-            Pointer::Right(_) => {
-                return Some(
-                    grid.selection
-                        .as_ref()
-                        .and_then(|s| s.to_range(&grid))
-                        .is_some_and(|range| range.contains(point)),
-                );
+            Pointer::Middle => return Some(PointerAction::Paste),
+            Pointer::Right(position) => {
+                let selected = grid
+                    .selection
+                    .as_ref()
+                    .and_then(|s| s.to_range(&grid))
+                    .is_some_and(|range| range.contains(point));
+                return Some(PointerAction::ContextMenu(position, selected));
             }
             Pointer::Press(count) => {
                 let kind = if count == 2 {
@@ -428,6 +429,12 @@ impl Session {
                     SelectionType::Simple
                 };
                 grid.selection = Some(Selection::new(kind, point, side));
+                if count == 2 {
+                    return grid
+                        .selection_to_string()
+                        .filter(|text| !text.is_empty())
+                        .map(PointerAction::Copy);
+                }
             }
             Pointer::Drag | Pointer::Release => {
                 if let Some(s) = &mut grid.selection {
@@ -466,11 +473,19 @@ impl Drop for Session {
 #[derive(Clone, Copy, Debug)]
 pub enum Pointer {
     Motion,
+    Middle,
     Right(pathfinder_geometry::vector::Vector2F),
     Press(u32),
     Drag,
     Release,
     Scroll(i32),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PointerAction {
+    Copy(String),
+    Paste,
+    ContextMenu(pathfinder_geometry::vector::Vector2F, bool),
 }
 
 pub fn encode(key: &Keystroke, mode: TermMode, base: Option<&str>, text: &str) -> Option<String> {
@@ -676,22 +691,36 @@ mod tests {
             command("printf 'open /tmp/foo.txt, 中文 next\\033]2;ready\\007'; read x");
         wait_until(|| matches!(rx.try_recv(), Ok((_, Event::Title(s))) if s == "ready"));
         let selected = || session.grid.lock().selection_to_string();
-        let right = Pointer::Right(pathfinder_geometry::vector::Vector2F::zero());
+        let position = pathfinder_geometry::vector::Vector2F::zero();
+        let right = Pointer::Right(position);
 
-        session.pointer(81., 4., Pointer::Press(2), false);
-        session.pointer(81., 4., Pointer::Release, false);
+        assert_eq!(
+            session.pointer(81., 4., Pointer::Press(2), false),
+            Some(PointerAction::Copy("/tmp/foo.txt".into()))
+        );
+        assert_eq!(session.pointer(81., 4., Pointer::Release, false), None);
         assert_eq!(selected().as_deref(), Some("/tmp/foo.txt"));
-        assert_eq!(session.pointer(41., 4., right, false), Some(true));
-        assert_eq!(session.pointer(137., 4., right, false), Some(false));
+        assert_eq!(
+            session.pointer(41., 4., right, false),
+            Some(PointerAction::ContextMenu(position, true))
+        );
+        assert_eq!(
+            session.pointer(137., 4., right, false),
+            Some(PointerAction::ContextMenu(position, false))
+        );
 
         session.pointer(81., 4., Pointer::Press(2), false);
-        session.pointer(177., 4., Pointer::Drag, false);
-        session.pointer(177., 4., Pointer::Release, false);
+        assert_eq!(session.pointer(177., 4., Pointer::Drag, false), None);
+        assert_eq!(session.pointer(177., 4., Pointer::Release, false), None);
         assert_eq!(selected().as_deref(), Some("/tmp/foo.txt, 中文"));
 
-        session.pointer(1., 4., Pointer::Press(1), false);
+        assert_eq!(session.pointer(1., 4., Pointer::Press(1), false), None);
         session.pointer(13., 4., Pointer::Release, false);
         assert_eq!(selected().as_deref(), Some("op"));
+        assert_eq!(
+            session.pointer(1., 4., Pointer::Middle, false),
+            Some(PointerAction::Paste)
+        );
     }
 
     #[test]
@@ -701,22 +730,29 @@ mod tests {
         wait_until(|| matches!(rx.try_recv(), Ok((_, Event::Title(s))) if s == "ready"));
         assert!(session.grid.lock().mode().contains(TermMode::SGR_MOUSE));
 
-        session.pointer(17., 4., Pointer::Press(2), false);
+        assert_eq!(session.pointer(17., 4., Pointer::Press(2), false), None);
         session.pointer(17., 4., Pointer::Release, false);
         assert!(session.grid.lock().selection.is_none());
 
-        session.pointer(17., 4., Pointer::Press(2), true);
+        assert_eq!(
+            session.pointer(17., 4., Pointer::Press(2), true),
+            Some(PointerAction::Copy("hello".into()))
+        );
         session.pointer(17., 4., Pointer::Release, true);
         assert_eq!(
             session.grid.lock().selection_to_string().as_deref(),
             Some("hello")
+        );
+        assert_eq!(
+            session.pointer(17., 4., Pointer::Middle, true),
+            Some(PointerAction::Paste)
         );
     }
 
     #[test]
     fn kitty_negotiation_and_mouse_reports_reach_raw_pty() {
         let (session, rx) = command(
-            "stty raw -echo; printf '\\033[>1u\\033[?1003h\\033[?1006h\\033]2;ready\\007'; dd bs=1 count=36 2>/dev/null | od -An -tx1; printf '\\033[<u\\033]2;done\\007'; read x",
+            "stty raw -echo; printf '\\033[>1u\\033[?1003h\\033[?1006h\\033]2;ready\\007'; dd bs=1 count=54 2>/dev/null | od -An -tx1; printf '\\033[<u\\033]2;done\\007'; read x",
         );
         wait_until(|| matches!(rx.try_recv(),Ok((_,Event::Title(s))) if s=="ready"));
         let mode = *session.grid.lock().mode();
@@ -725,6 +761,7 @@ mod tests {
         assert_eq!(sequence, "\x1b[97;5u");
         session.input(sequence);
         session.pointer(8., 36., Pointer::Motion, false);
+        assert_eq!(session.pointer(8., 36., Pointer::Middle, false), None);
         session.pointer(
             8.,
             36.,
@@ -743,7 +780,7 @@ mod tests {
             .collect();
         assert!(
             hex.contains(
-                "1b5b39373b35751b5b3c33353b323b334d1b5b3c323b323b334d1b5b3c323b323b336d0d"
+                "1b5b39373b35751b5b3c33353b323b334d1b5b3c313b323b334d1b5b3c313b323b336d1b5b3c323b323b334d1b5b3c323b323b336d0d"
             ),
             "{hex}"
         );
@@ -790,14 +827,10 @@ mod tests {
             let before = first();
             session.pointer(16., 36., Pointer::Scroll(-3), false);
             wait_until(|| first() != before);
+            let position = pathfinder_geometry::vector::Vector2F::zero();
             assert_eq!(
-                session.pointer(
-                    16.,
-                    36.,
-                    Pointer::Right(pathfinder_geometry::vector::Vector2F::zero()),
-                    true
-                ),
-                Some(false)
+                session.pointer(16., 36., Pointer::Right(position), true),
+                Some(PointerAction::ContextMenu(position, false))
             );
             session.input(quit.into());
             wait_until(|| matches!(rx.try_recv(), Ok((_, Event::Exit))));
@@ -833,8 +866,12 @@ mod tests {
             assert!(start.elapsed().as_secs() < 5, "missing mouse report");
             match rx.try_recv() {
                 Ok((_, Event::Title(title))) if title == "ready" => {
-                    let right = Pointer::Right(pathfinder_geometry::vector::vec2f(8., 36.));
-                    assert_eq!(session.pointer(8., 36., right, true), Some(false));
+                    let position = pathfinder_geometry::vector::vec2f(8., 36.);
+                    let right = Pointer::Right(position);
+                    assert_eq!(
+                        session.pointer(8., 36., right, true),
+                        Some(PointerAction::ContextMenu(position, false))
+                    );
                     assert_eq!(session.pointer(8., 36., right, false), None);
                 }
                 Ok((_, Event::Exit)) => break,

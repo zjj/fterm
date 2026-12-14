@@ -28,7 +28,7 @@ use settings::{Colors, Preferences, SettingsPanel, Store};
 use sidebar::{Field, Menu, Panel};
 use std::{borrow::Cow, cell::Cell, collections::HashMap, path::PathBuf, rc::Rc};
 use tab_group::{TabGroup, TabGroupId};
-use terminal::{GridSize, Pointer, Session};
+use terminal::{GridSize, Pointer, PointerAction, Session};
 use unicode_segmentation::UnicodeSegmentation;
 use warpui::{
     AddWindowOptions, AppContext, AssetProvider, CursorInfo, Element, Entity, SingletonEntity,
@@ -1553,7 +1553,9 @@ impl TypedActionView for Workspace {
                 match event {
                     Pointer::Press(_) => self.grid_pressed = Some(id),
                     Pointer::Drag | Pointer::Release if self.grid_pressed != Some(id) => return,
-                    Pointer::Release | Pointer::Right(_) => self.grid_pressed = None,
+                    Pointer::Release | Pointer::Right(_) | Pointer::Middle => {
+                        self.grid_pressed = None;
+                    }
                     _ => (),
                 }
                 let Some(i) = self.index(self.active) else {
@@ -1562,7 +1564,10 @@ impl TypedActionView for Workspace {
                 if !self.tabs[i].panes.iter().any(|p| p.id == id) {
                     return;
                 }
-                if matches!(event, Pointer::Press(_) | Pointer::Right(_)) {
+                if matches!(
+                    event,
+                    Pointer::Press(_) | Pointer::Right(_) | Pointer::Middle
+                ) {
                     self.find = None;
                     self.panel.cancel();
                     self.resizing = None;
@@ -1572,14 +1577,25 @@ impl TypedActionView for Workspace {
                     }
                 }
                 let t = self.tabs[i].pane(id);
-                if let Some(selected) = t.session.pointer(x, y, event, shift)
-                    && let Pointer::Right(position) = event
-                {
-                    if !shift && self.panel.right_paste {
-                        t.session.paste(ctx.clipboard().read().plain_text);
-                    } else {
-                        self.panel.menu = Some(Menu::Terminal(position, selected));
+                match t.session.pointer(x, y, event, shift) {
+                    Some(PointerAction::Copy(text)) => ctx.clipboard().write(ClipboardContent {
+                        plain_text: text,
+                        ..Default::default()
+                    }),
+                    Some(PointerAction::Paste) => {
+                        let text = ctx.clipboard().read().plain_text;
+                        if !text.is_empty() {
+                            t.session.paste(text);
+                        }
                     }
+                    Some(PointerAction::ContextMenu(position, selected)) => {
+                        if !shift && self.panel.right_paste {
+                            t.session.paste(ctx.clipboard().read().plain_text);
+                        } else {
+                            self.panel.menu = Some(Menu::Terminal(position, selected));
+                        }
+                    }
+                    None => (),
                 }
             }
             Action::SelectAll => {

@@ -535,6 +535,9 @@ impl Element for Grid {
                     Event::RightMouseDown {
                         position, shift, ..
                     } => (position, *shift, Pointer::Right(*position)),
+                    Event::MiddleMouseDown {
+                        position, shift, ..
+                    } => (position, *shift, Pointer::Middle),
                     Event::LeftMouseDown {
                         position,
                         modifiers,
