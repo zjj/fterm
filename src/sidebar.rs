@@ -3,6 +3,7 @@
 mod layout;
 
 pub(super) const DEFAULT_WIDTH: f32 = layout::PANEL_WIDTH;
+const TREE_INDENT: f32 = 20.;
 
 use crate::{
     Action, Group, Pane, Tab, TabGroup, Target, Workspace, panes::Direction, tmux, workspace::Close,
@@ -10,9 +11,11 @@ use crate::{
 use pathfinder_geometry::vector::{Vector2F, vec2f};
 use std::any::Any;
 use unicode_segmentation::UnicodeSegmentation;
-use warpui::{color::ColorU, elements::*, text_layout::ClipConfig};
+use warpui::{TypedActionView, color::ColorU, elements::*, text_layout::ClipConfig};
 
 use crate::settings::Colors;
+use crate::ssh;
+use crate::workspace::{self, WorkspaceConfig, WorkspaceId};
 
 impl DropTargetData for Target {
     fn as_any(&self) -> &dyn Any {
@@ -20,12 +23,23 @@ impl DropTargetData for Target {
     }
 }
 
+// Only blank space below the tree is an "ungroup" drop target.
+#[derive(Debug)]
+struct TreeRows;
+
+impl DropTargetData for TreeRows {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Menu {
-    Sessions,
-    NewTmux,
+    Workspace(WorkspaceId, Vector2F),
+    NewWorkspace,
+    NewTmux(WorkspaceId),
     NewTab(Vector2F),
-    NameTab(Vector2F),
+    NameTab(Option<WorkspaceId>),
     NameGroup(u64),
     Confirm(crate::workspace::Close, usize, usize),
     Settings,
@@ -115,14 +129,44 @@ impl Pane {
     }
 }
 
+struct Folder {
+    workspace: WorkspaceConfig,
+    connection: Option<ssh::Connection>,
+    pending_ssh: Option<(Option<WorkspaceId>, Action)>,
+    collapsed: bool,
+    toggle: MouseStateHandle,
+    label: MouseStateHandle,
+    add: MouseStateHandle,
+    sessions: Vec<(u64, String, MouseStateHandle)>,
+    request: u64,
+    error: Option<String>,
+}
+
+impl Folder {
+    fn new(workspace: WorkspaceConfig, collapsed: bool) -> Self {
+        Self {
+            workspace,
+            connection: None,
+            pending_ssh: None,
+            collapsed,
+            toggle: Default::default(),
+            label: Default::default(),
+            add: Default::default(),
+            sessions: Vec::new(),
+            request: 0,
+            error: None,
+        }
+    }
+}
+
 pub struct Panel {
+    remote: bool,
+    ssh_fields: [String; 3],
+    field: usize,
     pub name_input: String,
     pub session_error: Option<String>,
-    session_button: MouseStateHandle,
-    sessions: Vec<(u64, String, MouseStateHandle)>,
-    session_scroll: ClippedScrollStateHandle,
-    session_request: u64,
-    sessions_loading: bool,
+    folders: Vec<Folder>,
+    empty_actions: [MouseStateHandle; 2],
     pub hidden: bool,
     pub menu: Option<Menu>,
     pub right_paste: bool,
@@ -143,12 +187,12 @@ impl Default for Panel {
     fn default() -> Self {
         Self {
             name_input: String::new(),
+            remote: false,
+            ssh_fields: Default::default(),
+            field: 0,
             session_error: None,
-            session_button: Default::default(),
-            sessions: Vec::new(),
-            session_scroll: Default::default(),
-            session_request: 0,
-            sessions_loading: false,
+            folders: Vec::new(),
+            empty_actions: Default::default(),
             hidden: false,
             menu: None,
             expanded: false,
@@ -168,6 +212,77 @@ impl Default for Panel {
     }
 }
 impl Panel {
+    pub(super) fn init_tree(&mut self, items: Vec<WorkspaceConfig>) {
+        self.folders = items
+            .into_iter()
+            .map(|item| Folder::new(item, true))
+            .collect();
+    }
+
+    pub(super) fn new_workspace(&mut self) {
+        self.cancel();
+        self.remote = false;
+        self.ssh_fields = Default::default();
+        self.name_input.clear();
+        self.session_error = None;
+        self.menu = Some(Menu::NewWorkspace);
+    }
+
+    pub(super) fn set_remote(&mut self, remote: bool) {
+        self.remote = remote;
+        self.select_field(if remote && !self.name_input.is_empty() {
+            1
+        } else {
+            0
+        });
+    }
+
+    pub(super) fn select_field(&mut self, index: usize) {
+        self.field = index;
+        self.session_error = None;
+    }
+
+    pub(super) fn name_field(&mut self) -> &mut String {
+        if self.field == 0 {
+            &mut self.name_input
+        } else {
+            &mut self.ssh_fields[self.field - 1]
+        }
+    }
+
+    pub(super) fn next_field(&mut self, backwards: bool) {
+        if self.remote && matches!(self.menu, Some(Menu::NewWorkspace)) {
+            self.select_field((self.field + if backwards { 3 } else { 1 }) % 4);
+        }
+    }
+
+    fn folder(&self, id: WorkspaceId) -> &Folder {
+        self.folders
+            .iter()
+            .find(|f| f.workspace.id == id)
+            .expect("known workspace")
+    }
+
+    pub(super) fn is_remote(&self, id: WorkspaceId) -> bool {
+        self.folder(id).workspace.ssh.is_some()
+    }
+
+    pub(super) fn transport(
+        &self,
+        id: WorkspaceId,
+    ) -> Result<Option<ssh::Transport>, &'static str> {
+        let folder = self.folder(id);
+        if folder.workspace.ssh.is_none() {
+            return Ok(None);
+        }
+        folder
+            .connection
+            .as_ref()
+            .and_then(|c| c.transport.clone())
+            .map(Some)
+            .ok_or("SSH not connected. Click the workspace to reconnect.")
+    }
+
     pub fn needs_branch(&self) -> bool {
         self.expanded
             || self.primary == Field::Branch
@@ -189,6 +304,7 @@ impl Panel {
         }
     }
     pub fn cancel(&mut self) {
+        self.field = 0;
         self.menu = None;
         self.edit = None;
     }
@@ -200,16 +316,29 @@ impl Panel {
     }
     pub(super) fn reset_terminal(&mut self, active: u64) {
         self.cancel();
-        self.scroll.reset_start();
         self.reveal(active);
     }
-    pub(super) fn selecting_session(&self) -> bool {
-        matches!(self.menu, Some(Menu::Sessions | Menu::NewTmux))
+    fn folder_mut(&mut self, id: WorkspaceId) -> &mut Folder {
+        self.folders
+            .iter_mut()
+            .find(|f| f.workspace.id == id)
+            .expect("known workspace")
+    }
+    pub(super) fn reveal_workspace(&mut self, id: WorkspaceId) {
+        self.folder_mut(id).collapsed = false;
+    }
+    pub(super) fn record_session(&mut self, workspace: WorkspaceId, id: u64, name: &str) {
+        let folder = self.folder_mut(workspace);
+        if let Some((_, title, _)) = folder.sessions.iter_mut().find(|(key, ..)| *key == id) {
+            name.clone_into(title);
+        } else {
+            folder.sessions.push((id, name.into(), Default::default()));
+        }
     }
     pub(super) fn naming(&self) -> bool {
         matches!(
             self.menu,
-            Some(Menu::NewTmux | Menu::NameTab(_) | Menu::NameGroup(_))
+            Some(Menu::NewWorkspace | Menu::NewTmux(_) | Menu::NameTab(_) | Menu::NameGroup(_))
         )
     }
     pub fn input(&mut self) -> Option<&mut String> {
@@ -247,36 +376,191 @@ fn button(
 }
 
 impl Workspace {
-    pub(super) fn show_sessions(&mut self, ctx: &mut warpui::ViewContext<Self>) {
-        self.panel.cancel();
-        self.panel.menu = Some(Menu::Sessions);
-        self.panel.sessions.clear();
-        self.panel.session_scroll.reset_start();
-        self.panel.session_error = None;
-        self.panel.sessions_loading = true;
-        self.panel.session_request += 1;
-        let request = self.panel.session_request;
-        ctx.spawn(async { tmux::sessions() }, move |workspace, result, ctx| {
-            let panel = &mut workspace.panel;
-            if panel.session_request != request || !panel.selecting_session() {
-                return;
-            }
-            panel.sessions_loading = false;
-            match result {
-                Ok(sessions) => {
-                    panel.sessions = sessions
-                        .into_iter()
-                        .map(|(id, name)| (id, name, Default::default()))
-                        .collect()
+    pub(super) fn await_ssh(
+        &mut self,
+        action: &Action,
+        ctx: &mut warpui::ViewContext<Self>,
+    ) -> bool {
+        let id = match *action {
+            Action::SelectWorkspace(id)
+            | Action::LocalAction(id, _)
+            | Action::OpenTmux(id, _)
+            | Action::Menu(Menu::Workspace(id, _) | Menu::NewTmux(id)) => id,
+            Action::ToggleWorkspace(id) if self.panel.folder(id).collapsed => id,
+            Action::Add => match self.workspace_id() {
+                Some(id) => id,
+                None => return false,
+            },
+            _ => return false,
+        };
+        let Some(config) = self.panel.folder(id).workspace.ssh.clone() else {
+            return false;
+        };
+        if matches!(action, Action::SelectWorkspace(_)) && self.workspace_id() != Some(id) {
+            self.select_workspace(id, ctx);
+        }
+        let previous = self.workspace_id();
+        let folder = self.panel.folder_mut(id);
+        if folder
+            .connection
+            .as_ref()
+            .is_some_and(|c| c.transport.is_some())
+        {
+            return false;
+        }
+        // A selection made during authentication supersedes the initial folder expansion.
+        folder.pending_ssh = Some((previous, action.clone()));
+        if folder.connection.is_some() {
+            return true;
+        }
+        let (connection, events) = ssh::Connection::start(config);
+        folder.connection = Some(connection);
+        folder.error = None;
+        ctx.spawn_stream_local(
+            events,
+            move |view: &mut Workspace, result, ctx| {
+                let folder = view.panel.folder_mut(id);
+                match result {
+                    Err(err) => {
+                        folder.pending_ssh = None;
+                        folder.connection = None;
+                        folder.request += 1;
+                        folder.sessions.clear();
+                        folder.collapsed = true;
+                        folder.error = Some(format!("{err:#}"));
+                    }
+                    Ok(transport) => {
+                        folder.connection.as_mut().unwrap().transport = Some(transport);
+                        let pending = folder.pending_ssh.take();
+                        if !folder.collapsed {
+                            view.refresh_sessions(id, ctx);
+                        }
+                        if let Some((previous, action)) = pending
+                            && view.workspace_id() == previous
+                        {
+                            view.handle_action(&action, ctx);
+                        }
+                    }
                 }
-                Err(err) => panel.session_error = Some(err.to_string()),
-            }
-            ctx.notify();
-        });
+                ctx.notify();
+            },
+            |_, _| {},
+        );
+        true
+    }
+
+    pub(super) fn toggle_workspace(
+        &mut self,
+        id: WorkspaceId,
+        ctx: &mut warpui::ViewContext<Self>,
+    ) {
+        self.panel.cancel();
+        let folder = self.panel.folder_mut(id);
+        if folder.collapsed {
+            self.expand_workspace(id, ctx);
+        } else {
+            folder.collapsed = true;
+        }
+    }
+
+    pub(super) fn expand_workspace(
+        &mut self,
+        id: WorkspaceId,
+        ctx: &mut warpui::ViewContext<Self>,
+    ) {
+        let folder = self.panel.folder_mut(id);
+        if folder.collapsed {
+            folder.collapsed = false;
+            self.refresh_sessions(id, ctx);
+        }
+    }
+
+    pub(super) fn refresh_sessions(
+        &mut self,
+        id: WorkspaceId,
+        ctx: &mut warpui::ViewContext<Self>,
+    ) {
+        let Ok(remote) = self.panel.transport(id) else {
+            return;
+        };
+        let folder = self.panel.folder_mut(id);
+        folder.request += 1;
+        let request = folder.request;
+        let socket = id.socket();
+        ctx.spawn(
+            async move { tmux::list_sessions(&socket, remote.as_ref()) },
+            move |workspace, result, ctx| {
+                let folder = workspace.panel.folder_mut(id);
+                if folder.request != request {
+                    return;
+                }
+                match result {
+                    Ok(sessions) => {
+                        folder.error = None;
+                        folder.sessions = sessions
+                            .into_iter()
+                            .map(|(id, name)| (id, name, Default::default()))
+                            .collect()
+                    }
+                    Err(err) => folder.error = Some(err.to_string()),
+                }
+                ctx.notify();
+            },
+        );
     }
 
     pub(super) fn submit_name(&mut self, ctx: &mut warpui::ViewContext<Self>) {
         let name = self.panel.name_input.trim();
+        if matches!(self.panel.menu, Some(Menu::NewWorkspace)) {
+            let ssh = if self.panel.remote {
+                let [host, user, port] = &self.panel.ssh_fields;
+                let port = match port.trim() {
+                    "" => None,
+                    value => match value.parse() {
+                        Ok(port) => Some(port),
+                        Err(_) => {
+                            self.panel.session_error = Some("Port must be 1–65535.".into());
+                            return;
+                        }
+                    },
+                };
+                Some(ssh::Config {
+                    host: host.trim().into(),
+                    user: user.trim().into(),
+                    port,
+                })
+            } else {
+                None
+            };
+            match workspace::create(ctx, name, ssh) {
+                Ok(item) => {
+                    let id = item.id;
+                    for other in ctx
+                        .window_ids()
+                        .filter(|w| *w != ctx.window_id())
+                        .collect::<Vec<_>>()
+                    {
+                        if let Some(handle) = ctx.root_view::<Workspace>(other) {
+                            handle.update(ctx, |view, ctx| {
+                                if view.persistent {
+                                    view.panel.folders.push(Folder::new(item.clone(), true));
+                                    ctx.notify();
+                                }
+                            });
+                        }
+                    }
+                    self.panel.folders.push(Folder::new(item, true));
+                    self.panel.cancel();
+                    self.handle_action(&Action::SelectWorkspace(id), ctx);
+                    self.panel.scroll.scroll_to_position(ScrollTarget {
+                        position_id: format!("workspace_{}", id.socket()),
+                        mode: ScrollToPositionMode::FullyIntoView,
+                    });
+                }
+                Err(err) => self.panel.session_error = Some(err.to_string()),
+            }
+            return;
+        }
         if let Some(Menu::NameGroup(id)) = self.panel.menu {
             let Some(i) = self.index(id) else {
                 self.panel.cancel();
@@ -296,7 +580,7 @@ impl Workspace {
             self.rename_tmux_window(id, Some(&name), &title);
             return;
         }
-        if matches!(self.panel.menu, Some(Menu::NameTab(_))) {
+        if let Some(Menu::NameTab(workspace)) = self.panel.menu {
             if name.is_empty() || name.chars().any(char::is_control) {
                 self.panel.session_error = Some("Enter a single-line tab name.".into());
                 return;
@@ -304,28 +588,34 @@ impl Workspace {
             let name = name.to_owned();
             self.marked.clear();
             self.panel.cancel();
+            if let Some(id) = workspace {
+                self.select_workspace(id, ctx);
+                self.switch_local();
+            }
             self.add_tab(None, Some(&name));
             return;
         }
-        if !matches!(self.panel.menu, Some(Menu::NewTmux)) {
+        let Some(Menu::NewTmux(id)) = self.panel.menu else {
             return;
-        }
+        };
         if let Err(err) = tmux::validate_name(name) {
             self.panel.session_error = Some(err.to_string());
             return;
         }
-        if self
-            .panel
-            .sessions
-            .iter()
-            .any(|(_, existing, _)| existing == name)
-        {
+        if self.panel.folders.iter().any(|folder| {
+            folder.workspace.id == id
+                && folder
+                    .sessions
+                    .iter()
+                    .any(|(_, existing, _)| existing == name)
+        }) {
             self.panel.session_error = Some("Session already exists.".into());
             return;
         }
         let target = tmux::Target::Create(name.to_owned());
         self.marked.clear();
         self.panel.cancel();
+        self.select_workspace(id, ctx);
         self.switch_tmux(target, ctx);
     }
 
@@ -346,9 +636,28 @@ impl Workspace {
         };
         let mouse = &self.panel.menu_items;
         if self.panel.naming() {
-            let tmux = matches!(menu, Menu::NewTmux);
+            let tmux = matches!(menu, Menu::NewTmux(_));
+            if matches!(menu, Menu::NewWorkspace) {
+                let mut types = Flex::row().with_spacing(8.);
+                for (i, title) in ["Local", "Remote (SSH)"].into_iter().enumerate() {
+                    let active = self.panel.remote == (i == 1);
+                    types.add_child(item(
+                        &mouse[2 + i],
+                        format!("{} {title}", if active { "●" } else { "○" }),
+                        Action::WorkspaceType(i == 1),
+                        if i == 1 {
+                            "remote_workspace"
+                        } else {
+                            "local_workspace"
+                        },
+                    ));
+                }
+                col.add_child(types.finish());
+            }
             col.add_child(label(
-                if tmux {
+                if matches!(menu, Menu::NewWorkspace) {
+                    "Workspace name"
+                } else if tmux {
                     "New tmux session name"
                 } else if matches!(menu, Menu::NameGroup(_)) {
                     "New group name"
@@ -357,21 +666,44 @@ impl Workspace {
                 }
                 .into(),
             ));
-            col.add_child(
-                Container::new(
-                    Text::new_inline(
-                        format!("{}{}│", self.panel.name_input, self.marked),
-                        self.ui,
-                        13.,
-                    )
-                    .with_color(self.colors.fg)
-                    .with_clip(ClipConfig::start())
-                    .finish(),
+            let remote = self.panel.remote && matches!(menu, Menu::NewWorkspace);
+            for i in 0..if remote { 4 } else { 1 } {
+                let value = if i == 0 {
+                    &self.panel.name_input
+                } else {
+                    col.add_child(label(
+                        [
+                            "SSH host or config alias",
+                            "User (optional)",
+                            "Port (optional)",
+                        ][i - 1]
+                            .into(),
+                    ));
+                    &self.panel.ssh_fields[i - 1]
+                };
+                let active = i == self.panel.field;
+                let text = if active {
+                    format!("{value}{}│", self.marked)
+                } else {
+                    format!("{value} ")
+                };
+                let field = Container::new(
+                    Text::new_inline(text, self.ui, 13.)
+                        .with_color(self.colors.fg)
+                        .with_clip(ClipConfig::start())
+                        .finish(),
                 )
                 .with_uniform_padding(6.)
-                .with_background_color(self.colors.overlay(20))
-                .finish(),
-            );
+                .with_background_color(self.colors.overlay(if active { 30 } else { 15 }))
+                .finish();
+                col.add_child(
+                    Hoverable::new(mouse[4 + i].clone(), move |_| field)
+                        .on_click(move |ctx, _, _| {
+                            ctx.dispatch_typed_action(Action::WorkspaceField(i))
+                        })
+                        .finish(),
+                );
+            }
             col.add_child(item(
                 &mouse[0],
                 "Create    ↩".into(),
@@ -392,96 +724,46 @@ impl Workspace {
                     "named_tab_cancel"
                 },
             ));
-        } else if let Menu::NewTab(pos) = menu {
+        } else if let Menu::Workspace(id, _) = menu {
+            let folder = self
+                .panel
+                .folders
+                .iter()
+                .find(|f| f.workspace.id == id)
+                .unwrap();
+            col.add_child(label(folder.workspace.name.clone()));
+            col.add_child(self.session_divider());
+            col.add_child(item(
+                &mouse[0],
+                "New Terminal".into(),
+                Action::LocalAction(id, Box::new(Action::Add)),
+                "new_terminal",
+            ));
+            col.add_child(item(
+                &mouse[1],
+                "New Terminal with Name…".into(),
+                Action::Menu(Menu::NameTab(Some(id))),
+                "new_tab_with_name",
+            ));
+            col.add_child(item(
+                &mouse[2],
+                "New tmux Session…".into(),
+                Action::Menu(Menu::NewTmux(id)),
+                "new_tmux",
+            ));
+            if let Some(err) = &folder.error {
+                col.add_child(label(err.clone()));
+            }
+        } else if let Menu::NewTab(_) = menu {
             col.add_child(item(&mouse[0], "New Tab".into(), Action::Add, "new_tab"));
             col.add_child(item(
                 &mouse[1],
                 "New Tab with Name…".into(),
-                Action::Menu(Menu::NameTab(pos)),
+                Action::Menu(Menu::NameTab(None)),
                 "new_tab_with_name",
             ));
-        } else {
-            col.add_child(item(
-                &mouse[0],
-                if self.tmux.is_none() {
-                    "✓  Local Terminal"
-                } else {
-                    "     Local Terminal"
-                }
-                .into(),
-                Action::SelectLocal,
-                "select_local",
-            ));
-            col.add_child(self.session_divider());
-            col.add_child(
-                Container::new(
-                    Text::new_inline("tmux sessions", self.ui, 11.)
-                        .with_color(self.colors.muted)
-                        .finish(),
-                )
-                .with_uniform_padding(4.)
-                .finish(),
-            );
-            if !self.panel.sessions.is_empty() {
-                let mut list = Flex::column()
-                    .with_main_axis_size(MainAxisSize::Min)
-                    .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
-                for (id, name, mouse) in &self.panel.sessions {
-                    let selected = self
-                        .tmux
-                        .as_ref()
-                        .is_some_and(|tmux| tmux.session == Some(*id));
-                    let mark = if selected { "✓  " } else { "     " };
-                    list.add_child(item(
-                        mouse,
-                        format!("{mark}{name}"),
-                        Action::OpenTmux(tmux::Target::Attach(*id)),
-                        &format!("tmux_session_{id}"),
-                    ));
-                }
-                let scroll = ClippedScrollable::vertical(
-                    self.panel.session_scroll.clone(),
-                    list.finish(),
-                    ScrollbarWidth::Custom(4.),
-                    Fill::Solid(self.colors.overlay(40)),
-                    Fill::Solid(self.colors.overlay(90)),
-                    Fill::None,
-                )
-                .with_overlayed_scrollbar()
-                .finish();
-                col.add_child(
-                    ConstrainedBox::new(scroll)
-                        .with_height(26. * self.panel.sessions.len().min(7) as f32)
-                        .finish(),
-                );
-            } else if self.panel.session_error.is_none() {
-                col.add_child(
-                    Container::new(
-                        Text::new_inline(
-                            if self.panel.sessions_loading {
-                                "Loading…"
-                            } else {
-                                "No sessions yet"
-                            },
-                            self.ui,
-                            12.,
-                        )
-                        .with_color(self.colors.muted)
-                        .finish(),
-                    )
-                    .with_uniform_padding(4.)
-                    .finish(),
-                );
-            }
-            col.add_child(self.session_divider());
-            col.add_child(item(
-                &mouse[1],
-                "＋ New tmux Session…".into(),
-                Action::Menu(Menu::NewTmux),
-                "new_tmux",
-            ));
         }
-        if !matches!(menu, Menu::NewTab(_))
+        if self.panel.naming()
             && let Some(error) = &self.panel.session_error
         {
             col.add_child(label(error.clone()));
@@ -503,38 +785,136 @@ impl Workspace {
         .finish()
     }
 
-    fn session_switcher(&self) -> Box<dyn Element> {
-        let name = self
-            .tmux
-            .as_ref()
-            .map_or_else(|| "Local Terminal".into(), |tmux| tmux.name.clone());
-        let text = Text::new_inline(name, self.ui, 13.)
-            .with_color(self.colors.fg)
+    pub(super) fn empty_workspace(&self) -> Box<dyn Element> {
+        let mut row = Flex::row()
+            .with_main_axis_alignment(MainAxisAlignment::Center)
+            .with_spacing(12.);
+        let actions = match (self.workspace_id(), &self.deferred_restore) {
+            (Some(id), _) if self.panel.transport(id).is_err() => {
+                let label = if self.panel.folder(id).connection.is_some() {
+                    "Connecting via SSH…"
+                } else {
+                    "Connect via SSH"
+                };
+                vec![(label, Action::SelectWorkspace(id))]
+            }
+            (Some(id), _) => vec![
+                ("＋ New Terminal", Action::Add),
+                ("＋ New tmux Session…", Action::Menu(Menu::NewTmux(id))),
+            ],
+            (None, Some((id, _))) => vec![("Reconnect via SSH", Action::SelectWorkspace(*id))],
+            (None, None) => vec![("＋ New Workspace…", Action::Menu(Menu::NewWorkspace))],
+        };
+        for (index, (label, action)) in actions.into_iter().enumerate() {
+            row.add_child(button(
+                self.colors,
+                &self.panel.empty_actions[index],
+                Text::new_inline(label, self.ui, 14.)
+                    .with_color(self.colors.fg)
+                    .finish(),
+                action,
+            ));
+        }
+        Container::new(row.finish()).with_padding_top(32.).finish()
+    }
+
+    fn folder_header(&self, folder: &Folder, collapsed: bool) -> Box<dyn Element> {
+        let colors = self.colors;
+        let id = folder.workspace.id;
+        let active = self.workspace_id() == Some(id);
+        let toggle = active
+            && (folder.workspace.ssh.is_none() || folder.connection.is_some())
+            && !self.restore_pending(id);
+        let title = if folder.workspace.ssh.is_some() {
+            let state = match &folder.connection {
+                Some(c) if c.transport.is_some() => "● SSH",
+                Some(_) => "SSH…",
+                None => "○ SSH",
+            };
+            format!("{state}  {}", folder.workspace.name)
+        } else {
+            folder.workspace.name.clone()
+        };
+        let text = Text::new_inline(title, self.ui, 13.)
+            .with_color(if active { colors.fg } else { colors.muted })
             .with_clip(ClipConfig::ellipsis())
             .finish();
-        let row = Flex::row()
+        let title = Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_spacing(6.)
-            .with_child(icon(self.colors, "terminal.svg", 14.))
+            .with_child(icon(colors, "folder.svg", 16.))
             .with_child(Expanded::new(1., text).finish())
-            .with_child(icon(self.colors, "chevron-down.svg", 12.))
             .finish();
-        Container::new(
-            SavePosition::new(
-                button(
-                    self.colors,
-                    &self.panel.session_button,
-                    row,
-                    Action::Menu(Menu::Sessions),
-                ),
-                "session_switcher",
+        let title = Hoverable::new(folder.label.clone(), move |state| {
+            Container::new(title)
+                .with_vertical_padding(6.)
+                .with_background_color(colors.overlay(
+                    if state.is_hovered() || (active && collapsed) {
+                        20
+                    } else {
+                        0
+                    },
+                ))
+                .finish()
+        })
+        .on_click(move |ctx, _, _| {
+            ctx.dispatch_typed_action(if toggle {
+                Action::ToggleWorkspace(id)
+            } else {
+                Action::SelectWorkspace(id)
+            })
+        })
+        .on_right_click(move |ctx, _, pos| {
+            ctx.dispatch_typed_action(Action::Menu(Menu::Workspace(id, pos)))
+        })
+        .finish();
+        let add = Hoverable::new(folder.add.clone(), move |state| {
+            Container::new(icon(colors, "plus.svg", 14.))
+                .with_uniform_padding(5.)
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+                .with_background_color(colors.overlay(if state.is_hovered() { 26 } else { 0 }))
+                .finish()
+        })
+        .on_click(move |ctx, _, pos| {
+            ctx.dispatch_typed_action(Action::Menu(Menu::Workspace(id, pos)))
+        })
+        .finish();
+        let arrow = if collapsed {
+            "chevron-right.svg"
+        } else {
+            "chevron-down.svg"
+        };
+        let key = id.socket();
+        Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_child(
+                SavePosition::new(
+                    button(
+                        colors,
+                        &folder.toggle,
+                        icon(colors, arrow, 10.),
+                        Action::ToggleWorkspace(id),
+                    ),
+                    &format!("toggle_{key}"),
+                )
+                .for_single_frame()
+                .finish(),
             )
-            .for_single_frame()
-            .finish(),
-        )
-        .with_horizontal_padding(8.)
-        .with_padding_top(4.)
-        .finish()
+            .with_child(
+                Expanded::new(
+                    1.,
+                    SavePosition::new(title, &format!("workspace_{key}"))
+                        .for_single_frame()
+                        .finish(),
+                )
+                .finish(),
+            )
+            .with_child(
+                SavePosition::new(add, &format!("add_{key}"))
+                    .for_single_frame()
+                    .finish(),
+            )
+            .finish()
     }
 
     fn matches(&self, t: &crate::Tab) -> bool {
@@ -546,11 +926,35 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|p| p.to_string_lossy().to_lowercase().contains(&query))
     }
-    pub fn commit(&mut self) {
+    pub fn commit(&mut self, ctx: &mut warpui::ViewContext<Self>) {
         if let Some((Target::End, _)) = self.panel.edit {
-            let first = self.tabs.iter().find(|t| self.matches(t)).map(|t| t.id);
-            if let Some(id) = first {
-                self.choose_tab(id);
+            let query = self.panel.query().to_lowercase();
+            if let Some(action) = self.panel.folders.iter().find_map(|folder| {
+                let id = folder.workspace.id;
+                if let Some(tab) = self.local_view(id).0.iter().find(|tab| self.matches(tab)) {
+                    return Some(Action::LocalAction(
+                        id,
+                        Box::new(Action::Click(Target::Tab(tab.id))),
+                    ));
+                }
+                for (session, name, _) in &folder.sessions {
+                    if name.to_lowercase().contains(&query) {
+                        return Some(Action::OpenTmux(id, *session));
+                    }
+                    if self.session_selected(id, *session)
+                        && let Some(tab) = self.tabs.iter().find(|tab| self.matches(tab))
+                    {
+                        return Some(Action::Click(Target::Tab(tab.id)));
+                    }
+                }
+                folder
+                    .workspace
+                    .name
+                    .to_lowercase()
+                    .contains(&query)
+                    .then_some(Action::SelectWorkspace(id))
+            }) {
+                self.handle_action(&action, ctx);
             }
             return;
         }
@@ -665,7 +1069,7 @@ impl Workspace {
         let colors = self.colors;
         let active = matches!(self.panel.menu, Some(Menu::View));
         let font = self.ui;
-        let button = Hoverable::new(self.panel.controls[4].clone(), move |state| {
+        let button = Hoverable::new(self.panel.controls[3].clone(), move |state| {
             let button = Container::new(icon(colors, "settings.svg", 16.))
                 .with_uniform_padding(4.)
                 .with_background_color(colors.overlay(if active {
@@ -711,7 +1115,7 @@ impl Workspace {
     pub fn title_bar(&self) -> Box<dyn Element> {
         let gear = button(
             self.colors,
-            &self.panel.controls[5],
+            &self.panel.controls[4],
             icon(self.colors, "gear.svg", 16.),
             Action::Settings,
         );
@@ -735,59 +1139,62 @@ impl Workspace {
         let label = if searching {
             format!("{}{}│", self.panel.query(), self.marked)
         } else {
-            "Search".into()
+            "Workspaces".into()
         };
-        let search = Flex::row()
-            .with_spacing(6.)
-            .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_child(icon(colors, "search.svg", 12.))
-            .with_child(
-                Shrinkable::new(
-                    1.,
-                    Text::new_inline(label, self.ui, 12.)
-                        .with_color(if searching { colors.fg } else { colors.muted })
-                        .with_clip(ClipConfig::start())
-                        .finish(),
-                )
+        let title = Container::new(
+            Text::new_inline(label, self.ui, 12.)
+                .with_color(if searching { colors.fg } else { colors.muted })
+                .with_clip(if searching {
+                    ClipConfig::start()
+                } else {
+                    ClipConfig::ellipsis()
+                })
                 .finish(),
-            )
-            .finish();
-        let search = Container::new(button(colors, &m[1], search, Action::Search))
-            .with_background_color(colors.overlay(13))
-            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
-            .finish();
-        let row = Flex::row()
+        )
+        .with_uniform_padding(5.)
+        .with_background_color(colors.overlay(if searching { 13 } else { 0 }))
+        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+        .finish();
+        let mut row = Flex::row()
             .with_spacing(4.)
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_child(Expanded::new(1., title).finish());
+        if self.persistent {
+            row.add_child(
+                SavePosition::new(
+                    button(
+                        colors,
+                        &m[5],
+                        icon(colors, "plus.svg", 16.),
+                        Action::Menu(Menu::NewWorkspace),
+                    ),
+                    "new_workspace",
+                )
+                .for_single_frame()
+                .finish(),
+            );
+        }
+        let row = row
+            .with_child(
+                SavePosition::new(
+                    button(
+                        colors,
+                        &m[1],
+                        icon(colors, "search.svg", 14.),
+                        Action::Search,
+                    ),
+                    "tree_search",
+                )
+                .for_single_frame()
+                .finish(),
+            )
+            .with_child(self.settings_button())
             .with_child(button(
                 colors,
                 &m[0],
                 icon(colors, "left-panel-close.svg", 16.),
                 Action::Toggle,
-            ))
-            .with_child(Expanded::new(1., search).finish())
-            .with_child(self.settings_button())
-            .with_child(
-                SavePosition::new(
-                    button(
-                        colors,
-                        &m[2],
-                        icon(colors, "folder.svg", 16.),
-                        Action::NewGroup(self.active),
-                    ),
-                    "sidebar_group",
-                )
-                .for_single_frame()
-                .finish(),
-            )
-            .with_child(
-                SavePosition::new(
-                    button(colors, &m[3], icon(colors, "plus.svg", 16.), Action::Add),
-                    "sidebar_add",
-                )
-                .for_single_frame()
-                .finish(),
-            );
+            ));
         Container::new(row.finish())
             .with_horizontal_padding(8.)
             .with_vertical_padding(4.)
@@ -795,6 +1202,7 @@ impl Workspace {
     }
     fn row(
         &self,
+        source: crate::Source,
         target: Target,
         mouse: &MouseStateHandle,
         selected: bool,
@@ -803,9 +1211,15 @@ impl Workspace {
         image: &'static str,
     ) -> Box<dyn Element> {
         let colors = self.colors;
+        let foreground = self.source == Some(source);
         let expanded = self.panel.expanded && matches!(target, Target::Tab(_));
         let tab = match target {
-            Target::Tab(id) => Some(&self.tabs[self.index(id).unwrap()]),
+            Target::Tab(id) if foreground => Some(&self.tabs[self.index(id).unwrap()]),
+            Target::Tab(id) => self
+                .local_view(source.workspace)
+                .0
+                .iter()
+                .find(|t| t.id == id),
             _ => None,
         };
         let split_count = tab.and_then(Tab::tmux_split_count);
@@ -838,9 +1252,9 @@ impl Workspace {
         } else {
             None
         };
-        let editing = matches!(&self.panel.edit, Some((item, _)) if *item == target);
+        let editing = foreground && matches!(&self.panel.edit, Some((item, _)) if *item == target);
         let title = match &self.panel.edit {
-            Some((item, s)) if *item == target => format!("{s}{}│", self.marked),
+            Some((_, s)) if editing => format!("{s}{}│", self.marked),
             _ => title.to_owned(),
         };
         let title = Text::new_inline(title, self.ui, 12.)
@@ -873,7 +1287,24 @@ impl Workspace {
                 .with_color(colors.muted)
                 .finish()
         });
-        let content = layout::compact_content(icon(colors, image, 16.), title, subtitle);
+        let content = if !expanded && let Some(detail) = subtitle {
+            Flex::row()
+                .with_spacing(8.)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_child(icon(colors, image, 16.))
+                .with_child(Expanded::new(1., title).finish())
+                .with_child(ConstrainedBox::new(detail).with_max_width(70.).finish())
+                .finish()
+        } else {
+            layout::compact_content(icon(colors, image, 16.), title, subtitle)
+        };
+        let scoped = move |action| {
+            if foreground {
+                action
+            } else {
+                Action::LocalAction(source.workspace, Box::new(action))
+            }
+        };
         let row = Hoverable::new(mouse.clone(), move |state| {
             let bg = if selected {
                 Some(26)
@@ -910,13 +1341,22 @@ impl Workspace {
                 row
             }
         })
-        .on_click(move |ctx, _, _| ctx.dispatch_typed_action(Action::Click(target)))
-        .on_double_click(move |ctx, _, _| ctx.dispatch_typed_action(Action::Rename(target)))
+        .on_click(move |ctx, _, _| ctx.dispatch_typed_action(scoped(Action::Click(target))))
+        .on_double_click(move |ctx, _, _| ctx.dispatch_typed_action(scoped(Action::Rename(target))))
         .on_right_click(move |ctx, _, pos| {
-            ctx.dispatch_typed_action(Action::Menu(Menu::Item(target, pos)))
+            ctx.dispatch_typed_action(scoped(Action::Menu(Menu::Item(target, pos))))
         })
         .with_propagate_drag()
         .finish();
+        if !foreground {
+            return if let Some(tab) = tab {
+                SavePosition::new(row, &format!("local_tab_{}", tab.id))
+                    .for_single_frame()
+                    .finish()
+            } else {
+                row
+            };
+        }
         let row = if let Some(t) = tab {
             let id = t.id;
             let drag = Draggable::new(t.drag.clone(), row)
@@ -1292,18 +1732,8 @@ impl Workspace {
             )
         };
         let (body, position) = match menu {
-            Menu::Sessions | Menu::NewTmux => (
-                self.creation_menu(menu),
-                OffsetPositioning::offset_from_save_position_element(
-                    "session_switcher",
-                    vec2f(0., 4.),
-                    PositionedElementOffsetBounds::WindowByPosition,
-                    PositionedElementAnchor::BottomLeft,
-                    ChildAnchor::TopLeft,
-                ),
-            ),
-            Menu::NewTab(pos) | Menu::NameTab(pos) => (self.creation_menu(menu), at(pos)),
-            Menu::NameGroup(_) => (
+            Menu::Workspace(_, pos) | Menu::NewTab(pos) => (self.creation_menu(menu), at(pos)),
+            Menu::NewWorkspace | Menu::NewTmux(_) | Menu::NameTab(_) | Menu::NameGroup(_) => (
                 self.creation_menu(menu),
                 OffsetPositioning::offset_from_parent(
                     vec2f(0., 0.),
@@ -1367,29 +1797,42 @@ impl Workspace {
             .finish()
     }
 
-    pub fn sidebar(&self) -> Box<dyn Element> {
-        let colors = self.colors;
-        if self.panel.hidden {
-            return Flex::column()
-                .with_child(button(
-                    colors,
-                    &self.panel.controls[0],
-                    icon(colors, "left-panel-open.svg", 16.),
-                    Action::Toggle,
-                ))
-                .finish();
+    fn local_view(&self, id: WorkspaceId) -> (&[Tab], &[Group]) {
+        let source = crate::Source::local(id);
+        if Some(source) == self.source {
+            (&self.tabs, &self.groups)
+        } else if let Some(view) = self.parked.get(&source) {
+            (&view.tabs, &view.groups)
+        } else {
+            (&[], &[])
         }
+    }
+
+    fn session_selected(&self, id: WorkspaceId, session: u64) -> bool {
+        self.workspace_id() == Some(id)
+            && self
+                .tmux
+                .as_ref()
+                .is_some_and(|tmux| tmux.session == Some(session))
+    }
+
+    fn tab_list(&self, source: crate::Source, tabs: &[Tab], groups: &[Group]) -> Box<dyn Element> {
+        let colors = self.colors;
+        let foreground = self.source == Some(source);
         let mut list = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_spacing(4.)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
         let mut last = None;
-        for t in self.tabs.iter().filter(|t| self.matches(t)) {
-            if let Some(g) = self.groups.iter().find(|g| Some(g.data.id) == t.group) {
+        for t in tabs.iter().filter(|t| self.matches(t)) {
+            if let Some(g) = groups.iter().find(|g| Some(g.data.id) == t.group) {
                 let collapsed = g.data.collapsed && self.panel.query().is_empty();
                 if last != t.group {
-                    let active = collapsed && self.current().is_some_and(|a| a.group == t.group);
+                    let active = foreground
+                        && collapsed
+                        && self.current().is_some_and(|a| a.group == t.group);
                     let header = self.row(
+                        source,
                         Target::Group(g.data.id),
                         &g.mouse,
                         active,
@@ -1448,12 +1891,17 @@ impl Workspace {
                 }
             };
             let row = self.row(
+                source,
                 Target::Tab(t.id),
                 &t.mouse,
-                t.id == self.active,
+                foreground && t.id == self.active,
                 &title,
                 (!metadata.is_empty()).then(|| metadata.join(" · ")),
-                "terminal.svg",
+                if source.connection == 0 {
+                    "terminal.svg"
+                } else {
+                    "tmux.svg"
+                },
             );
             list.add_child(
                 Container::new(row)
@@ -1463,21 +1911,32 @@ impl Workspace {
             if self.panel.view_panes && t.panes.len() > 1 {
                 for (i, id) in t.pane_ids().into_iter().enumerate() {
                     let child = t.pane(id);
-                    let active = t.id == self.active && t.focused == id;
+                    let active = foreground && t.id == self.active && t.focused == id;
                     let label =
                         Text::new_inline(format!("{}  {}", i + 1, child.title), self.ui, 12.)
                             .with_color(if active { colors.fg } else { colors.muted })
                             .with_clip(ClipConfig::ellipsis())
                             .finish();
-                    let item =
-                        Container::new(button(colors, &child.mouse, label, Action::Focus(id)))
-                            .with_background_color(colors.overlay(if active { 26 } else { 0 }))
-                            .finish();
+                    let focus = if foreground {
+                        Action::Focus(id)
+                    } else {
+                        Action::LocalAction(source.workspace, Box::new(Action::Focus(id)))
+                    };
+                    let item = Container::new(button(colors, &child.mouse, label, focus))
+                        .with_background_color(colors.overlay(if active { 26 } else { 0 }))
+                        .finish();
                     list.add_child(
                         Container::new(
-                            SavePosition::new(item, &format!("pane_item_{id}"))
-                                .for_single_frame()
-                                .finish(),
+                            SavePosition::new(
+                                item,
+                                &if foreground {
+                                    format!("pane_item_{id}")
+                                } else {
+                                    format!("local_pane_{id}")
+                                },
+                            )
+                            .for_single_frame()
+                            .finish(),
                         )
                         .with_padding_left(if t.group.is_some() { 36. } else { 24. })
                         .finish(),
@@ -1485,7 +1944,158 @@ impl Workspace {
                 }
             }
         }
-        let groups = Container::new(list.finish())
+        Container::new(list.finish())
+            .with_padding_left(if source.connection == 0 {
+                TREE_INDENT
+            } else {
+                TREE_INDENT * 2.
+            })
+            .finish()
+    }
+
+    pub fn sidebar(&self) -> Box<dyn Element> {
+        let colors = self.colors;
+        if self.panel.hidden {
+            return Flex::column()
+                .with_child(button(
+                    colors,
+                    &self.panel.controls[0],
+                    icon(colors, "left-panel-open.svg", 16.),
+                    Action::Toggle,
+                ))
+                .finish();
+        }
+        let mut list = Flex::column()
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_spacing(3.)
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
+        let query = self.panel.query().to_lowercase();
+        for folder in &self.panel.folders {
+            let id = folder.workspace.id;
+            let (tabs, groups) = self.local_view(id);
+            let local_matches = tabs.iter().any(|t| self.matches(t));
+            let sessions = folder
+                .sessions
+                .iter()
+                .filter(|(session, name, _)| {
+                    query.is_empty()
+                        || name.to_lowercase().contains(&query)
+                        || (self.session_selected(id, *session)
+                            && self.tabs.iter().any(|t| self.matches(t)))
+                })
+                .collect::<Vec<_>>();
+            if !local_matches
+                && sessions.is_empty()
+                && !folder.workspace.name.to_lowercase().contains(&query)
+            {
+                continue;
+            }
+            let collapsed = folder.collapsed && query.is_empty();
+            list.add_child(self.folder_header(folder, collapsed));
+            if folder.workspace.ssh.is_some()
+                && let Some(err) = &folder.error
+            {
+                list.add_child(
+                    Text::new_inline(err.clone(), self.ui, 12.)
+                        .with_color(self.colors.fg)
+                        .finish(),
+                );
+            }
+            if collapsed {
+                continue;
+            }
+            if local_matches {
+                list.add_child(self.tab_list(crate::Source::local(id), tabs, groups));
+            }
+            for (session, name, mouse) in sessions {
+                let active = self.source.filter(|_| self.session_selected(id, *session));
+                let selected = active.is_some();
+                let single = selected
+                    && self.tabs.len() == 1
+                    && self.groups.is_empty()
+                    && self.tabs[0].panes.len() == 1
+                    && self.tabs[0].manual_title().is_none()
+                    && query.is_empty()
+                    && !self.panel.expanded;
+                let row = if let Some(source) = active.filter(|_| single) {
+                    self.row(
+                        source,
+                        Target::Tab(self.active),
+                        mouse,
+                        true,
+                        name,
+                        None,
+                        "tmux.svg",
+                    )
+                } else {
+                    let label = Text::new_inline(name.clone(), self.ui, 12.)
+                        .with_color(colors.fg)
+                        .with_clip(ClipConfig::ellipsis())
+                        .finish();
+                    let content =
+                        layout::compact_content(icon(colors, "tmux.svg", 16.), label, None);
+                    let session = *session;
+                    Hoverable::new(mouse.clone(), move |state| {
+                        layout::pane_row(
+                            content,
+                            Padding::uniform(8.),
+                            CornerRadius::default(),
+                            state.is_hovered(),
+                            false,
+                            state.is_hovered().then(|| Fill::Solid(colors.overlay(13))),
+                            Fill::Solid(colors.overlay(38)),
+                        )
+                    })
+                    .on_click(move |ctx, _, _| {
+                        ctx.dispatch_typed_action(Action::OpenTmux(id, session))
+                    })
+                    .finish()
+                };
+                let key = format!("{}_session_{session}", id.socket());
+                let mut session_row = Flex::row()
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_child(
+                        Expanded::new(1., SavePosition::new(row, &key).for_single_frame().finish())
+                            .finish(),
+                    );
+                if selected {
+                    session_row.add_child(
+                        SavePosition::new(
+                            Hoverable::new(self.panel.controls[2].clone(), move |state| {
+                                Container::new(icon(colors, "plus.svg", 14.))
+                                    .with_uniform_padding(4.)
+                                    .with_background_color(colors.overlay(if state.is_hovered() {
+                                        26
+                                    } else {
+                                        0
+                                    }))
+                                    .finish()
+                            })
+                            .on_click(|ctx, _, _| ctx.dispatch_typed_action(Action::Add))
+                            .on_right_click(|ctx, _, pos| {
+                                ctx.dispatch_typed_action(Action::Menu(Menu::NewTab(pos)))
+                            })
+                            .finish(),
+                            "sidebar_add",
+                        )
+                        .for_single_frame()
+                        .finish(),
+                    );
+                }
+                list.add_child(
+                    Container::new(session_row.finish())
+                        .with_padding_left(TREE_INDENT)
+                        .finish(),
+                );
+                if let Some(source) = active
+                    && !single
+                    && !self.tabs.is_empty()
+                {
+                    list.add_child(self.tab_list(source, &self.tabs, &self.groups));
+                }
+            }
+        }
+        let groups = Container::new(DropTarget::new(list.finish(), TreeRows).finish())
             .with_horizontal_padding(8.)
             .with_padding_bottom(8.)
             .finish();
@@ -1494,25 +2104,26 @@ impl Workspace {
             groups,
             Fill::Solid(colors.overlay(38)),
             Fill::Solid(colors.overlay(90)),
-            Flex::column()
-                .with_main_axis_size(MainAxisSize::Min)
-                .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
-                .with_child(self.session_switcher())
-                .with_child(self.controls())
-                .finish(),
+            self.controls(),
         );
-        let inner = Hoverable::new(self.panel.empty.clone(), |_| {
+        let mut inner = Hoverable::new(self.panel.empty.clone(), |_| {
             Container::new(content)
                 .with_background_color(colors.overlay(13))
                 .finish()
         })
-        .on_double_click(|ctx, _, _| ctx.dispatch_typed_action(Action::Add))
-        .on_right_click(|ctx, _, pos| ctx.dispatch_typed_action(Action::Menu(Menu::NewTab(pos))))
-        .with_defer_events_to_children()
-        .finish();
+        .with_defer_events_to_children();
+        if self.persistent {
+            inner = inner
+                .on_double_click(|ctx, _, _| {
+                    ctx.dispatch_typed_action(Action::Menu(Menu::NewWorkspace))
+                })
+                .on_right_click(|ctx, _, _| {
+                    ctx.dispatch_typed_action(Action::Menu(Menu::NewWorkspace))
+                });
+        }
         layout::resizable_panel(
             self.panel.width.clone(),
-            DropTarget::new(inner, Target::End).finish(),
+            DropTarget::new(inner.finish(), Target::End).finish(),
             DragBarSide::Right,
         )
     }

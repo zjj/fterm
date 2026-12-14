@@ -124,6 +124,45 @@ fn split_images_match_physical_pixels_without_resampling() {
     }
 }
 
+// Empty workspaces still need shortcuts and text input for creation dialogs.
+pub(super) struct EmptyWorkspace(pub Box<dyn Element>);
+
+impl Element for EmptyWorkspace {
+    fn layout(
+        &mut self,
+        constraint: SizeConstraint,
+        ctx: &mut LayoutContext,
+        app: &AppContext,
+    ) -> Vector2F {
+        self.0.layout(constraint, ctx, app)
+    }
+
+    fn after_layout(&mut self, ctx: &mut AfterLayoutContext, app: &AppContext) {
+        self.0.after_layout(ctx, app);
+    }
+
+    fn paint(&mut self, origin: Vector2F, ctx: &mut PaintContext, app: &AppContext) {
+        self.0.paint(origin, ctx, app);
+    }
+
+    fn dispatch_event(
+        &mut self,
+        event: &DispatchedEvent,
+        ctx: &mut EventContext,
+        app: &AppContext,
+    ) -> bool {
+        self.0.dispatch_event(event, ctx, app) || dispatch_keyboard(event.raw_event(), ctx, None)
+    }
+
+    fn size(&self) -> Option<Vector2F> {
+        self.0.size()
+    }
+
+    fn origin(&self) -> Option<Point> {
+        self.0.origin()
+    }
+}
+
 pub(super) struct TmuxViewport {
     pub child: Box<dyn Element>,
     pub commands: crate::tmux::Commands,
@@ -146,10 +185,7 @@ impl Element for TmuxViewport {
             && rows > 0
             && self.last_size.replace(Some((self.window, [columns, rows])))
                 != Some((self.window, [columns, rows]))
-            && let Err(err) = self.commands.send(format!(
-                "refresh-client -C @{}:{columns}x{rows}",
-                self.window
-            ))
+            && let Err(err) = self.commands.resize_viewport(self.window, columns, rows)
         {
             eprintln!("Cannot resize tmux workspace: {err}");
         }
@@ -439,66 +475,84 @@ impl Element for Grid {
         ctx: &mut EventContext,
         _: &AppContext,
     ) -> bool {
-        let action = match event.raw_event() {
-            Event::KeyDown { .. }
-            | Event::TypedCharacters { .. }
-            | Event::SetMarkedText { .. }
-            | Event::ClearMarkedText
-                if self.cursor.is_none() =>
+        if self.cursor.is_some()
+            && dispatch_keyboard(
+                event.raw_event(),
+                ctx,
+                self.terminal_input.then_some(self.session.as_ref()),
+            )
+        {
+            return true;
+        }
+        self.dispatch_pointer(event, ctx)
+    }
+}
+
+fn dispatch_keyboard(event: &Event, ctx: &mut EventContext, session: Option<&Session>) -> bool {
+    let action = match event {
+        Event::KeyDown {
+            keystroke,
+            is_composing: false,
+            chars,
+            details,
+        } => {
+            #[cfg(target_os = "linux")]
+            let shortcut_key = {
+                let mut key = keystroke.clone();
+                key.key = details
+                    .key_without_modifiers
+                    .as_deref()
+                    .unwrap_or(&key.key)
+                    .to_ascii_lowercase();
+                key
+            };
+            #[cfg(target_os = "macos")]
+            let shortcut_key = keystroke.clone();
+            let shortcut = is_app_shortcut(&shortcut_key);
+            let mode = if let Some(session) = session
+                && !shortcut
+                && !keystroke.cmd
             {
+                *session.grid.lock().mode()
+            } else {
+                alacritty_terminal::term::TermMode::empty()
+            };
+            let sequence = crate::terminal::encode(
+                keystroke,
+                mode,
+                details.key_without_modifiers.as_deref(),
+                chars,
+            );
+            if !shortcut && !keystroke.cmd && !keystroke.ctrl && sequence.is_none() {
                 return false;
             }
-            Event::KeyDown {
-                keystroke,
-                is_composing: false,
-                chars,
-                details,
-            } => {
-                #[cfg(target_os = "linux")]
-                let shortcut_key = {
-                    let mut key = keystroke.clone();
-                    key.key = details
-                        .key_without_modifiers
-                        .as_deref()
-                        .unwrap_or(&key.key)
-                        .to_ascii_lowercase();
-                    key
-                };
-                #[cfg(target_os = "macos")]
-                let shortcut_key = keystroke.clone();
-                let shortcut = is_app_shortcut(&shortcut_key);
-                let mode = if self.terminal_input && !shortcut && !keystroke.cmd {
-                    *self.session.grid.lock().mode()
-                } else {
-                    alacritty_terminal::term::TermMode::empty()
-                };
-                let sequence = crate::terminal::encode(
-                    keystroke,
-                    mode,
-                    details.key_without_modifiers.as_deref(),
-                    chars,
-                );
-                if !shortcut && !keystroke.cmd && !keystroke.ctrl && sequence.is_none() {
-                    return false;
-                }
-                if shortcut {
-                    Action::Key(shortcut_key, None)
-                } else {
-                    Action::Key(keystroke.clone(), sequence)
-                }
+            if shortcut {
+                Action::Key(shortcut_key, None)
+            } else {
+                Action::Key(keystroke.clone(), sequence)
             }
-            Event::TypedCharacters { chars } => Action::Text(chars.clone()),
-            Event::SetMarkedText {
-                marked_text,
-                selected_range,
-            } => {
-                #[cfg(target_os = "macos")]
-                let caret = selected_range.end;
-                #[cfg(target_os = "linux")]
-                let caret = ime_caret_units(marked_text, selected_range.end);
-                Action::Marked(marked_text.clone(), caret)
-            }
-            Event::ClearMarkedText => Action::Marked(String::new(), 0),
+        }
+        Event::TypedCharacters { chars } => Action::Text(chars.clone()),
+        Event::SetMarkedText {
+            marked_text,
+            selected_range,
+        } => {
+            #[cfg(target_os = "macos")]
+            let caret = selected_range.end;
+            #[cfg(target_os = "linux")]
+            let caret = ime_caret_units(marked_text, selected_range.end);
+            Action::Marked(marked_text.clone(), caret)
+        }
+        Event::ClearMarkedText => Action::Marked(String::new(), 0),
+        _ => return false,
+    };
+    ctx.dispatch_typed_action(action);
+    true
+}
+
+impl Grid {
+    fn dispatch_pointer(&mut self, event: &DispatchedEvent, ctx: &mut EventContext) -> bool {
+        let action = match event.raw_event() {
             Event::ScrollWheel {
                 position,
                 modifiers,

@@ -7,7 +7,6 @@ use std::{
     thread,
 };
 
-const SOCKET: &str = "fterm";
 pub(super) const DEFAULT_SESSION: &str = "fterm";
 
 #[derive(Clone, Debug)]
@@ -61,17 +60,38 @@ fn session_record(record: &str) -> Result<(u64, String)> {
     Ok((prefixed(id, '$')?, name.to_owned()))
 }
 
-pub(super) fn sessions() -> Result<Vec<(u64, String)>> {
-    list_sessions(SOCKET)
+use crate::ssh::Transport;
+
+fn execute<T>(
+    socket: &str,
+    remote: Option<&Transport>,
+    configure: impl Fn(&mut Command),
+    mut run: impl FnMut(Command) -> std::io::Result<T>,
+) -> Result<T> {
+    if let Some(remote) = remote {
+        let mut cmd = command("tmux", socket);
+        configure(&mut cmd);
+        return run(remote.tmux(&cmd)).context("Cannot run remote tmux over SSH");
+    }
+    with_binary(|binary| {
+        let mut cmd = command(binary, socket);
+        configure(&mut cmd);
+        run(cmd)
+    })
 }
 
-fn list_sessions(socket: &str) -> Result<Vec<(u64, String)>> {
-    let output = with_binary(|binary| {
-        command(binary, socket)
-            .args(["list-sessions", "-F", "#{session_id} #{session_name}"])
-            .env("LC_ALL", "C")
-            .output()
-    })?;
+pub(super) fn list_sessions(
+    socket: &str,
+    remote: Option<&Transport>,
+) -> Result<Vec<(u64, String)>> {
+    let output = execute(
+        socket,
+        remote,
+        |cmd| {
+            cmd.args(["list-sessions", "-F", "#{session_id} #{session_name}"]);
+        },
+        |mut cmd| cmd.env("LC_ALL", "C").output(),
+    )?;
     if !output.status.success() {
         let reason = String::from_utf8_lossy(&output.stderr);
         if reason.starts_with("no server running on ")
@@ -137,20 +157,10 @@ impl Screen {
         if self.modes[0] {
             screen.extend_from_slice(b"\x1b[?1049h");
         }
+        // Without -J, capture-pane returns one line per physical row, including blanks.
         for (index, line) in lines.into_iter().enumerate() {
-            let (row, content) = line
-                .split_at_checked(
-                    line.iter()
-                        .position(|&byte| byte == b' ')
-                        .context("Missing capture line number")?,
-                )
-                .context("Invalid capture line")?;
-            ensure!(
-                std::str::from_utf8(row)?.parse::<usize>()? == index,
-                "Unexpected capture row"
-            );
             write!(screen, "\x1b[{};1H\x1b[0m", index + 1)?;
-            screen.extend(unescape(&content[1..])?);
+            screen.extend(unescape(&line)?);
         }
         let [x, y] = self.cursor;
         write!(screen, "\x1b[{};{}H", y + 1, x + 1)?;
@@ -210,6 +220,13 @@ impl Commands {
         self.request(command, Request::Command)
     }
 
+    pub fn resize_viewport(&self, window: u64, columns: usize, rows: usize) -> Result<()> {
+        self.request(
+            format!("refresh-client -C @{window}:{columns}x{rows}"),
+            Request::Resize(columns, rows),
+        )
+    }
+
     fn request(&self, command: String, request: Request) -> Result<()> {
         self.0
             .send(Incoming::Request(command, request))
@@ -245,14 +262,28 @@ impl Commands {
 pub(super) struct Client(Commands);
 
 impl Client {
-    pub fn start(target: Target) -> (Self, async_channel::Receiver<Update>) {
-        Self::connect(SOCKET, target, None)
+    pub fn start(
+        socket: &str,
+        target: Target,
+        remote: Option<Transport>,
+    ) -> (Self, async_channel::Receiver<Update>) {
+        Self::connect_to(socket, target, None, remote)
     }
 
+    #[cfg(test)]
     fn connect(
         socket: &str,
         target: Target,
         shell: Option<&str>,
+    ) -> (Self, async_channel::Receiver<Update>) {
+        Self::connect_to(socket, target, shell, None)
+    }
+
+    fn connect_to(
+        socket: &str,
+        target: Target,
+        shell: Option<&str>,
+        remote: Option<Transport>,
     ) -> (Self, async_channel::Receiver<Update>) {
         let (tx, rx) = mpsc::channel();
         let (updates, output) = async_channel::bounded(256);
@@ -261,7 +292,7 @@ impl Client {
         let shell = shell.map(str::to_owned);
         thread::spawn(move || {
             let result = (|| -> Result<()> {
-                let mut child = spawn(&socket, target, shell.as_deref())?;
+                let mut child = spawn(&socket, target, shell.as_deref(), remote.as_ref())?;
                 let stdout = child.stdout.take().context("Missing tmux stdout")?;
                 let mut stdin = child.stdin.take().context("Missing tmux stdin")?;
                 let (credit, slots) = mpsc::sync_channel(128);
@@ -299,7 +330,7 @@ impl Client {
                 match result? {
                     Exit::Detached => (),
                     Exit::Closed(id) => {
-                        if list_sessions(&socket)?
+                        if list_sessions(&socket, remote.as_ref())?
                             .iter()
                             .any(|(session, _)| *session == id)
                         {
@@ -348,7 +379,12 @@ fn with_binary<T>(mut run: impl FnMut(&str) -> std::io::Result<T>) -> Result<T> 
     bail!("tmux was not found. Install tmux and reopen the workspace.")
 }
 
-fn spawn(socket: &str, mut target: Target, shell: Option<&str>) -> Result<Child> {
+fn spawn(
+    socket: &str,
+    mut target: Target,
+    shell: Option<&str>,
+    remote: Option<&Transport>,
+) -> Result<Child> {
     if let Target::Open(name) | Target::Create(name) = &mut target {
         validate_name(name)?;
         // new-session expands tmux formats even in argv.
@@ -360,25 +396,31 @@ fn spawn(socket: &str, mut target: Target, shell: Option<&str>) -> Result<Child>
             name.insert(name.len() - 1, '\\');
         }
     }
-    with_binary(|binary| {
-        let mut command = command(binary, socket);
-        command.arg("-C");
-        match &target {
-            Target::Open(name) => command.args(["new-session", "-A", "-s", name]),
-            Target::Create(name) => command.args(["new-session", "-s", name]),
-            Target::Attach(id) => command.args(["attach-session", "-t", &format!("${id}")]),
-            Target::Restore(name) => command.args(["attach-session", "-t", &format!("={name}")]),
-        };
-        if let Some(shell) = shell {
-            command.arg(shell);
-        }
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()
-    })
+    execute(
+        socket,
+        remote,
+        |command| {
+            command.arg("-C");
+            match &target {
+                Target::Open(name) => command.args(["new-session", "-A", "-s", name]),
+                Target::Create(name) => command.args(["new-session", "-s", name]),
+                Target::Attach(id) => command.args(["attach-session", "-t", &format!("${id}")]),
+                Target::Restore(name) => {
+                    command.args(["attach-session", "-t", &format!("={name}")])
+                }
+            };
+            if let Some(shell) = shell {
+                command.arg(shell);
+            }
+        },
+        |mut command| command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn(),
+    )
 }
 
 #[derive(Debug)]
 enum Request {
     Attach,
+    Resize(usize, usize),
     List,
     Screen(u64),
     Capture(u64, Screen),
@@ -406,6 +448,7 @@ fn drive(
     let mut known = HashSet::new();
     let mut capturing = HashSet::new();
     let mut attached = false;
+    let mut client_size_only = false;
     let mut session = None;
     let mut dirty = false;
     for message in rx {
@@ -434,6 +477,16 @@ fn drive(
                         let reason = String::from_utf8_lossy(&data.join(&b'\n')).into_owned();
                         match request {
                             Request::Attach => bail!("Cannot open tmux workspace: {reason}"),
+                            Request::Resize(columns, rows)
+                                if reason.trim() == "bad size argument" =>
+                            {
+                                // Older servers accept client dimensions but not @window:WxH.
+                                if !pending.iter().any(|r| matches!(r, Request::Resize(..))) {
+                                    client_size_only = true;
+                                    queued
+                                        .push_front((client_size(columns, rows), Request::Command));
+                                }
+                            }
                             Request::Screen(id) | Request::Capture(id, _) => {
                                 capturing.remove(&id);
                                 dirty = true;
@@ -472,7 +525,7 @@ fn drive(
                                     if !live.contains(&pane.id) && capturing.insert(pane.id) {
                                         queued.push_back((
                                             format!(
-                                                "display-message -p -t %{0} \"{SCREEN}\" ; capture-pane -p -e -C -L -t %{0}",
+                                                "display-message -p -t %{0} \"{SCREEN}\" ; capture-pane -p -e -C -t %{0}",
                                                 pane.id,
                                             ),
                                             Request::Screen(pane.id),
@@ -498,7 +551,7 @@ fn drive(
                                     String::from_utf8_lossy(&data.join(&b'\n')).into_owned(),
                                 ),
                             ),
-                            Request::Command | Request::Layout => (),
+                            Request::Command | Request::Resize(..) | Request::Layout => (),
                         }
                     }
                 } else if let Some(header) = line.strip_prefix(b"%begin ") {
@@ -560,11 +613,21 @@ fn drive(
             let Some((command, request)) = queued.pop_front() else {
                 break;
             };
+            let (command, request) = match request {
+                Request::Resize(columns, rows) if client_size_only => {
+                    (client_size(columns, rows), Request::Command)
+                }
+                _ => (command, request),
+            };
             writeln!(stdin, "{command}").context("Cannot send tmux command")?;
             pending.push_back(request);
         }
     }
     bail!("tmux control connection closed unexpectedly")
+}
+
+fn client_size(columns: usize, rows: usize) -> String {
+    format!("refresh-client -C {columns},{rows}")
 }
 
 fn publish(updates: &async_channel::Sender<Update>, update: Update) {
@@ -608,6 +671,96 @@ fn unescape(mut bytes: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn unnumbered_capture_preserves_rows_and_does_not_replay_the_prompt() {
+        let (tx, rx) = mpsc::channel();
+        for line in [
+            "%begin 1",
+            "%end 1",
+            "%begin 2",
+            "@0 1 %0 1 fc5d,80x8,0,0,0 80 8 2632 1|sh",
+            "%end 2",
+            r"%output %0 \033]0;pi@host:~\007[pi@host ~]$ ",
+            "%begin 3",
+            "13 2 0 1 0 0 0 0 1 0 0 0 0 0",
+            "%end 3",
+            "%begin 4",
+            "0 jobs",
+            "",
+            "[pi@host ~]$",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "%end 4",
+            "%output %0 pwd",
+        ] {
+            tx.send(Incoming::Line(line.as_bytes().to_vec())).unwrap();
+        }
+        tx.send(Incoming::Detach).unwrap();
+        let (updates, events) = async_channel::unbounded();
+        let mut input = Vec::new();
+        drive(rx, mpsc::sync_channel(1).0, &mut input, &updates).unwrap();
+        assert!(!String::from_utf8(input).unwrap().contains(" -L "));
+        let mut bytes = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Update::Output(0, data) = event {
+                bytes.extend(data);
+            }
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("\x1b[1;1H\x1b[0m0 jobs"));
+        assert!(text.contains("\x1b[3;1H\x1b[0m[pi@host ~]$"));
+        assert_eq!(text.matches("pi@host").count(), 1);
+        assert!(text.contains("\x1b[3;14H"));
+        assert!(text.ends_with("pwd"));
+    }
+
+    #[test]
+    fn rejected_window_size_retries_once_and_remembers_client_sizing() {
+        let (tx, rx) = mpsc::channel();
+        let commands = Commands(tx.clone());
+        let reply = |body: &[&str]| {
+            for line in body {
+                tx.send(Incoming::Line(line.as_bytes().to_vec())).unwrap();
+            }
+        };
+        reply(&["%begin 1", "%end 1", "%begin 2", "%end 2"]);
+        commands.resize_viewport(7, 90, 30).unwrap();
+        commands.resize_viewport(7, 100, 32).unwrap();
+        reply(&["%begin 3", "bad size argument", "%error 3"]);
+        reply(&["%begin 4", "bad size argument", "%error 4"]);
+        reply(&["%begin 5", "%end 5"]);
+        commands.resize_viewport(8, 120, 40).unwrap();
+        reply(&["%begin 6", "bad size argument", "%error 6"]);
+        tx.send(Incoming::Detach).unwrap();
+
+        let (updates, events) = async_channel::unbounded();
+        let mut input = Vec::new();
+        drive(rx, mpsc::sync_channel(1).0, &mut input, &updates).unwrap();
+        let input = String::from_utf8(input).unwrap();
+        assert_eq!(
+            input
+                .lines()
+                .filter(|line| line.starts_with("refresh-client"))
+                .collect::<Vec<_>>(),
+            [
+                "refresh-client -C @7:90x30",
+                "refresh-client -C @7:100x32",
+                "refresh-client -C 100,32",
+                "refresh-client -C 120,40"
+            ]
+        );
+        let errors: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                Update::Error(err) => Some(err),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, ["tmux command failed: bad size argument"]);
+    }
 
     #[test]
     fn only_first_spaced_separator_groups_a_window() {
@@ -693,20 +846,39 @@ mod tests {
     }
 
     #[test]
+    fn workspace_sockets_isolate_identical_session_and_pane_ids() {
+        if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
+            eprintln!("Skipping real control-mode test: tmux not installed");
+            return;
+        }
+        let a = Socket::new();
+        let b = Socket::new();
+        let (_first, left) = Client::start(&a.0, Target::Create("dev".into()), None);
+        let (_second, right) = Client::start(&b.0, Target::Create("dev".into()), None);
+        let left = layout_when(&left, |windows| windows.len() == 1);
+        let right = layout_when(&right, |windows| windows.len() == 1);
+        assert_eq!(left[0].panes[0].id, right[0].panes[0].id);
+        assert_ne!(left[0].panes[0].pid, right[0].panes[0].pid);
+        a.run(&["rename-session", "-t", "=dev", "renamed"]);
+        assert_eq!(list_sessions(&a.0, None).unwrap()[0].1, "renamed");
+        assert_eq!(list_sessions(&b.0, None).unwrap()[0].1, "dev");
+    }
+
+    #[test]
     fn named_sessions_are_isolated_and_reconnect_by_id_after_rename() {
         if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
             eprintln!("Skipping real control-mode test: tmux not installed");
             return;
         }
         let socket = Socket::new();
-        assert!(list_sessions(&socket.0).unwrap().is_empty());
+        assert!(list_sessions(&socket.0, None).unwrap().is_empty());
         let (_first, a) = Client::connect(&socket.0, Target::Open(DEFAULT_SESSION.into()), None);
         let original = layout_when(&a, |windows| windows.len() == 1);
         let name = "项目 #{pid};";
         let (second, b) = Client::connect(&socket.0, Target::Create(name.into()), None);
         let other = layout_when(&b, |windows| windows.len() == 1);
         assert_ne!(original[0].id, other[0].id);
-        let sessions = list_sessions(&socket.0).unwrap();
+        let sessions = list_sessions(&socket.0, None).unwrap();
         assert_eq!(sessions.len(), 2);
         let (id, _) = sessions.iter().find(|(_, n)| n == name).unwrap();
         let target = format!("${id}");
@@ -778,9 +950,7 @@ mod tests {
         assert!(!windows[1].title.automatic);
         let id = windows[1].id;
         let pane = windows[1].focused;
-        commands
-            .send(format!("refresh-client -C @{id}:100x32"))
-            .unwrap();
+        commands.resize_viewport(id, 100, 32).unwrap();
         layout_when(&updates, |windows| windows[1].layout.size == [100, 32]);
         commands
             .send(format!("split-window -h -t %{pane}"))
