@@ -157,20 +157,10 @@ impl Screen {
         if self.modes[0] {
             screen.extend_from_slice(b"\x1b[?1049h");
         }
+        // Without -J, capture-pane returns one line per physical row, including blanks.
         for (index, line) in lines.into_iter().enumerate() {
-            let (row, content) = line
-                .split_at_checked(
-                    line.iter()
-                        .position(|&byte| byte == b' ')
-                        .context("Missing capture line number")?,
-                )
-                .context("Invalid capture line")?;
-            ensure!(
-                std::str::from_utf8(row)?.parse::<usize>()? == index,
-                "Unexpected capture row"
-            );
             write!(screen, "\x1b[{};1H\x1b[0m", index + 1)?;
-            screen.extend(unescape(&content[1..])?);
+            screen.extend(unescape(&line)?);
         }
         let [x, y] = self.cursor;
         write!(screen, "\x1b[{};{}H", y + 1, x + 1)?;
@@ -228,6 +218,13 @@ pub(super) struct Commands(mpsc::Sender<Incoming>);
 impl Commands {
     pub fn send(&self, command: String) -> Result<()> {
         self.request(command, Request::Command)
+    }
+
+    pub fn resize_viewport(&self, window: u64, columns: usize, rows: usize) -> Result<()> {
+        self.request(
+            format!("refresh-client -C @{window}:{columns}x{rows}"),
+            Request::Resize(columns, rows),
+        )
     }
 
     fn request(&self, command: String, request: Request) -> Result<()> {
@@ -423,6 +420,7 @@ fn spawn(
 #[derive(Debug)]
 enum Request {
     Attach,
+    Resize(usize, usize),
     List,
     Screen(u64),
     Capture(u64, Screen),
@@ -450,6 +448,7 @@ fn drive(
     let mut known = HashSet::new();
     let mut capturing = HashSet::new();
     let mut attached = false;
+    let mut client_size_only = false;
     let mut session = None;
     let mut dirty = false;
     for message in rx {
@@ -478,6 +477,16 @@ fn drive(
                         let reason = String::from_utf8_lossy(&data.join(&b'\n')).into_owned();
                         match request {
                             Request::Attach => bail!("Cannot open tmux workspace: {reason}"),
+                            Request::Resize(columns, rows)
+                                if reason.trim() == "bad size argument" =>
+                            {
+                                // Older servers accept client dimensions but not @window:WxH.
+                                if !pending.iter().any(|r| matches!(r, Request::Resize(..))) {
+                                    client_size_only = true;
+                                    queued
+                                        .push_front((client_size(columns, rows), Request::Command));
+                                }
+                            }
                             Request::Screen(id) | Request::Capture(id, _) => {
                                 capturing.remove(&id);
                                 dirty = true;
@@ -516,7 +525,7 @@ fn drive(
                                     if !live.contains(&pane.id) && capturing.insert(pane.id) {
                                         queued.push_back((
                                             format!(
-                                                "display-message -p -t %{0} \"{SCREEN}\" ; capture-pane -p -e -C -L -t %{0}",
+                                                "display-message -p -t %{0} \"{SCREEN}\" ; capture-pane -p -e -C -t %{0}",
                                                 pane.id,
                                             ),
                                             Request::Screen(pane.id),
@@ -542,7 +551,7 @@ fn drive(
                                     String::from_utf8_lossy(&data.join(&b'\n')).into_owned(),
                                 ),
                             ),
-                            Request::Command | Request::Layout => (),
+                            Request::Command | Request::Resize(..) | Request::Layout => (),
                         }
                     }
                 } else if let Some(header) = line.strip_prefix(b"%begin ") {
@@ -604,11 +613,21 @@ fn drive(
             let Some((command, request)) = queued.pop_front() else {
                 break;
             };
+            let (command, request) = match request {
+                Request::Resize(columns, rows) if client_size_only => {
+                    (client_size(columns, rows), Request::Command)
+                }
+                _ => (command, request),
+            };
             writeln!(stdin, "{command}").context("Cannot send tmux command")?;
             pending.push_back(request);
         }
     }
     bail!("tmux control connection closed unexpectedly")
+}
+
+fn client_size(columns: usize, rows: usize) -> String {
+    format!("refresh-client -C {columns},{rows}")
 }
 
 fn publish(updates: &async_channel::Sender<Update>, update: Update) {
@@ -652,6 +671,96 @@ fn unescape(mut bytes: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn unnumbered_capture_preserves_rows_and_does_not_replay_the_prompt() {
+        let (tx, rx) = mpsc::channel();
+        for line in [
+            "%begin 1",
+            "%end 1",
+            "%begin 2",
+            "@0 1 %0 1 fc5d,80x8,0,0,0 80 8 2632 1|sh",
+            "%end 2",
+            r"%output %0 \033]0;pi@host:~\007[pi@host ~]$ ",
+            "%begin 3",
+            "13 2 0 1 0 0 0 0 1 0 0 0 0 0",
+            "%end 3",
+            "%begin 4",
+            "0 jobs",
+            "",
+            "[pi@host ~]$",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "%end 4",
+            "%output %0 pwd",
+        ] {
+            tx.send(Incoming::Line(line.as_bytes().to_vec())).unwrap();
+        }
+        tx.send(Incoming::Detach).unwrap();
+        let (updates, events) = async_channel::unbounded();
+        let mut input = Vec::new();
+        drive(rx, mpsc::sync_channel(1).0, &mut input, &updates).unwrap();
+        assert!(!String::from_utf8(input).unwrap().contains(" -L "));
+        let mut bytes = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Update::Output(0, data) = event {
+                bytes.extend(data);
+            }
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("\x1b[1;1H\x1b[0m0 jobs"));
+        assert!(text.contains("\x1b[3;1H\x1b[0m[pi@host ~]$"));
+        assert_eq!(text.matches("pi@host").count(), 1);
+        assert!(text.contains("\x1b[3;14H"));
+        assert!(text.ends_with("pwd"));
+    }
+
+    #[test]
+    fn rejected_window_size_retries_once_and_remembers_client_sizing() {
+        let (tx, rx) = mpsc::channel();
+        let commands = Commands(tx.clone());
+        let reply = |body: &[&str]| {
+            for line in body {
+                tx.send(Incoming::Line(line.as_bytes().to_vec())).unwrap();
+            }
+        };
+        reply(&["%begin 1", "%end 1", "%begin 2", "%end 2"]);
+        commands.resize_viewport(7, 90, 30).unwrap();
+        commands.resize_viewport(7, 100, 32).unwrap();
+        reply(&["%begin 3", "bad size argument", "%error 3"]);
+        reply(&["%begin 4", "bad size argument", "%error 4"]);
+        reply(&["%begin 5", "%end 5"]);
+        commands.resize_viewport(8, 120, 40).unwrap();
+        reply(&["%begin 6", "bad size argument", "%error 6"]);
+        tx.send(Incoming::Detach).unwrap();
+
+        let (updates, events) = async_channel::unbounded();
+        let mut input = Vec::new();
+        drive(rx, mpsc::sync_channel(1).0, &mut input, &updates).unwrap();
+        let input = String::from_utf8(input).unwrap();
+        assert_eq!(
+            input
+                .lines()
+                .filter(|line| line.starts_with("refresh-client"))
+                .collect::<Vec<_>>(),
+            [
+                "refresh-client -C @7:90x30",
+                "refresh-client -C @7:100x32",
+                "refresh-client -C 100,32",
+                "refresh-client -C 120,40"
+            ]
+        );
+        let errors: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                Update::Error(err) => Some(err),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, ["tmux command failed: bad size argument"]);
+    }
 
     #[test]
     fn only_first_spaced_separator_groups_a_window() {
@@ -841,9 +950,7 @@ mod tests {
         assert!(!windows[1].title.automatic);
         let id = windows[1].id;
         let pane = windows[1].focused;
-        commands
-            .send(format!("refresh-client -C @{id}:100x32"))
-            .unwrap();
+        commands.resize_viewport(id, 100, 32).unwrap();
         layout_when(&updates, |windows| windows[1].layout.size == [100, 32]);
         commands
             .send(format!("split-window -h -t %{pane}"))

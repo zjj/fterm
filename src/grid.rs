@@ -185,10 +185,7 @@ impl Element for TmuxViewport {
             && rows > 0
             && self.last_size.replace(Some((self.window, [columns, rows])))
                 != Some((self.window, [columns, rows]))
-            && let Err(err) = self.commands.send(format!(
-                "refresh-client -C @{}:{columns}x{rows}",
-                self.window
-            ))
+            && let Err(err) = self.commands.resize_viewport(self.window, columns, rows)
         {
             eprintln!("Cannot resize tmux workspace: {err}");
         }

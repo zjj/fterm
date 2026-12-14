@@ -30,11 +30,11 @@ Switching keeps background terminals running. Each workspace has its own tmux so
 
 Creating or opening a remote workspace connects through system OpenSSH. It uses your SSH config, keys and agent. When input is needed, OpenSSH opens an authentication dialog. macOS includes a fallback dialog; on Linux install an SSH askpass helper and configure `SSH_ASKPASS` if necessary. Passwords and passphrases are not saved by fterm. Cancel and click the folder to retry.
 
-Within a window, terminals, splits and tmux share the workspace connection. Remote tmux requires tmux 3.8 on the remote command path. Ordinary shells are not restored. Restarting fterm never connects over SSH until you open a remote workspace, even when a tmux session was active.
+Within a window, terminals, splits and tmux share the workspace connection. Remote tmux must be on the remote command path. Ordinary shells are not restored. Restarting fterm never connects over SSH until you open a remote workspace, even when a tmux session was active.
 
 ## tmux mode (experimental)
 
-Install tmux 3.8, then click an existing session in its workspace to attach. Use the workspace `+` to create a session or the active session’s `+` to create a tmux window. The tmux 3.4 package shipped with Ubuntu 24.04 lacks `capture-pane -L`, which this mode requires.
+Install tmux (3.8 recommended), then click an existing session in its workspace to attach. Use the workspace `+` to create a session or the active session’s `+` to create a tmux window. Restoring a pane does not require `capture-pane -L`.
 
 | tmux | In fterm |
 | --- | --- |

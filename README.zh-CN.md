@@ -30,11 +30,11 @@ fterm 是一款面向 macOS 和 Linux（原生 Wayland）的终端，使用 Warp
 
 创建或打开远程工作区时，系统 OpenSSH 使用已有 SSH 配置、密钥和 Agent，需交互时才弹出认证框。macOS 提供内置备用对话框；Linux 请安装 SSH askpass 助手，必要时设置 `SSH_ASKPASS`。fterm 不保存密码或密钥口令。取消后可点击文件夹重试。
 
-同一窗口内，一个工作区的终端、分屏和 tmux 共用 SSH 连接。远端需能在非交互命令环境中运行 tmux 3.8。普通 Shell 不跨重启恢复。即使退出时正在使用远程 tmux，重启 fterm 也不会主动连接 SSH，直到你打开远程工作区。
+同一窗口内，一个工作区的终端、分屏和 tmux 共用 SSH 连接。远端需能在非交互命令环境中运行 tmux。普通 Shell 不跨重启恢复。即使退出时正在使用远程 tmux，重启 fterm 也不会主动连接 SSH，直到你打开远程工作区。
 
 ## tmux 模式（实验性）
 
-安装 tmux 3.8 后，在工作区中点击已有会话即可连接。工作区的 `+` 用于新建会话，当前会话右侧的 `+` 用于新建 tmux window。Ubuntu 24.04 自带的 tmux 3.4 缺少此模式依赖的 `capture-pane -L`。
+安装 tmux（推荐 3.8）后，在工作区中点击已有会话即可连接。工作区的 `+` 用于新建会话，当前会话右侧的 `+` 用于新建 tmux window。窗格恢复不依赖 `capture-pane -L`。
 
 | tmux | fterm 中的对应项 |
 | --- | --- |
