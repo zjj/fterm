@@ -136,6 +136,7 @@ struct Pane {
     branch: Option<String>,
     branch_check: Option<std::time::Instant>,
     mouse: MouseStateHandle,
+    pointer: MouseStateHandle,
 }
 
 impl Pane {
@@ -647,6 +648,7 @@ impl Workspace {
                             branch: None,
                             branch_check: None,
                             mouse: Default::default(),
+                            pointer: Default::default(),
                         }
                     }
                 })
@@ -897,6 +899,7 @@ impl Workspace {
             branch: None,
             branch_check: None,
             mouse: Default::default(),
+            pointer: Default::default(),
         })
     }
     fn add(&mut self, shell: Option<tty::Shell>) {
