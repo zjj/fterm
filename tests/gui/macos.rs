@@ -192,6 +192,15 @@ pub fn run() -> anyhow::Result<()> {
             let selected: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
             assert_eq!(selected["font_family"],"Monaco");
             assert_eq!(selected["font_size"],14);
+            app.update(|ctx|choose(ctx,id,"line_spacing_looser"));
+            wait().await;
+            let spaced: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+            assert_eq!(spaced["line_spacing"],1);
+            assert_eq!(spaced["font_size"],14);
+            app.update(|ctx|choose(ctx,id,"line_spacing_tighter"));
+            wait().await;
+            let tightened: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+            assert_eq!(tightened["line_spacing"],0);
             app.update(|ctx|choose(ctx,id,"reset_settings"));
             wait().await;
             app.update(|ctx|choose(ctx,id,"settings_done"));

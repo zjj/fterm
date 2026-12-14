@@ -336,6 +336,7 @@ fn open_window(
             |workspace: &mut Workspace, _, prefs, ctx| {
                 if workspace.prefs.font_size != prefs.font_size
                     || workspace.prefs.font_family != prefs.font_family
+                    || workspace.prefs.line_spacing != prefs.line_spacing
                 {
                     let tabs = if workspace.source == 0 {
                         Some(&mut workspace.tabs)
