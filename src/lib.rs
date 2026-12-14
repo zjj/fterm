@@ -42,6 +42,7 @@ use warpui::{
     keymap::Keystroke,
     platform::{self, TerminationMode, WindowBounds},
 };
+use workspace::{LocalWorkspace, WorkspaceId};
 
 pub struct Assets;
 
@@ -54,6 +55,9 @@ impl AssetProvider for Assets {
     fn get(&self, path: &str) -> anyhow::Result<Cow<'_, [u8]>> {
         if path == about::ICON_PATH {
             return Ok(Cow::Borrowed(about::ICON_BYTES));
+        }
+        if path == "tmux.svg" {
+            return Ok(Cow::Borrowed(include_bytes!("../assets/tmux.svg")));
         }
         macro_rules! icons {
             ($($name:literal),*)=>{match path {
@@ -85,8 +89,10 @@ enum Target {
 
 #[derive(Clone, Debug)]
 enum Action {
-    SelectLocal,
-    OpenTmux(tmux::Target),
+    ToggleWorkspace(WorkspaceId),
+    SelectWorkspace(WorkspaceId),
+    LocalAction(WorkspaceId, Box<Action>),
+    OpenTmux(WorkspaceId, u64),
     SubmitName,
     ConfirmClose,
     Settings,
@@ -219,12 +225,33 @@ struct Group {
     menu_mouse: MouseStateHandle,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Source {
+    workspace: WorkspaceId,
+    connection: u64,
+}
+
+impl Source {
+    fn local(workspace: WorkspaceId) -> Self {
+        Self {
+            workspace,
+            connection: 0,
+        }
+    }
+}
+
+struct LocalRuntime {
+    selected: Source,
+    tx: async_channel::Sender<(u64, Event)>,
+}
+
 struct Workspace {
     persistent: bool,
     tmux: Option<TmuxWorkspace>,
-    source: u64,
+    source: Option<Source>,
     next_source: u64,
-    parked: HashMap<u64, TerminalView>,
+    parked: HashMap<Source, TerminalView>,
+    workspaces: HashMap<WorkspaceId, LocalRuntime>,
     tmux_prefix: bool,
     find: Option<terminal::Find>,
     prefs: Preferences,
@@ -235,7 +262,6 @@ struct Workspace {
     groups: Vec<Group>,
     next: u64,
     active: u64,
-    tx: async_channel::Sender<(u64, Event)>,
     panel: Panel,
     grid_pressed: Option<u64>,
     resizing: Option<warpui::EntityId>,
@@ -276,7 +302,13 @@ struct TerminalView {
 }
 
 pub fn open(ctx: &mut AppContext, shell: Option<tty::Shell>, hold: bool) {
-    open_window(ctx, shell, hold, false, None);
+    ensure_settings(ctx);
+    let catalog = if shell.is_some() {
+        Ok(vec![LocalWorkspace::command()])
+    } else {
+        workspace::catalog(ctx, false)
+    };
+    open_window(ctx, shell, hold, false, None, catalog);
 }
 
 pub use workspace::{reopen, save as save_workspace};
@@ -292,7 +324,8 @@ fn open_window(
     shell: Option<tty::Shell>,
     hold: bool,
     hidden: bool,
-    target: Option<tmux::Target>,
+    target: Option<(WorkspaceId, tmux::Target)>,
+    catalog: anyhow::Result<Vec<LocalWorkspace>>,
 ) -> warpui::WindowId {
     ensure_settings(ctx);
     let store = Store::as_ref(ctx);
@@ -307,7 +340,6 @@ fn open_window(
         ..Default::default()
     };
     ctx.add_window(options, move |ctx| {
-        let (tx, rx) = async_channel::unbounded();
         let (errors, render_errors) = async_channel::bounded(1);
         ctx.spawn_stream_local(
             render_errors,
@@ -339,12 +371,18 @@ fn open_window(
                     || workspace.prefs.line_spacing != prefs.line_spacing
                     || workspace.prefs.character_spacing != prefs.character_spacing
                 {
-                    let tabs = if workspace.source == 0 {
-                        Some(&mut workspace.tabs)
-                    } else {
-                        workspace.parked.get_mut(&0).map(|view| &mut view.tabs)
-                    };
-                    for pane in tabs.into_iter().flatten().flat_map(|tab| &mut tab.panes) {
+                    let tabs = workspace
+                        .tabs
+                        .iter_mut()
+                        .filter(|_| workspace.tmux.is_none())
+                        .chain(
+                            workspace
+                                .parked
+                                .values_mut()
+                                .filter(|v| v.tmux.is_none())
+                                .flat_map(|v| &mut v.tabs),
+                        );
+                    for pane in tabs.flat_map(|tab| &mut tab.panes) {
                         pane.zoom = None;
                         pane.zoom_remainder = 0.;
                     }
@@ -358,9 +396,10 @@ fn open_window(
         let mut workspace = Workspace {
             persistent: shell.is_none(),
             tmux: None,
-            source: 0,
+            source: None,
             next_source: 1,
             parked: HashMap::new(),
+            workspaces: HashMap::new(),
             find: None,
             colors: prefs.theme.colors(),
             prefs,
@@ -371,7 +410,6 @@ fn open_window(
             active: 0,
             tmux_prefix: false,
             next: 1,
-            tx,
             panel: Panel::default(),
             grid_pressed: None,
             resizing: None,
@@ -387,27 +425,64 @@ fn open_window(
             hold,
         };
         workspace.panel.hidden = hidden;
-        if let Some(target) = target {
-            workspace.switch_tmux(target, ctx);
-        } else {
-            workspace.add(shell);
+        match catalog {
+            Ok(items) => {
+                let initial = target
+                    .as_ref()
+                    .map(|(id, _)| *id)
+                    .or_else(|| items.first().map(|w| w.id));
+                workspace.panel.init_tree(items);
+                if let Some(id) = initial {
+                    workspace.select_workspace(id, ctx);
+                    if let Some((_, target)) = target {
+                        workspace.switch_tmux(target, ctx);
+                    } else {
+                        workspace.add(shell);
+                    }
+                }
+            }
+            Err(err) => {
+                workspace.settings_warning = Some(format!("Cannot load workspaces: {err}"));
+            }
         }
-        ctx.spawn_stream_local(
-            rx,
-            |view: &mut Workspace, (id, event), ctx| {
-                view.in_source(0, |view, foreground| {
-                    view.on_event(id, event, ctx, foreground)
-                })
-            },
-            |_, _| {},
-        );
         ctx.focus_self();
         workspace
     })
     .0
 }
 
+fn event_sender(
+    source: Source,
+    ctx: &mut ViewContext<Workspace>,
+) -> async_channel::Sender<(u64, Event)> {
+    let (tx, events) = async_channel::unbounded();
+    ctx.spawn_stream_local(
+        events,
+        move |view: &mut Workspace, (id, event), ctx| {
+            view.in_source(source, |view, foreground| {
+                view.on_event(id, event, ctx, foreground)
+            })
+        },
+        |_, _| {},
+    );
+    tx
+}
+
+impl LocalRuntime {
+    fn new(id: WorkspaceId, ctx: &mut ViewContext<Workspace>) -> Self {
+        let selected = Source::local(id);
+        Self {
+            selected,
+            tx: event_sender(selected, ctx),
+        }
+    }
+}
+
 impl Workspace {
+    fn workspace_id(&self) -> Option<WorkspaceId> {
+        self.source.map(|source| source.workspace)
+    }
+
     fn swap_terminal(&mut self, state: &mut TerminalView) {
         std::mem::swap(&mut self.tmux, &mut state.tmux);
         std::mem::swap(&mut self.tabs, &mut state.tabs);
@@ -416,8 +491,8 @@ impl Workspace {
         std::mem::swap(&mut self.error, &mut state.error);
     }
 
-    fn in_source(&mut self, source: u64, update: impl FnOnce(&mut Self, bool)) {
-        if self.source == source {
+    fn in_source(&mut self, source: Source, update: impl FnOnce(&mut Self, bool)) {
+        if self.source == Some(source) {
             update(self, true);
         } else if let Some(mut state) = self.parked.remove(&source) {
             // Pane IDs can overlap across sources; apply events to their original terminal set.
@@ -428,10 +503,13 @@ impl Workspace {
         }
     }
 
-    fn switch_terminal(&mut self, source: u64, mut state: TerminalView) {
+    fn switch_terminal(&mut self, source: Source, mut state: TerminalView) {
         self.swap_terminal(&mut state);
-        self.parked.insert(self.source, state);
-        self.source = source;
+        if let Some(previous) = self.source.replace(source) {
+            self.parked.insert(previous, state);
+        }
+        self.workspaces.get_mut(&source.workspace).unwrap().selected = source;
+        self.tmux_prefix = false;
         self.find = None;
         self.grid_pressed = None;
         self.resizing = None;
@@ -442,19 +520,38 @@ impl Workspace {
         self.marked.clear();
     }
 
+    fn select_workspace(&mut self, target: WorkspaceId, ctx: &mut ViewContext<Self>) {
+        self.panel.cancel();
+        self.expand_workspace(target, ctx);
+        if self.workspace_id() == Some(target) {
+            return;
+        }
+        let source = self
+            .workspaces
+            .entry(target)
+            .or_insert_with(|| LocalRuntime::new(target, ctx))
+            .selected;
+        let view = self.parked.remove(&source).unwrap_or_default();
+        self.switch_terminal(source, view);
+    }
+
     fn switch_local(&mut self) {
         self.panel.cancel();
-        if self.source != 0 {
-            let local = self.parked.remove(&0).unwrap_or_default();
-            self.switch_terminal(0, local);
-            if self.tabs.is_empty() {
-                self.add(None);
-            }
+        if self.tmux.is_some()
+            && let Some(id) = self.workspace_id()
+        {
+            let source = Source::local(id);
+            let local = self.parked.remove(&source).unwrap_or_default();
+            self.switch_terminal(source, local);
         }
     }
 
     fn switch_tmux(&mut self, target: tmux::Target, ctx: &mut ViewContext<Self>) {
         self.panel.cancel();
+        let Some(workspace) = self.workspace_id() else {
+            self.panel.menu = Some(Menu::NewWorkspace);
+            return;
+        };
         if let tmux::Target::Attach(id) = target {
             if self
                 .tmux
@@ -463,11 +560,12 @@ impl Workspace {
             {
                 return;
             }
-            if let Some((&source, _)) = self.parked.iter().find(|(_, state)| {
-                state
-                    .tmux
-                    .as_ref()
-                    .is_some_and(|tmux| tmux.session == Some(id))
+            if let Some((&source, _)) = self.parked.iter().find(|(source, state)| {
+                source.workspace == workspace
+                    && state
+                        .tmux
+                        .as_ref()
+                        .is_some_and(|tmux| tmux.session == Some(id))
             }) {
                 let state = self.parked.remove(&source).expect("parked terminal exists");
                 self.switch_terminal(source, state);
@@ -480,9 +578,12 @@ impl Workspace {
             }
             tmux::Target::Attach(_) => "Connecting…".into(),
         };
-        let (client, updates) = tmux::Client::start(target);
-        let (tx, events) = async_channel::unbounded();
-        let source = self.next_source;
+        let (client, updates) = tmux::Client::start(&workspace.socket(), target);
+        let source = Source {
+            workspace,
+            connection: self.next_source,
+        };
+        let tx = event_sender(source, ctx);
         self.next_source += 1;
         self.switch_terminal(
             source,
@@ -503,23 +604,15 @@ impl Workspace {
             move |view: &mut Workspace, update, ctx| view.on_tmux(source, update, ctx),
             |_, _| {},
         );
-        ctx.spawn_stream_local(
-            events,
-            move |view: &mut Workspace, (id, event), ctx| {
-                view.in_source(source, |view, foreground| {
-                    view.on_event(id, event, ctx, foreground)
-                })
-            },
-            |_, _| {},
-        );
     }
 
-    fn local_tabs(&self) -> &[Tab] {
-        if self.source == 0 {
-            &self.tabs
-        } else {
-            self.parked.get(&0).map_or(&[], |local| &local.tabs)
-        }
+    fn local_tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.tabs.iter().filter(|_| self.tmux.is_none()).chain(
+            self.parked
+                .values()
+                .filter(|v| v.tmux.is_none())
+                .flat_map(|v| &v.tabs),
+        )
     }
 
     fn confirmed_tmux_name(&self) -> Option<&str> {
@@ -541,20 +634,38 @@ impl Workspace {
         }
     }
 
-    fn on_tmux(&mut self, source: u64, update: tmux::Update, ctx: &mut ViewContext<Self>) {
+    fn on_tmux(&mut self, source: Source, update: tmux::Update, ctx: &mut ViewContext<Self>) {
         if matches!(update, tmux::Update::Ended | tmux::Update::Disconnected(_)) {
-            if self.source == source {
+            if self.source == Some(source) {
                 self.switch_local();
                 if let tmux::Update::Disconnected(error) = update {
                     self.error = Some(error);
                 }
                 ctx.notify();
-            } else if let tmux::Update::Disconnected(error) = update {
-                self.error = Some(error);
-                ctx.notify();
+            } else {
+                let runtime = self.workspaces.get_mut(&source.workspace).unwrap();
+                if runtime.selected == source {
+                    runtime.selected = Source::local(source.workspace);
+                }
+                if let tmux::Update::Disconnected(error) = update {
+                    let selected = runtime.selected;
+                    self.in_source(selected, |view, foreground| {
+                        view.error = Some(error);
+                        if foreground {
+                            ctx.notify();
+                        }
+                    });
+                }
             }
             self.parked.remove(&source);
+            self.refresh_sessions(source.workspace, ctx);
+            ctx.notify();
             return;
+        }
+        if let tmux::Update::Session(id, name) = &update {
+            self.panel.record_session(source.workspace, *id, name);
+            self.refresh_sessions(source.workspace, ctx);
+            ctx.notify();
         }
         self.in_source(source, |view, foreground| {
             view.update_tmux(update, ctx, foreground)
@@ -703,7 +814,10 @@ impl Workspace {
         if let Some(id) = active
             && (self.active != id || self.current_pane().map(|pane| pane.id) != previous)
         {
-            if foreground && !self.panel.selecting_session() && !self.panel.naming() {
+            if foreground
+                && !self.panel.naming()
+                && !matches!(self.panel.menu, Some(Menu::Workspace(..)))
+            {
                 self.select(id);
             } else {
                 self.active = id;
@@ -838,6 +952,9 @@ impl Workspace {
         if self.index(id).is_some()
             && (self.tmux.is_none() || self.tmux_command(format!("select-window -t @{id}")))
         {
+            if let Some(workspace) = self.workspace_id() {
+                self.panel.reveal_workspace(workspace);
+            }
             self.select(id);
         }
     }
@@ -881,7 +998,8 @@ impl Workspace {
             self.settings_warning =
                 Some(format!("{err}. Using system shell. Open Settings to fix."));
         }
-        let session = match Session::start(id, self.tx.clone(), size, options) {
+        let tx = self.workspaces[&self.workspace_id()?].tx.clone();
+        let session = match Session::start(id, tx, size, options) {
             Ok(session) => Rc::new(session),
             Err(err) => {
                 self.error = Some(format!("Cannot open local shell: {err}"));
@@ -909,6 +1027,11 @@ impl Workspace {
     }
 
     fn add_tab(&mut self, shell: Option<tty::Shell>, name: Option<&str>) {
+        let Some(workspace) = self.workspace_id() else {
+            self.panel.new_workspace();
+            return;
+        };
+        self.panel.reveal_workspace(workspace);
         if self.tmux.is_some() {
             if let Some(tab) = self.current() {
                 let mut command =
@@ -1020,9 +1143,11 @@ impl Workspace {
         }
         self.panel.cancel();
         if self.tabs.is_empty() {
-            if let Some(source) = self.parked.keys().copied().filter(|id| *id != 0).min() {
-                let state = self.parked.remove(&source).expect("parked terminal exists");
-                self.switch_terminal(source, state);
+            if self.persistent {
+                self.active = 0;
+                self.grid_pressed = None;
+                self.marked.clear();
+                self.resizing = None;
             } else if ctx.window_ids().count() == 1 {
                 ctx.terminate_app(TerminationMode::Cancellable, None);
             } else {
@@ -1112,7 +1237,7 @@ impl Workspace {
             Event::Exit => self.close_pane(id, ctx, foreground),
             _ => return,
         }
-        if foreground {
+        if foreground || self.tmux.is_none() {
             ctx.notify();
         }
     }
@@ -1321,7 +1446,7 @@ impl Workspace {
                 "backspace" => {
                     delete_grapheme(self.panel.input().unwrap());
                 }
-                "enter" | "numpadenter" => self.commit(),
+                "enter" | "numpadenter" => self.commit(ctx),
                 _ => (),
             }
         } else if let Some(t) = self.current_pane()
@@ -1385,6 +1510,8 @@ impl View for Workspace {
                 root
             };
             right.add_child(Expanded::new(1., root).finish());
+        } else if self.tmux.is_none() && self.persistent {
+            right.add_child(self.empty_workspace());
         }
         row.add_child(
             Expanded::new(
@@ -1419,7 +1546,12 @@ impl View for Workspace {
                 DispatchEventResult::PropagateToParent
             })
             .finish();
-        self.with_menu(content)
+        let content = self.with_menu(content);
+        if self.current().is_none() {
+            grid::EmptyWorkspace(content).finish()
+        } else {
+            content
+        }
     }
 }
 
@@ -1433,20 +1565,33 @@ impl TypedActionView for Workspace {
             self.tmux_prefix = false;
         }
         match *action {
-            Action::Menu(Menu::Sessions) => {
+            Action::ToggleWorkspace(id) => self.toggle_workspace(id, ctx),
+            Action::SelectWorkspace(id) => self.select_workspace(id, ctx),
+            Action::LocalAction(id, ref action) => {
+                self.select_workspace(id, ctx);
+                self.switch_local();
+                self.handle_action(action, ctx);
+                return;
+            }
+            Action::Menu(menu @ Menu::Workspace(id, _)) => {
                 self.find = None;
                 self.marked.clear();
-                self.show_sessions(ctx);
+                self.panel.cancel();
+                self.panel.menu = Some(menu);
+                self.refresh_sessions(id, ctx);
             }
-            Action::Menu(menu @ (Menu::NewTmux | Menu::NameTab(_))) => {
+            Action::Menu(menu @ (Menu::NewTmux(_) | Menu::NewWorkspace | Menu::NameTab(_))) => {
+                self.panel.cancel();
+                self.find = None;
+                self.marked.clear();
                 self.panel.name_input.clear();
                 self.panel.session_error = None;
                 self.panel.menu = Some(menu);
             }
             Action::SubmitName => self.submit_name(ctx),
-            Action::SelectLocal => self.switch_local(),
-            Action::OpenTmux(ref target) => {
-                self.switch_tmux(target.clone(), ctx);
+            Action::OpenTmux(workspace, session) => {
+                self.select_workspace(workspace, ctx);
+                self.switch_tmux(tmux::Target::Attach(session), ctx);
             }
             Action::Settings => {
                 self.find = None;
@@ -1792,7 +1937,16 @@ pub fn run() -> anyhow::Result<()> {
             Store::handle(ctx).update(ctx, |store, _| store.borderless = true);
         }
         if let Some(name) = tmux_name {
-            open_window(ctx, None, false, false, Some(tmux::Target::Open(name)));
+            ensure_settings(ctx);
+            let catalog = workspace::catalog(ctx, true);
+            open_window(
+                ctx,
+                None,
+                false,
+                false,
+                Some((WorkspaceId::LEGACY_TMUX, tmux::Target::Open(name))),
+                catalog,
+            );
         } else if shell.is_some() {
             open(ctx, shell, hold);
         } else {

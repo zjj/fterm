@@ -51,6 +51,11 @@ fn right(ctx: &mut warpui::AppContext, id: warpui::WindowId, x: f32, y: f32, shi
     ));
 }
 
+fn tab_menu(ctx: &mut warpui::AppContext, id: warpui::WindowId, tab: &str) {
+    let pos = ctx.element_position_by_id_at_last_frame(id, tab).unwrap().center();
+    right(ctx, id, pos.x(), pos.y(), false);
+}
+
 fn drag(
     ctx: &mut warpui::AppContext,
     id: warpui::WindowId,
@@ -290,8 +295,10 @@ pub fn run() -> anyhow::Result<()> {
                 ctx.simulate_window_event(key("escape"),id,ctx.presenter(id).unwrap());
             });
             wait().await;
+            app.update(|ctx|tab_menu(ctx,id,"tab_1"));
+            wait().await;
             app.update(|ctx|{
-                choose(ctx,id,"sidebar_group");
+                choose(ctx,id,"tab_menu_New group");
                 for event in [Event::TypedCharacters{chars:"Local".into()},key("enter")] {
                     assert!(ctx.simulate_window_event(event,id,ctx.presenter(id).unwrap()));
                 }
@@ -300,7 +307,7 @@ pub fn run() -> anyhow::Result<()> {
             app.update(|ctx|{
                 let member=ctx.element_position_by_id_at_last_frame(id,"tab_1").unwrap();
                 assert!(member.origin().x()>=20.,"expected grouped tab: {member:?}");
-                click(ctx,id,30.,member.origin().y()-18.);
+                click(ctx,id,member.center().x(),member.origin().y()-18.);
             });
             wait().await;
             app.update(|ctx|{
@@ -365,8 +372,44 @@ pub fn run() -> anyhow::Result<()> {
                 assert!(ctx.element_position_by_id_at_last_frame(id,"tab_1").is_none());
                 assert!(ctx.element_position_by_id_at_last_frame(id,"tab_2").is_some());
                 assert!(ctx.simulate_window_event(key("cmd-n"),id,ctx.presenter(id).unwrap()));
-                choose(ctx,id,"sidebar_add");
+                assert!(ctx.simulate_window_event(key("cmd-t"),id,ctx.presenter(id).unwrap()));
             });
+            wait().await;
+            let fresh = app.update(|ctx| ctx.window_ids().find(|w| *w != id).unwrap());
+            app.update(|ctx| {
+                assert!(ctx.element_position_by_id_at_last_frame(fresh, "pane_1").is_none());
+                assert!(ctx.element_position_by_id_at_last_frame(fresh, "workspace_fterm").is_none());
+                ctx.simulate_window_event(key("cmd-t"), fresh, ctx.presenter(fresh).unwrap());
+            });
+            wait().await;
+            app.update(|ctx| {
+                assert!(ctx.element_position_by_id_at_last_frame(fresh, "popup").is_some());
+                assert!(ctx.element_position_by_id_at_last_frame(fresh, "pane_1").is_none());
+                ctx.simulate_window_event(key("escape"), fresh, ctx.presenter(fresh).unwrap());
+            });
+            wait().await;
+            assert!(!settings_path.with_file_name("workspace.json").exists());
+            app.update(|ctx| choose(ctx, fresh, "new_workspace"));
+            wait().await;
+            app.update(|ctx| {
+                for event in [Event::TypedCharacters { chars: "Local".into() }, key("enter")] {
+                    ctx.simulate_window_event(event, fresh, ctx.presenter(fresh).unwrap());
+                }
+            });
+            wait().await;
+            let catalog = || serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(settings_path.with_file_name("workspace.json")).unwrap(),
+            ).unwrap();
+            let first = catalog()["workspaces"][0]["id"].as_u64().unwrap();
+            let first_socket = format!("fterm-ws-{first:016x}");
+            let first_row = format!("workspace_{first_socket}");
+            let first_add = format!("add_{first_socket}");
+            app.update(|ctx| {
+                assert!(ctx.element_position_by_id_at_last_frame(fresh, "pane_1").is_none());
+                choose(ctx, fresh, &first_add);
+            });
+            wait().await;
+            app.update(|ctx| choose(ctx, fresh, "new_terminal"));
             wait().await;
             app.update(|ctx|{
                 assert_eq!(ctx.window_ids().count(),2);
@@ -671,8 +714,10 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             app.update(|ctx|drag(ctx,normal,vec2f(644.,300.),vec2f(574.,300.)));
             wait().await;
+            app.update(|ctx|tab_menu(ctx,normal,"tab_1"));
+            wait().await;
             app.update(|ctx|{
-                choose(ctx,normal,"sidebar_group");
+                choose(ctx,normal,"tab_menu_New group");
                 for e in [Event::TypedCharacters{chars:"Saved group".into()},key("enter")] {
                     ctx.simulate_window_event(e,normal,ctx.presenter(normal).unwrap());
                 }
@@ -680,7 +725,7 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             let restored=app.update(|ctx|{
                 fterm::save_workspace(ctx).unwrap();
-                assert!(!settings_path.with_file_name("workspace.json").exists());
+                assert_eq!(catalog()["workspaces"].as_array().unwrap().len(), 1);
                 let old=ctx.window_ids().collect::<Vec<_>>();
                 fterm::reopen(ctx,false);
                 ctx.window_ids().find(|w|!old.contains(w)).unwrap()
@@ -689,14 +734,16 @@ pub fn run() -> anyhow::Result<()> {
             app.update(|ctx|{
                 assert!(ctx.element_position_by_id_at_last_frame(restored,"pane_1").is_some());
                 assert!(ctx.element_position_by_id_at_last_frame(restored,"pane_2").is_none());
-                assert!(ctx.element_position_by_id_at_last_frame(restored,"tab_1").unwrap().origin_x()<20.);
+                let tab=ctx.element_position_by_id_at_last_frame(restored,"tab_1").unwrap();
+                let folder=ctx.element_position_by_id_at_last_frame(restored,&first_row).unwrap();
+                assert!(tab.origin_y() >= folder.origin_y()+folder.height() && tab.origin_y() < folder.origin_y()+folder.height()+10.);
                 fterm::save_workspace(ctx).unwrap();
                 let file=settings_path.with_file_name("workspace.json");
-                assert!(!file.exists());
+                let good=std::fs::read(&file).unwrap();
                 std::fs::write(&file,b"{broken").unwrap();
                 assert!(fterm::save_workspace(ctx).is_err());
                 assert_eq!(std::fs::read(&file).unwrap(),b"{broken");
-                std::fs::remove_file(&file).unwrap();
+                std::fs::write(&file,good).unwrap();
                 println!("Guarded close, IME search and fresh local startup passed");
             });
             app.update(|ctx|choose(ctx,size_window,"nav_window"));
@@ -806,17 +853,20 @@ pub fn run() -> anyhow::Result<()> {
                 if let Some(test_dir) = std::env::var_os("FTERM_TEST_TMUX_DIR") {
                     assert_eq!(std::env::var_os("TMUX_TMPDIR"), Some(test_dir.clone()));
                     assert!(std::path::Path::new(&test_dir).is_dir());
+                    let first_toggle = format!("toggle_{first_socket}");
+                    let session_a = format!("{first_socket}_session_0");
+                    let session_b = format!("{first_socket}_session_1");
                     let tmux = |args: &[&str]| {
-                        std::process::Command::new("tmux").args(["-L", "fterm"]).args(args).output().unwrap()
+                        std::process::Command::new("tmux").args(["-L", &first_socket]).args(args).output().unwrap()
                     };
                     assert!(!tmux(&["list-sessions"]).status.success(), "tmux GUI test requires an empty test directory");
-                    struct StopTestTmux;
+                    struct StopTestTmux(String);
                     impl Drop for StopTestTmux {
                         fn drop(&mut self) {
-                            let _ = std::process::Command::new("tmux").args(["-L", "fterm", "kill-server"]).output();
+                            let _ = std::process::Command::new("tmux").args(["-L", &self.0, "kill-server"]).output();
                         }
                     }
-                    let _cleanup = StopTestTmux;
+                    let _cleanup = StopTestTmux(first_socket.clone());
                     let tmux_text = |args: &[&str]| {
                         let output = tmux(args);
                         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -826,7 +876,7 @@ pub fn run() -> anyhow::Result<()> {
                     tmux_text(&["-f", "/dev/null", "new-session", "-d", "-s", "fterm"]);
                     let window = app.update(|ctx| {
                         let window = ctx.window_ids().next().unwrap();
-                        right(ctx, window, 96., 310., false);
+                        choose(ctx, window, &first_add);
                         window
                     });
                     wait().await;
@@ -839,7 +889,7 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "popup").is_none());
                         assert!(ctx.element_position_by_id_at_last_frame(window, "tab_2").is_none());
-                        right(ctx, window, 96., 310., false);
+                        choose(ctx, window, &first_add);
                     });
                     wait().await;
                     app.update(|ctx| choose(ctx, window, "new_tab_with_name"));
@@ -853,12 +903,25 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_2").is_some());
                         fterm::save_workspace(ctx).unwrap();
-                        assert!(!settings_path.with_file_name("workspace.json").exists());
+                        assert!(catalog()["windows"].as_array().unwrap().is_empty());
                         assert!(ctx.simulate_window_event(key("cmd-1"), window, ctx.presenter(window).unwrap()));
-                        choose(ctx, window, "session_switcher");
+                        choose(ctx, window, &first_toggle);
                     });
                     wait().await;
-                    app.update(|ctx| choose(ctx, window, "tmux_session_0"));
+                    app.update(|ctx| {
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "tab_1").is_none());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_1").is_some());
+                        choose(ctx, window, &first_toggle);
+                    });
+                    wait().await;
+                    app.update(|ctx| {
+                        let folder = ctx.element_position_by_id_at_last_frame(window, &first_row).unwrap();
+                        let local = ctx.element_position_by_id_at_last_frame(window, "tab_1").unwrap();
+                        let tmux = ctx.element_position_by_id_at_last_frame(window, &session_a).unwrap();
+                        assert!(folder.origin_y() < local.origin_y() && local.origin_y() < tmux.origin_y());
+                        assert_eq!(local.origin_x(), tmux.origin_x());
+                        choose(ctx, window, &session_a);
+                    });
                     wait().await;
                     let pid = tmux_text(&["display-message", "-p", "-t", "%0", "#{pane_pid}"]);
                     app.update(|ctx| {
@@ -914,7 +977,9 @@ pub fn run() -> anyhow::Result<()> {
                     assert!(rendered_tabs[0].chunks_exact(4).filter(|pixel| pixel[0] > 120).count() > 30,
                         "tmux title row contains no visible text");
                     assert!(rendered_tabs[0] == rendered_tabs[1], "Working Directory hid the explicit tmux tab name");
-                    app.update(|ctx| choose(ctx, window, "sidebar_group"));
+                    app.update(|ctx| tab_menu(ctx, window, "tab_1"));
+                    wait().await;
+                    app.update(|ctx| choose(ctx, window, "tab_menu_New group"));
                     wait().await;
                     app.update(|ctx| {
                         for event in [Event::TypedCharacters{chars:"支付".into()}, key("enter")] {
@@ -955,7 +1020,7 @@ pub fn run() -> anyhow::Result<()> {
                     let header_y = app.update(|ctx| {
                         let first = ["tab_0", "tab_1"].map(|tab| ctx.element_position_by_id_at_last_frame(window, tab).unwrap().origin().y());
                         let y = first[0].min(first[1]) - 18.;
-                        click(ctx, window, 30., y);
+                        click(ctx, window, 100., y);
                         y
                     });
                     wait().await;
@@ -963,7 +1028,7 @@ pub fn run() -> anyhow::Result<()> {
                         for tab in ["tab_0", "tab_1"] {
                             assert!(ctx.element_position_by_id_at_last_frame(window, tab).is_none());
                         }
-                        right(ctx, window, 30., header_y, false);
+                        right(ctx, window, 100., header_y, false);
                     });
                     wait().await;
                     app.update(|ctx| choose(ctx, window, "tab_menu_Ungroup"));
@@ -984,7 +1049,7 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| {
                         let tab = ctx.element_position_by_id_at_last_frame(window, "tab_1").unwrap();
                         let count = ctx.element_position_by_id_at_last_frame(window, "tab_1_panes_2").unwrap();
-                        assert!(tab.height() < single_tab_height, "the working-directory line still occupies space");
+                        assert_eq!(tab.height(), single_tab_height, "compact rows should stay one line after a split");
                         assert!(count.origin_x() > tab.origin_x() + 30.);
                         assert!(count.origin_x() + count.width() <= tab.origin_x() + tab.width());
                         let left = ctx.element_position_by_id_at_last_frame(window, "pane_1").unwrap();
@@ -1042,20 +1107,16 @@ pub fn run() -> anyhow::Result<()> {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_3").is_some());
                         assert!(ctx.element_position_by_id_at_last_frame(window, "tab_1_panes_2").is_none());
                         assert!(ctx.element_position_by_id_at_last_frame(window, "tab_1_panes_3").is_some());
-                        choose(ctx, window, "session_switcher");
+                        choose(ctx, window, "local_tab_1");
                     });
-                    wait().await;
-                    app.update(|ctx| choose(ctx, window, "select_local"));
                     wait().await;
                     assert!(tmux_text(&["capture-pane", "-p", "-t", "%0"]).contains("GUI-TMUX-persistent"));
                     app.update(|ctx| {
                         assert_eq!(ctx.window_ids().count(), 1);
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_1").is_some());
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_3").is_none());
-                        choose(ctx, window, "session_switcher");
+                        choose(ctx, window, &session_a);
                     });
-                    wait().await;
-                    app.update(|ctx| choose(ctx, window, "tmux_session_0"));
                     wait().await;
                     assert_eq!(tmux_text(&["display-message", "-p", "-t", "%0", "#{pane_pid}"]), pid);
                     assert_eq!(tmux_text(&["display-message", "-p", "-t", "@1", "#{window_layout}"]), layout);
@@ -1084,7 +1145,7 @@ pub fn run() -> anyhow::Result<()> {
                         .filter(|pixel| pixel[1] > 110 && pixel[1].saturating_sub(pixel[0]) > 35)
                         .count();
                     assert!(green > 10, "switching back lost the rendered tmux text");
-                    app.update(|ctx| choose(ctx, window, "session_switcher"));
+                    app.update(|ctx| choose(ctx, window, &first_add));
                     wait().await;
                     app.update(|ctx| choose(ctx, window, "new_tmux"));
                     wait().await;
@@ -1098,12 +1159,12 @@ pub fn run() -> anyhow::Result<()> {
                         assert_eq!(ctx.window_ids().count(), 1);
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_4").is_some());
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_0").is_none());
-                        choose(ctx, window, "session_switcher");
+                        assert!(ctx.element_position_by_id_at_last_frame(window, &session_b).is_some());
                     });
                     let other_pid = tmux_text(&["display-message", "-p", "-t", "%4", "#{pane_pid}"]);
                     assert_eq!(tmux_text(&["display-message", "-p", "-t", "%4", "#{session_name}"]).trim(), "project B");
                     wait().await;
-                    app.update(|ctx| choose(ctx, window, "tmux_session_0"));
+                    app.update(|ctx| choose(ctx, window, &session_a));
                     wait().await;
                     tmux_text(&["split-window", "-d", "-t", "%4"]);
                     wait().await;
@@ -1115,12 +1176,11 @@ pub fn run() -> anyhow::Result<()> {
                             &std::fs::read(settings_path.with_file_name("workspace.json")).unwrap(),
                         ).unwrap();
                         assert_eq!(saved["windows"][0]["tmux_session"], "fterm");
+                        assert_eq!(saved["windows"][0]["workspace"], first);
                         assert!(saved["windows"][0].get("tabs").is_none());
                         assert!(saved["windows"][0].get("groups").is_none());
-                        choose(ctx, window, "session_switcher");
+                        choose(ctx, window, &session_b);
                     });
-                    wait().await;
-                    app.update(|ctx| choose(ctx, window, "tmux_session_1"));
                     wait().await;
                     assert_eq!(tmux_text(&["display-message", "-p", "-t", "%4", "#{pane_pid}"]), other_pid);
                     app.update(|ctx| {
@@ -1132,10 +1192,9 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| {
                         assert_eq!(ctx.window_ids().count(), 1);
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_1").is_some());
-                        choose(ctx, window, "session_switcher");
+                        assert!(ctx.element_position_by_id_at_last_frame(window, &session_b).is_none());
+                        choose(ctx, window, &session_a);
                     });
-                    wait().await;
-                    app.update(|ctx| choose(ctx, window, "tmux_session_0"));
                     wait().await;
                     app.update(|ctx| {
                         let tab = ctx.element_position_by_id_at_last_frame(window, "tab_1").unwrap().center();
@@ -1163,21 +1222,17 @@ pub fn run() -> anyhow::Result<()> {
                     wait().await;
                     app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "popup").is_none());
-                        choose(ctx, window, "session_switcher");
+                        choose(ctx, window, "local_tab_1");
                     });
-                    wait().await;
-                    app.update(|ctx| choose(ctx, window, "select_local"));
                     wait().await;
                     app.update(|ctx| {
                         assert_eq!(ctx.window_ids().count(), 1);
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_1").is_some());
                         fterm::save_workspace(ctx).unwrap();
-                        assert!(!settings_path.with_file_name("workspace.json").exists(), "inactive tmux session was saved as active");
-                        choose(ctx, window, "session_switcher");
+                        assert!(catalog()["windows"].as_array().unwrap().is_empty(), "inactive tmux session was saved as active");
+                        choose(ctx, window, &session_a);
                     });
-                    println!("Session switcher: local terminal, native tmux tabs and splits, and two named sessions in one window passed");
-                    wait().await;
-                    app.update(|ctx| choose(ctx, window, "tmux_session_0"));
+                    println!("Workspace tree: local terminal, native tmux tabs and splits, and two named sessions in one window passed");
                     wait().await;
                     tmux_text(&["rename-session", "-t", "=fterm", "restored project"]);
                     tmux_text(&["rename-window", "-t", "@0", "支付 :: API"]);
@@ -1215,11 +1270,94 @@ pub fn run() -> anyhow::Result<()> {
                     wait().await;
                     app.update(|ctx| {
                         assert_eq!(ctx.window_ids().count(), 1);
-                        assert!(ctx.element_position_by_id_at_last_frame(fallback, "pane_1").is_some());
+                        assert!(ctx.element_position_by_id_at_last_frame(fallback, "pane_1").is_none());
                         assert!(ctx.element_position_by_id_at_last_frame(fallback, "pane_7").is_none());
+                        ctx.simulate_window_event(key("cmd-t"), fallback, ctx.presenter(fallback).unwrap());
                     });
+                    wait().await;
                     assert_eq!(tmux_text(&["list-sessions", "-F", "#{session_name}"]).trim(), "restored project backup");
                     println!("Window restore: exact tmux session reattached with the same PID and layout; missing session returned to local");
+                }
+                let window = app.update(|ctx| ctx.window_ids().next().unwrap());
+                app.update(|ctx| right(ctx, window, 96., 310., false));
+                wait().await;
+                app.update(|ctx| {
+                    assert!(ctx.element_position_by_id_at_last_frame(window, "new_tab_with_name").is_none());
+                    for event in [Event::TypedCharacters { chars: "项目 A".into() }, key("enter")] {
+                        ctx.simulate_window_event(event, window, ctx.presenter(window).unwrap());
+                    }
+                });
+                wait().await;
+                let second = catalog()["workspaces"][1]["id"].as_u64().unwrap();
+                let socket = format!("fterm-ws-{second:016x}");
+                let second_add = format!("add_{socket}");
+                app.update(|ctx| {
+                    assert!(ctx.element_position_by_id_at_last_frame(window, "pane_1").is_none());
+                    ctx.simulate_window_event(key("cmd-t"), window, ctx.presenter(window).unwrap());
+                });
+                wait().await;
+                app.update(|ctx| {
+                    assert!(ctx.element_position_by_id_at_last_frame(window, "pane_2").is_some());
+                    let a = ctx.element_position_by_id_at_last_frame(window, &first_row).unwrap();
+                    let b = ctx.element_position_by_id_at_last_frame(window, &format!("workspace_{socket}")).unwrap();
+                    assert_eq!(a.origin_x(), b.origin_x());
+                    assert!(a.origin_y() < b.origin_y());
+                    choose(ctx, window, &second_add);
+                });
+                wait().await;
+                app.update(|ctx| {
+                    let create = ctx.element_position_by_id_at_last_frame(window, "new_workspace").unwrap();
+                    let folder = ctx.element_position_by_id_at_last_frame(window, &first_row).unwrap();
+                    assert!(create.origin_y() < folder.origin_y());
+                    assert!(ctx.element_position_by_id_at_last_frame(window, "new_terminal").is_some());
+                    ctx.simulate_window_event(key("escape"), window, ctx.presenter(window).unwrap());
+                });
+                wait().await;
+                app.update(|ctx| choose(ctx, window, "local_tab_1"));
+                wait().await;
+                app.update(|ctx| {
+                    assert!(ctx.element_position_by_id_at_last_frame(window, "pane_1").is_some());
+                    assert!(ctx.element_position_by_id_at_last_frame(window, "tab_2").is_none());
+                    choose(ctx, window, "local_tab_2");
+                });
+                wait().await;
+                app.update(|ctx| {
+                    assert!(ctx.element_position_by_id_at_last_frame(window, "pane_2").is_some());
+                    fterm::save_workspace(ctx).unwrap();
+                });
+                let saved = catalog();
+                assert_eq!(saved["workspaces"][1]["name"], "项目 A");
+                assert_eq!(saved["windows"].as_array().unwrap().len(), 0);
+                println!("Flat workspaces: creation, isolated terminals, switching and persistence passed");
+                if std::env::var_os("FTERM_TEST_TMUX_DIR").is_some() {
+                    for item in [second_add.as_str(), "new_tmux"] {
+                        app.update(|ctx| choose(ctx, window, item));
+                        wait().await;
+                    }
+                    app.update(|ctx| {
+                        for event in [Event::TypedCharacters { chars: "child".into() }, key("enter")] {
+                            ctx.simulate_window_event(event, window, ctx.presenter(window).unwrap());
+                        }
+                    });
+                    wait().await;
+                    app.update(|ctx| {
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_0").is_some());
+                        fterm::save_workspace(ctx).unwrap();
+                    });
+                    assert_eq!(catalog()["windows"][0]["workspace"], second);
+                    app.update(|ctx| choose(ctx, window, "local_tab_1"));
+                    wait().await;
+                    assert!(std::process::Command::new("tmux")
+                        .args(["-L", &socket, "kill-session", "-t", "=child"]).status().unwrap().success());
+                    wait().await;
+                    app.update(|ctx| {
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_1").is_some());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, &format!("{socket}_session_0")).is_none());
+                        choose(ctx, window, "local_tab_2");
+                    });
+                    wait().await;
+                    app.update(|ctx| assert!(ctx.element_position_by_id_at_last_frame(window, "pane_2").is_some()));
+                    println!("The second workspace has its own tmux socket and background exit is isolated");
                 }
                 let index = menu.indexOfItemWithTitle(&NSString::from_str("About fterm"));
                 assert!(index >= 0, "missing About fterm menu item");

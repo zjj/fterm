@@ -7,7 +7,6 @@ use std::{
     thread,
 };
 
-const SOCKET: &str = "fterm";
 pub(super) const DEFAULT_SESSION: &str = "fterm";
 
 #[derive(Clone, Debug)]
@@ -61,11 +60,7 @@ fn session_record(record: &str) -> Result<(u64, String)> {
     Ok((prefixed(id, '$')?, name.to_owned()))
 }
 
-pub(super) fn sessions() -> Result<Vec<(u64, String)>> {
-    list_sessions(SOCKET)
-}
-
-fn list_sessions(socket: &str) -> Result<Vec<(u64, String)>> {
+pub(super) fn list_sessions(socket: &str) -> Result<Vec<(u64, String)>> {
     let output = with_binary(|binary| {
         command(binary, socket)
             .args(["list-sessions", "-F", "#{session_id} #{session_name}"])
@@ -245,8 +240,8 @@ impl Commands {
 pub(super) struct Client(Commands);
 
 impl Client {
-    pub fn start(target: Target) -> (Self, async_channel::Receiver<Update>) {
-        Self::connect(SOCKET, target, None)
+    pub fn start(socket: &str, target: Target) -> (Self, async_channel::Receiver<Update>) {
+        Self::connect(socket, target, None)
     }
 
     fn connect(
@@ -690,6 +685,25 @@ mod tests {
             Update::Windows(windows) if check(&windows) => Some(windows),
             _ => None,
         })
+    }
+
+    #[test]
+    fn workspace_sockets_isolate_identical_session_and_pane_ids() {
+        if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
+            eprintln!("Skipping real control-mode test: tmux not installed");
+            return;
+        }
+        let a = Socket::new();
+        let b = Socket::new();
+        let (_first, left) = Client::start(&a.0, Target::Create("dev".into()));
+        let (_second, right) = Client::start(&b.0, Target::Create("dev".into()));
+        let left = layout_when(&left, |windows| windows.len() == 1);
+        let right = layout_when(&right, |windows| windows.len() == 1);
+        assert_eq!(left[0].panes[0].id, right[0].panes[0].id);
+        assert_ne!(left[0].panes[0].pid, right[0].panes[0].pid);
+        a.run(&["rename-session", "-t", "=dev", "renamed"]);
+        assert_eq!(list_sessions(&a.0).unwrap()[0].1, "renamed");
+        assert_eq!(list_sessions(&b.0).unwrap()[0].1, "dev");
     }
 
     #[test]

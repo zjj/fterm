@@ -1,7 +1,11 @@
 use super::{Menu, Store, Workspace, open, open_window, settings, tmux};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
 use warpui::{
     AppContext, SingletonEntity, ViewContext, WindowId,
     platform::{
@@ -20,15 +24,52 @@ pub(super) enum Close {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(super) struct WorkspaceId(u64);
+
+impl WorkspaceId {
+    pub const LEGACY_TMUX: Self = Self(0);
+
+    fn new() -> Self {
+        Self(uuid::Uuid::new_v4().as_u64_pair().0)
+    }
+
+    pub fn socket(self) -> String {
+        if self == Self::LEGACY_TMUX {
+            "fterm".into()
+        } else {
+            format!("fterm-ws-{:016x}", self.0)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct LocalWorkspace {
+    pub id: WorkspaceId,
+    pub name: String,
+}
+
+impl LocalWorkspace {
+    pub fn command() -> Self {
+        Self {
+            id: WorkspaceId::new(),
+            name: "Command".into(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
     version: u8,
     windows: Vec<Window>,
+    #[serde(default, alias = "children")]
+    workspaces: Vec<LocalWorkspace>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Window {
     hidden: bool,
+    workspace: Option<WorkspaceId>,
     // Older snapshots also contained local windows without a session.
     tmux_session: Option<String>,
 }
@@ -81,24 +122,118 @@ fn path(ctx: &AppContext) -> PathBuf {
     Store::as_ref(ctx).path.with_file_name("workspace.json")
 }
 
-fn load(path: &std::path::Path) -> Result<Vec<(String, bool)>> {
+fn load(path: &Path) -> Result<Snapshot> {
     let bytes = match fs::read(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Snapshot {
+                version: 3,
+                windows: vec![],
+                workspaces: vec![],
+            });
+        }
         result => result?,
     };
-    let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+    let mut snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+    if matches!(snapshot.version, 1 | 2) {
+        ensure!(
+            snapshot.version == 2 || snapshot.workspaces.is_empty(),
+            "Invalid v1 workspace list"
+        );
+        ensure!(
+            snapshot
+                .workspaces
+                .iter()
+                .all(|w| w.id != WorkspaceId::LEGACY_TMUX),
+            "Invalid legacy workspace ID"
+        );
+        if snapshot.windows.iter().any(|w| w.tmux_session.is_some()) {
+            snapshot.add_legacy_tmux();
+            for window in &mut snapshot.windows {
+                if window.tmux_session.is_some() {
+                    window.workspace = Some(WorkspaceId::LEGACY_TMUX);
+                }
+            }
+        }
+        snapshot.version = 3;
+    }
     validate(&snapshot)?;
-    Ok(snapshot
+    Ok(snapshot)
+}
+
+impl Snapshot {
+    fn add_legacy_tmux(&mut self) {
+        let mut name = "tmux".to_owned();
+        let mut index = 2;
+        while self.workspaces.iter().any(|w| w.name == name) {
+            name = format!("tmux {index}");
+            index += 1;
+        }
+        self.workspaces.push(LocalWorkspace {
+            id: WorkspaceId::LEGACY_TMUX,
+            name,
+        });
+    }
+}
+
+fn restored_windows(snapshot: &Snapshot) -> Vec<(WorkspaceId, String, bool)> {
+    snapshot
         .windows
-        .into_iter()
-        .filter_map(|w| w.tmux_session.map(|name| (name, w.hidden)))
-        .collect())
+        .iter()
+        .filter_map(|w| Some((w.workspace?, w.tmux_session.clone()?, w.hidden)))
+        .collect()
+}
+
+pub(super) fn catalog(ctx: &AppContext, legacy_tmux: bool) -> Result<Vec<LocalWorkspace>> {
+    let file = path(ctx);
+    let mut snapshot = load(&file)?;
+    if legacy_tmux
+        && !snapshot
+            .workspaces
+            .iter()
+            .any(|w| w.id == WorkspaceId::LEGACY_TMUX)
+    {
+        snapshot.add_legacy_tmux();
+        settings::save_json(&snapshot, &file)?;
+    }
+    Ok(snapshot.workspaces)
+}
+
+pub(super) fn create(ctx: &AppContext, name: &str) -> Result<LocalWorkspace> {
+    add_workspace(&path(ctx), name)
+}
+
+fn add_workspace(file: &Path, name: &str) -> Result<LocalWorkspace> {
+    let mut snapshot = load(file)?;
+    let workspace = LocalWorkspace {
+        id: WorkspaceId::new(),
+        name: name.trim().to_owned(),
+    };
+    snapshot.workspaces.push(workspace.clone());
+    validate(&snapshot)?;
+    settings::save_json(&snapshot, file)?;
+    Ok(workspace)
 }
 
 fn validate(snapshot: &Snapshot) -> Result<()> {
-    ensure!(snapshot.version == 1, "Unsupported workspace version");
+    ensure!(snapshot.version == 3, "Unsupported workspace version");
+    let mut ids = HashSet::new();
+    let mut names = HashSet::new();
+    for workspace in &snapshot.workspaces {
+        ensure!(ids.insert(workspace.id), "Duplicate workspace ID");
+        ensure!(
+            !workspace.name.is_empty()
+                && workspace.name.trim() == workspace.name
+                && !workspace.name.chars().any(char::is_control),
+            "Enter a single-line workspace name."
+        );
+        ensure!(names.insert(&workspace.name), "Workspace already exists.");
+    }
     for window in &snapshot.windows {
         if let Some(session) = &window.tmux_session {
+            ensure!(
+                window.workspace.is_some_and(|id| ids.contains(&id)),
+                "Missing tmux workspace"
+            );
             ensure!(
                 !session.is_empty() && !session.chars().any(char::is_control),
                 "Invalid saved tmux session"
@@ -120,29 +255,59 @@ fn old_snapshots_restore_only_active_tmux_sessions() {
     ]}"#,
     )
     .unwrap();
-    assert_eq!(load(&file).unwrap(), vec![("项目 A".into(), true)]);
+    assert_eq!(
+        restored_windows(&load(&file).unwrap()),
+        vec![(WorkspaceId::LEGACY_TMUX, "项目 A".into(), true)]
+    );
+}
+
+#[test]
+fn flat_workspaces_preserve_old_ids_and_do_not_reserve_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("workspace.json");
+    assert!(load(&file).unwrap().workspaces.is_empty());
+    fs::write(
+        &file,
+        r#"{"version":2,"windows":[],"children":[{"id":123,"name":"项目 A"}]}"#,
+    )
+    .unwrap();
+    let a = load(&file).unwrap().workspaces.remove(0);
+    let b = add_workspace(&file, " Root ").unwrap();
+    assert_ne!(a.id.socket(), b.id.socket());
+    assert_ne!(b.id.socket(), "fterm");
+    for name in ["Root", "项目 A", " ", "a\nb"] {
+        assert!(add_workspace(&file, name).is_err());
+    }
+    let saved = load(&file).unwrap();
+    assert_eq!(saved.workspaces.len(), 2);
+    assert_eq!(saved.workspaces[0].id, WorkspaceId(123));
+    assert_eq!(saved.workspaces[1].name, "Root");
+    assert!(restored_windows(&saved).is_empty());
+    fs::write(&file, b"{broken").unwrap();
+    assert!(add_workspace(&file, "C").is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"{broken");
 }
 
 pub fn reopen(ctx: &mut AppContext, hold: bool) {
     super::ensure_settings(ctx);
-    match load(&path(ctx)) {
-        Ok(windows) if !windows.is_empty() => {
-            for (name, hidden) in windows {
-                open_window(ctx, None, hold, hidden, Some(tmux::Target::Restore(name)));
+    let snapshot = load(&path(ctx));
+    if let Ok(snapshot) = &snapshot {
+        let windows = restored_windows(snapshot);
+        if !windows.is_empty() {
+            for (workspace, name, hidden) in windows {
+                open_window(
+                    ctx,
+                    None,
+                    hold,
+                    hidden,
+                    Some((workspace, tmux::Target::Restore(name))),
+                    Ok(snapshot.workspaces.clone()),
+                );
             }
-        }
-        Ok(_) => open(ctx, None, hold),
-        Err(err) => {
-            let id = open_window(ctx, None, hold, false, None);
-            ctx.root_view::<Workspace>(id)
-                .unwrap()
-                .update(ctx, |view, ctx| {
-                    view.settings_warning = Some(format!("Cannot restore workspace: {err}"));
-                    view.persistent = false;
-                    ctx.notify();
-                });
+            return;
         }
     }
+    open_window(ctx, None, hold, false, None, snapshot.map(|s| s.workspaces));
 }
 
 pub fn save(ctx: &AppContext) -> Result<()> {
@@ -155,6 +320,7 @@ pub fn save(ctx: &AppContext) -> Result<()> {
                 persistent = true;
                 if let Some(name) = w.confirmed_tmux_name() {
                     windows.push(Window {
+                        workspace: w.workspace_id(),
                         hidden: w.panel.hidden,
                         tmux_session: Some(name.to_owned()),
                     });
@@ -165,17 +331,14 @@ pub fn save(ctx: &AppContext) -> Result<()> {
     if persistent {
         let file = path(ctx);
         // Never replace an unreadable snapshot, even if a second window was opened.
-        load(&file)?;
-        if windows.is_empty() {
+        let mut snapshot = load(&file)?;
+        if windows.is_empty() && snapshot.workspaces.is_empty() {
             return match fs::remove_file(file) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 result => Ok(result?),
             };
         }
-        let snapshot = Snapshot {
-            version: 1,
-            windows,
-        };
+        snapshot.windows = windows;
         validate(&snapshot)?;
         settings::save_json(&snapshot, &file)?;
     }
@@ -190,12 +353,7 @@ fn approve(ctx: &mut AppContext, window: Option<WindowId>, system: bool) -> Appr
         .filter(|id| window.is_none_or(|w| w == *id))
     {
         if let Some(handle) = ctx.root_view::<Workspace>(id) {
-            for pane in handle
-                .as_ref(ctx)
-                .local_tabs()
-                .iter()
-                .flat_map(|t| &t.panes)
-            {
+            for pane in handle.as_ref(ctx).local_tabs().flat_map(|t| &t.panes) {
                 count += 1;
                 busy += usize::from(pane.busy());
             }
