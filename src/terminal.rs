@@ -429,16 +429,16 @@ impl Session {
                     SelectionType::Simple
                 };
                 grid.selection = Some(Selection::new(kind, point, side));
-                if count == 2 {
-                    return grid
-                        .selection_to_string()
-                        .filter(|text| !text.is_empty())
-                        .map(PointerAction::Copy);
-                }
             }
             Pointer::Drag | Pointer::Release => {
                 if let Some(s) = &mut grid.selection {
                     s.update(point, side);
+                }
+                if matches!(event, Pointer::Release) {
+                    return grid
+                        .selection_to_string()
+                        .filter(|text| !text.is_empty())
+                        .map(PointerAction::Copy);
                 }
             }
             Pointer::Scroll(delta)
@@ -694,11 +694,11 @@ mod tests {
         let position = pathfinder_geometry::vector::Vector2F::zero();
         let right = Pointer::Right(position);
 
+        assert_eq!(session.pointer(81., 4., Pointer::Press(2), false), None);
         assert_eq!(
-            session.pointer(81., 4., Pointer::Press(2), false),
+            session.pointer(81., 4., Pointer::Release, false),
             Some(PointerAction::Copy("/tmp/foo.txt".into()))
         );
-        assert_eq!(session.pointer(81., 4., Pointer::Release, false), None);
         assert_eq!(selected().as_deref(), Some("/tmp/foo.txt"));
         assert_eq!(
             session.pointer(41., 4., right, false),
@@ -711,16 +711,26 @@ mod tests {
 
         session.pointer(81., 4., Pointer::Press(2), false);
         assert_eq!(session.pointer(177., 4., Pointer::Drag, false), None);
-        assert_eq!(session.pointer(177., 4., Pointer::Release, false), None);
+        assert_eq!(
+            session.pointer(177., 4., Pointer::Release, false),
+            Some(PointerAction::Copy("/tmp/foo.txt, 中文".into()))
+        );
         assert_eq!(selected().as_deref(), Some("/tmp/foo.txt, 中文"));
 
         assert_eq!(session.pointer(1., 4., Pointer::Press(1), false), None);
-        session.pointer(13., 4., Pointer::Release, false);
+        assert_eq!(session.pointer(13., 4., Pointer::Drag, false), None);
+        assert_eq!(
+            session.pointer(13., 4., Pointer::Release, false),
+            Some(PointerAction::Copy("op".into()))
+        );
         assert_eq!(selected().as_deref(), Some("op"));
         assert_eq!(
             session.pointer(1., 4., Pointer::Middle, false),
             Some(PointerAction::Paste)
         );
+
+        session.pointer(1., 4., Pointer::Press(1), false);
+        assert_eq!(session.pointer(1., 4., Pointer::Release, false), None);
     }
 
     #[test]
@@ -734,11 +744,11 @@ mod tests {
         session.pointer(17., 4., Pointer::Release, false);
         assert!(session.grid.lock().selection.is_none());
 
+        assert_eq!(session.pointer(17., 4., Pointer::Press(2), true), None);
         assert_eq!(
-            session.pointer(17., 4., Pointer::Press(2), true),
+            session.pointer(17., 4., Pointer::Release, true),
             Some(PointerAction::Copy("hello".into()))
         );
-        session.pointer(17., 4., Pointer::Release, true);
         assert_eq!(
             session.grid.lock().selection_to_string().as_deref(),
             Some("hello")

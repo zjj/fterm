@@ -85,7 +85,7 @@ By default, the app is packaged with ad hoc signing. To distribute it publicly o
 | Open Settings | `⌘,` | `Ctrl+Shift+,` |
 | Copy / paste | `⌘C` / `⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 
-Double-click a word in the terminal to select it and copy it to the clipboard. Middle-click a terminal pane to paste from the clipboard. Double-click and drag to extend the selection by whole words; use the copy shortcut or choose **Copy** to copy the expanded selection. If a program such as Vim has captured the mouse, hold `Shift` while double-clicking or middle-clicking to perform the action in fterm.
+Drag to select text, double-click to select a word, or double-click and drag to select whole words. Releasing the left mouse button copies the selected text to the clipboard. Middle-click to paste. If a program such as Vim has captured the mouse, hold `Shift` to select or paste in fterm.
 
 On both platforms, press `Ctrl+B` followed by an arrow key to switch tmux panes, or press `Ctrl+B` followed by `%` or `"` to split right or down, respectively.
 
