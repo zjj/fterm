@@ -9,6 +9,7 @@ pub use settings::install as install_settings;
 #[path = "../vendor/alacritty/alacritty/src/macos/proc.rs"]
 mod proc;
 mod sidebar;
+mod ssh;
 #[path = "../vendor/warp/app/src/workspace/tab_group.rs"]
 mod tab_group;
 mod terminal;
@@ -42,7 +43,7 @@ use warpui::{
     keymap::Keystroke,
     platform::{self, TerminationMode, WindowBounds},
 };
-use workspace::{LocalWorkspace, WorkspaceId};
+use workspace::{WorkspaceConfig, WorkspaceId};
 
 pub struct Assets;
 
@@ -89,6 +90,8 @@ enum Target {
 
 #[derive(Clone, Debug)]
 enum Action {
+    WorkspaceType(bool),
+    WorkspaceField(usize),
     ToggleWorkspace(WorkspaceId),
     SelectWorkspace(WorkspaceId),
     LocalAction(WorkspaceId, Box<Action>),
@@ -246,6 +249,7 @@ struct LocalRuntime {
 }
 
 struct Workspace {
+    deferred_restore: Option<(WorkspaceId, String)>,
     persistent: bool,
     tmux: Option<TmuxWorkspace>,
     source: Option<Source>,
@@ -276,6 +280,7 @@ struct Workspace {
 }
 
 struct TmuxWorkspace {
+    remote: bool,
     session: Option<u64>,
     name: String,
     client: tmux::Client,
@@ -304,7 +309,7 @@ struct TerminalView {
 pub fn open(ctx: &mut AppContext, shell: Option<tty::Shell>, hold: bool) {
     ensure_settings(ctx);
     let catalog = if shell.is_some() {
-        Ok(vec![LocalWorkspace::command()])
+        Ok(vec![WorkspaceConfig::command()])
     } else {
         workspace::catalog(ctx, false)
     };
@@ -325,7 +330,7 @@ fn open_window(
     hold: bool,
     hidden: bool,
     target: Option<(WorkspaceId, tmux::Target)>,
-    catalog: anyhow::Result<Vec<LocalWorkspace>>,
+    catalog: anyhow::Result<Vec<WorkspaceConfig>>,
 ) -> warpui::WindowId {
     ensure_settings(ctx);
     let store = Store::as_ref(ctx);
@@ -397,6 +402,7 @@ fn open_window(
             persistent: shell.is_none(),
             tmux: None,
             source: None,
+            deferred_restore: None,
             next_source: 1,
             parked: HashMap::new(),
             workspaces: HashMap::new(),
@@ -430,9 +436,14 @@ fn open_window(
                 let initial = target
                     .as_ref()
                     .map(|(id, _)| *id)
-                    .or_else(|| items.first().map(|w| w.id));
+                    .or_else(|| items.first().filter(|w| w.ssh.is_none()).map(|w| w.id));
                 workspace.panel.init_tree(items);
-                if let Some(id) = initial {
+                if let Some((id, tmux::Target::Restore(name))) = &target
+                    && workspace.panel.is_remote(*id)
+                {
+                    workspace.panel.hidden = false;
+                    workspace.deferred_restore = Some((*id, name.clone()));
+                } else if let Some(id) = initial {
                     workspace.select_workspace(id, ctx);
                     if let Some((_, target)) = target {
                         workspace.switch_tmux(target, ctx);
@@ -578,7 +589,15 @@ impl Workspace {
             }
             tmux::Target::Attach(_) => "Connecting…".into(),
         };
-        let (client, updates) = tmux::Client::start(&workspace.socket(), target);
+        let remote = match self.panel.transport(workspace) {
+            Ok(remote) => remote,
+            Err(err) => {
+                self.error = Some(err.into());
+                return;
+            }
+        };
+        let is_remote = remote.is_some();
+        let (client, updates) = tmux::Client::start(&workspace.socket(), target, remote);
         let source = Source {
             workspace,
             connection: self.next_source,
@@ -589,6 +608,7 @@ impl Workspace {
             source,
             TerminalView {
                 tmux: Some(TmuxWorkspace {
+                    remote: is_remote,
                     session: None,
                     name,
                     client,
@@ -748,8 +768,13 @@ impl Workspace {
                         pane.session.tmux_resize(info.width, info.height);
                         pane
                     } else {
-                        let session =
-                            Session::tmux(info, tmux.tx.clone(), self.prefs.cell, commands.clone());
+                        let session = Session::tmux(
+                            info,
+                            tmux.tx.clone(),
+                            self.prefs.cell,
+                            commands.clone(),
+                            tmux.remote,
+                        );
                         Pane {
                             zoom: None,
                             zoom_remainder: 0.,
@@ -967,10 +992,20 @@ impl Workspace {
         true
     }
     fn start_pane(&mut self, shell: Option<tty::Shell>) -> Option<Pane> {
-        let working_directory = self
-            .current_pane()
-            .and_then(|t| t.session.directory().or_else(|| t.directory.clone()))
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        let remote = match self.panel.transport(self.workspace_id()?) {
+            Ok(remote) => remote,
+            Err(err) => {
+                self.error = Some(err.into());
+                return None;
+            }
+        };
+        let working_directory = if remote.is_some() {
+            None
+        } else {
+            self.current_pane()
+                .and_then(|t| t.session.directory().or_else(|| t.directory.clone()))
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        };
         let id = self.next;
         let explicit_command = shell.is_some();
         let size = self.current_pane().map_or_else(
@@ -994,15 +1029,20 @@ impl Workspace {
             shell,
             ..Default::default()
         };
-        if let Err(err) = self.prefs.apply_shell(&mut options) {
+        if let Some(transport) = &remote {
+            options.shell = Some(tty::Shell::new("/usr/bin/ssh".into(), transport.args(true)));
+        } else if let Err(err) = self.prefs.apply_shell(&mut options) {
             self.settings_warning =
                 Some(format!("{err}. Using system shell. Open Settings to fix."));
         }
         let tx = self.workspaces[&self.workspace_id()?].tx.clone();
         let session = match Session::start(id, tx, size, options) {
-            Ok(session) => Rc::new(session),
+            Ok(mut session) => {
+                session.remote = remote.is_some();
+                Rc::new(session)
+            }
             Err(err) => {
-                self.error = Some(format!("Cannot open local shell: {err}"));
+                self.error = Some(format!("Cannot open terminal: {err}"));
                 return None;
             }
         };
@@ -1264,10 +1304,11 @@ impl Workspace {
                     self.panel.cancel();
                 }
                 "enter" | "numpadenter" => self.submit_name(ctx),
-                "backspace" => delete_grapheme(&mut self.panel.name_input),
+                "tab" => self.panel.next_field(k.shift),
+                "backspace" => delete_grapheme(self.panel.name_field()),
                 "v" if shortcut => self
                     .panel
-                    .name_input
+                    .name_field()
                     .push_str(ctx.clipboard().read().plain_text.trim()),
                 _ => (),
             }
@@ -1393,7 +1434,7 @@ impl Workspace {
             match key.as_str() {
                 "q" => ctx.terminate_app(TerminationMode::Cancellable, None),
                 "n" => open(ctx, None, false),
-                "t" => self.add(None),
+                "t" => self.handle_action(&Action::Add, ctx),
                 "d" => self.split(if secondary {
                     Direction::Down
                 } else {
@@ -1558,6 +1599,10 @@ impl View for Workspace {
 impl TypedActionView for Workspace {
     type Action = Action;
     fn handle_action(&mut self, action: &Action, ctx: &mut ViewContext<Self>) {
+        if self.await_ssh(action, ctx) {
+            ctx.notify();
+            return;
+        }
         if !matches!(
             action,
             Action::Key(..) | Action::Marked(..) | Action::Text(..)
@@ -1565,8 +1610,18 @@ impl TypedActionView for Workspace {
             self.tmux_prefix = false;
         }
         match *action {
+            Action::WorkspaceType(remote) => self.panel.set_remote(remote),
+            Action::WorkspaceField(index) => self.panel.select_field(index),
             Action::ToggleWorkspace(id) => self.toggle_workspace(id, ctx),
-            Action::SelectWorkspace(id) => self.select_workspace(id, ctx),
+            Action::SelectWorkspace(id) => {
+                self.select_workspace(id, ctx);
+                if let Some((_, name)) = self
+                    .deferred_restore
+                    .take_if(|(workspace, _)| *workspace == id)
+                {
+                    self.switch_tmux(tmux::Target::Restore(name), ctx);
+                }
+            }
             Action::LocalAction(id, ref action) => {
                 self.select_workspace(id, ctx);
                 self.switch_local();
@@ -1580,7 +1635,12 @@ impl TypedActionView for Workspace {
                 self.panel.menu = Some(menu);
                 self.refresh_sessions(id, ctx);
             }
-            Action::Menu(menu @ (Menu::NewTmux(_) | Menu::NewWorkspace | Menu::NameTab(_))) => {
+            Action::Menu(Menu::NewWorkspace) => {
+                self.find = None;
+                self.marked.clear();
+                self.panel.new_workspace();
+            }
+            Action::Menu(menu @ (Menu::NewTmux(_) | Menu::NameTab(_))) => {
                 self.panel.cancel();
                 self.find = None;
                 self.marked.clear();
@@ -1623,7 +1683,7 @@ impl TypedActionView for Workspace {
                 let tmux_prefix = std::mem::take(&mut self.tmux_prefix);
                 self.marked.clear();
                 if self.panel.naming() {
-                    self.panel.name_input.push_str(text);
+                    self.panel.name_field().push_str(text);
                     self.panel.session_error = None;
                 } else if matches!(self.panel.menu, Some(Menu::Settings)) {
                     if let Some((_, input)) = &mut self.settings.edit {

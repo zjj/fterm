@@ -105,6 +105,7 @@ impl EventListener for Proxy {
 }
 
 pub struct Session {
+    pub(super) remote: bool,
     pub grid: Arc<FairMutex<Term<Proxy>>>,
     pub size: Cell<GridSize>,
     backend: Backend,
@@ -151,6 +152,7 @@ impl Session {
         let sender = io.channel();
         io.spawn();
         Ok(Self {
+            remote: false,
             grid,
             size: Cell::new(size),
             backend: Backend::Local {
@@ -166,10 +168,12 @@ impl Session {
         tx: Sender<(u64, Event)>,
         cell: [u16; 2],
         commands: crate::tmux::Commands,
+        remote: bool,
     ) -> Self {
         let proxy = Proxy { id: pane.id, tx };
         let size = GridSize(pane.width, pane.height, cell);
         Self {
+            remote,
             grid: Self::new_grid(proxy, size),
             size: Cell::new(size),
             backend: Backend::Tmux {
@@ -199,6 +203,9 @@ impl Session {
     }
 
     pub fn directory(&self) -> Option<PathBuf> {
+        if self.remote {
+            return None;
+        }
         // The login wrapper may be the child while the shell owns the terminal.
         let pid = match self.backend {
             Backend::Local { pid, master, .. } => {
@@ -214,6 +221,9 @@ impl Session {
     }
 
     pub fn busy(&self) -> bool {
+        if self.remote {
+            return true;
+        }
         let Backend::Local { pid, master, .. } = self.backend else {
             // Without the master PTY, the foreground process group is unknown.
             return true;

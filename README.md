@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 <img src="assets/fterm.png" alt="fterm app icon" width="128">
 
-fterm is a local terminal for macOS and Linux (native Wayland). It uses WarpUI for the interface and Alacritty for the terminal core. Organize local shells and tmux sessions in workspaces. No sign-in, AI agents, cloud services, or telemetry.
+fterm is a terminal for macOS and Linux (native Wayland). It uses WarpUI for the interface and Alacritty for the terminal core. Organize shells and tmux sessions in local or SSH workspaces. No app sign-in, AI agents, cloud services, or telemetry.
 
 ## Why fterm?
 
@@ -18,13 +18,19 @@ The `f` comes from Mary Shelley's *Frankenstein*, and `term` is short for *termi
 - **Experimental tmux mode**: Switch between sessions in the same window using fterm's own sidebar, tabs, and splits, without a nested tmux interface.
 - **Local settings**: Choose a theme, monospace font, font size, line spacing, and startup shell. The app itself works offline.
 
-## Local workspaces
+## Workspaces
 
-On first launch, click **New Local Workspace…** or `+` next to **Workspaces**, enter a name and press Return. The top level is only for creating workspaces. All folders are peers and can stay expanded together.
+Click **New Workspace…** or `+` next to **Workspaces**, choose **Local** or **Remote (SSH)** and enter a name. For SSH, enter a host or SSH config alias. Leave user and port blank to use OpenSSH defaults. Use Tab to move between fields and Return to create.
 
 Click `+` next to a folder to create a terminal or tmux session. Terminals (prompt icon) and tmux sessions (split rectangle icon) share one list. Click an entry to switch directly, or use the folder arrow to collapse it without stopping any jobs. Right-click a tab to create a group.
 
-Switching keeps background terminals running. Each workspace has its own tmux socket, so session names can repeat. Unless restoring tmux, new windows open a fresh shell in the first saved workspace. Only local workspaces are supported.
+Switching keeps background terminals running. Each workspace has its own tmux socket, so session names can repeat even on the same host.
+
+### Remote (SSH)
+
+Creating or opening a remote workspace connects through system OpenSSH. It uses your SSH config, keys and agent. When input is needed, OpenSSH opens an authentication dialog. macOS includes a fallback dialog; on Linux install an SSH askpass helper and configure `SSH_ASKPASS` if necessary. Passwords and passphrases are not saved by fterm. Cancel and click the folder to retry.
+
+Within a window, terminals, splits and tmux share the workspace connection. Remote tmux requires tmux 3.8 on the remote command path. Ordinary shells are not restored. Restarting fterm never connects over SSH until you open a remote workspace, even when a tmux session was active.
 
 ## tmux mode (experimental)
 
@@ -46,7 +52,7 @@ tmux -L fterm list-sessions
 tmux -L fterm attach -t '=Project A'
 ```
 
-Quitting fterm disconnects from tmux without ending its sessions. On the next launch, fterm tries to reconnect to each visible session in its original workspace. If a session no longer exists, the workspace opens empty. Local terminal tabs, groups, splits, and working directories are not restored across app launches. Your shell's own command history is unaffected.
+Quitting fterm disconnects from tmux without ending its sessions. Local sessions reconnect on launch; remote sessions reconnect when you select their workspace. Missing sessions are not recreated. Local terminal tabs, groups, splits, and working directories are not restored across app launches. Your shell's own command history is unaffected.
 
 ## Build and run from source
 

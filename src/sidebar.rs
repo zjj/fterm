@@ -14,7 +14,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use warpui::{TypedActionView, color::ColorU, elements::*, text_layout::ClipConfig};
 
 use crate::settings::Colors;
-use crate::workspace::{self, LocalWorkspace, WorkspaceId};
+use crate::ssh;
+use crate::workspace::{self, WorkspaceConfig, WorkspaceId};
 
 impl DropTargetData for Target {
     fn as_any(&self) -> &dyn Any {
@@ -129,7 +130,8 @@ impl Pane {
 }
 
 struct Folder {
-    workspace: LocalWorkspace,
+    workspace: WorkspaceConfig,
+    connection: Option<ssh::Connection>,
     collapsed: bool,
     toggle: MouseStateHandle,
     label: MouseStateHandle,
@@ -140,9 +142,10 @@ struct Folder {
 }
 
 impl Folder {
-    fn new(workspace: LocalWorkspace, collapsed: bool) -> Self {
+    fn new(workspace: WorkspaceConfig, collapsed: bool) -> Self {
         Self {
             workspace,
+            connection: None,
             collapsed,
             toggle: Default::default(),
             label: Default::default(),
@@ -155,6 +158,9 @@ impl Folder {
 }
 
 pub struct Panel {
+    remote: bool,
+    ssh_fields: [String; 3],
+    field: usize,
     pub name_input: String,
     pub session_error: Option<String>,
     folders: Vec<Folder>,
@@ -179,6 +185,9 @@ impl Default for Panel {
     fn default() -> Self {
         Self {
             name_input: String::new(),
+            remote: false,
+            ssh_fields: Default::default(),
+            field: 0,
             session_error: None,
             folders: Vec::new(),
             empty_actions: Default::default(),
@@ -201,7 +210,7 @@ impl Default for Panel {
     }
 }
 impl Panel {
-    pub(super) fn init_tree(&mut self, items: Vec<LocalWorkspace>) {
+    pub(super) fn init_tree(&mut self, items: Vec<WorkspaceConfig>) {
         self.folders = items
             .into_iter()
             .map(|item| Folder::new(item, true))
@@ -210,9 +219,66 @@ impl Panel {
 
     pub(super) fn new_workspace(&mut self) {
         self.cancel();
+        self.remote = false;
+        self.ssh_fields = Default::default();
         self.name_input.clear();
         self.session_error = None;
         self.menu = Some(Menu::NewWorkspace);
+    }
+
+    pub(super) fn set_remote(&mut self, remote: bool) {
+        self.remote = remote;
+        self.select_field(if remote && !self.name_input.is_empty() {
+            1
+        } else {
+            0
+        });
+    }
+
+    pub(super) fn select_field(&mut self, index: usize) {
+        self.field = index;
+        self.session_error = None;
+    }
+
+    pub(super) fn name_field(&mut self) -> &mut String {
+        if self.field == 0 {
+            &mut self.name_input
+        } else {
+            &mut self.ssh_fields[self.field - 1]
+        }
+    }
+
+    pub(super) fn next_field(&mut self, backwards: bool) {
+        if self.remote && matches!(self.menu, Some(Menu::NewWorkspace)) {
+            self.select_field((self.field + if backwards { 3 } else { 1 }) % 4);
+        }
+    }
+
+    fn folder(&self, id: WorkspaceId) -> &Folder {
+        self.folders
+            .iter()
+            .find(|f| f.workspace.id == id)
+            .expect("known workspace")
+    }
+
+    pub(super) fn is_remote(&self, id: WorkspaceId) -> bool {
+        self.folder(id).workspace.ssh.is_some()
+    }
+
+    pub(super) fn transport(
+        &self,
+        id: WorkspaceId,
+    ) -> Result<Option<ssh::Transport>, &'static str> {
+        let folder = self.folder(id);
+        if folder.workspace.ssh.is_none() {
+            return Ok(None);
+        }
+        folder
+            .connection
+            .as_ref()
+            .and_then(|c| c.transport.clone())
+            .map(Some)
+            .ok_or("SSH not connected. Click the workspace to reconnect.")
     }
 
     pub fn needs_branch(&self) -> bool {
@@ -236,6 +302,7 @@ impl Panel {
         }
     }
     pub fn cancel(&mut self) {
+        self.field = 0;
         self.menu = None;
         self.edit = None;
     }
@@ -307,6 +374,69 @@ fn button(
 }
 
 impl Workspace {
+    pub(super) fn await_ssh(
+        &mut self,
+        action: &Action,
+        ctx: &mut warpui::ViewContext<Self>,
+    ) -> bool {
+        let id = match *action {
+            Action::SelectWorkspace(id)
+            | Action::LocalAction(id, _)
+            | Action::OpenTmux(id, _)
+            | Action::Menu(Menu::Workspace(id, _) | Menu::NewTmux(id)) => id,
+            Action::ToggleWorkspace(id) if self.panel.folder(id).collapsed => id,
+            Action::Add => match self.workspace_id() {
+                Some(id) => id,
+                None => return false,
+            },
+            _ => return false,
+        };
+        let Some(config) = self.panel.folder(id).workspace.ssh.clone() else {
+            return false;
+        };
+        if matches!(action, Action::SelectWorkspace(_)) && self.workspace_id() != Some(id) {
+            self.select_workspace(id, ctx);
+        }
+        let folder = self.panel.folder_mut(id);
+        if let Some(connection) = &folder.connection {
+            return connection.transport.is_none();
+        }
+        let (connection, events) = ssh::Connection::start(config);
+        folder.connection = Some(connection);
+        folder.error = None;
+        let mut pending = Some(action.clone());
+        let previous = self.workspace_id();
+        ctx.spawn_stream_local(
+            events,
+            move |view: &mut Workspace, result, ctx| {
+                let folder = view.panel.folder_mut(id);
+                match result {
+                    Err(err) => {
+                        folder.connection = None;
+                        folder.request += 1;
+                        folder.sessions.clear();
+                        folder.collapsed = true;
+                        folder.error = Some(format!("{err:#}"));
+                    }
+                    Ok(transport) => {
+                        folder.connection.as_mut().unwrap().transport = Some(transport);
+                        if !folder.collapsed {
+                            view.refresh_sessions(id, ctx);
+                        }
+                        if let Some(action) = pending.take()
+                            && view.workspace_id() == previous
+                        {
+                            view.handle_action(&action, ctx);
+                        }
+                    }
+                }
+                ctx.notify();
+            },
+            |_, _| {},
+        );
+        true
+    }
+
     pub(super) fn toggle_workspace(
         &mut self,
         id: WorkspaceId,
@@ -338,12 +468,15 @@ impl Workspace {
         id: WorkspaceId,
         ctx: &mut warpui::ViewContext<Self>,
     ) {
+        let Ok(remote) = self.panel.transport(id) else {
+            return;
+        };
         let folder = self.panel.folder_mut(id);
         folder.request += 1;
         let request = folder.request;
         let socket = id.socket();
         ctx.spawn(
-            async move { tmux::list_sessions(&socket) },
+            async move { tmux::list_sessions(&socket, remote.as_ref()) },
             move |workspace, result, ctx| {
                 let folder = workspace.panel.folder_mut(id);
                 if folder.request != request {
@@ -367,7 +500,27 @@ impl Workspace {
     pub(super) fn submit_name(&mut self, ctx: &mut warpui::ViewContext<Self>) {
         let name = self.panel.name_input.trim();
         if matches!(self.panel.menu, Some(Menu::NewWorkspace)) {
-            match workspace::create(ctx, name) {
+            let ssh = if self.panel.remote {
+                let [host, user, port] = &self.panel.ssh_fields;
+                let port = match port.trim() {
+                    "" => None,
+                    value => match value.parse() {
+                        Ok(port) => Some(port),
+                        Err(_) => {
+                            self.panel.session_error = Some("Port must be 1–65535.".into());
+                            return;
+                        }
+                    },
+                };
+                Some(ssh::Config {
+                    host: host.trim().into(),
+                    user: user.trim().into(),
+                    port,
+                })
+            } else {
+                None
+            };
+            match workspace::create(ctx, name, ssh) {
                 Ok(item) => {
                     let id = item.id;
                     for other in ctx
@@ -385,7 +538,8 @@ impl Workspace {
                         }
                     }
                     self.panel.folders.push(Folder::new(item, true));
-                    self.select_workspace(id, ctx);
+                    self.panel.cancel();
+                    self.handle_action(&Action::SelectWorkspace(id), ctx);
                     self.panel.scroll.scroll_to_position(ScrollTarget {
                         position_id: format!("workspace_{}", id.socket()),
                         mode: ScrollToPositionMode::FullyIntoView,
@@ -471,9 +625,26 @@ impl Workspace {
         let mouse = &self.panel.menu_items;
         if self.panel.naming() {
             let tmux = matches!(menu, Menu::NewTmux(_));
+            if matches!(menu, Menu::NewWorkspace) {
+                let mut types = Flex::row().with_spacing(8.);
+                for (i, title) in ["Local", "Remote (SSH)"].into_iter().enumerate() {
+                    let active = self.panel.remote == (i == 1);
+                    types.add_child(item(
+                        &mouse[2 + i],
+                        format!("{} {title}", if active { "●" } else { "○" }),
+                        Action::WorkspaceType(i == 1),
+                        if i == 1 {
+                            "remote_workspace"
+                        } else {
+                            "local_workspace"
+                        },
+                    ));
+                }
+                col.add_child(types.finish());
+            }
             col.add_child(label(
                 if matches!(menu, Menu::NewWorkspace) {
-                    "New local workspace name"
+                    "Workspace name"
                 } else if tmux {
                     "New tmux session name"
                 } else if matches!(menu, Menu::NameGroup(_)) {
@@ -483,21 +654,44 @@ impl Workspace {
                 }
                 .into(),
             ));
-            col.add_child(
-                Container::new(
-                    Text::new_inline(
-                        format!("{}{}│", self.panel.name_input, self.marked),
-                        self.ui,
-                        13.,
-                    )
-                    .with_color(self.colors.fg)
-                    .with_clip(ClipConfig::start())
-                    .finish(),
+            let remote = self.panel.remote && matches!(menu, Menu::NewWorkspace);
+            for i in 0..if remote { 4 } else { 1 } {
+                let value = if i == 0 {
+                    &self.panel.name_input
+                } else {
+                    col.add_child(label(
+                        [
+                            "SSH host or config alias",
+                            "User (optional)",
+                            "Port (optional)",
+                        ][i - 1]
+                            .into(),
+                    ));
+                    &self.panel.ssh_fields[i - 1]
+                };
+                let active = i == self.panel.field;
+                let text = if active {
+                    format!("{value}{}│", self.marked)
+                } else {
+                    format!("{value} ")
+                };
+                let field = Container::new(
+                    Text::new_inline(text, self.ui, 13.)
+                        .with_color(self.colors.fg)
+                        .with_clip(ClipConfig::start())
+                        .finish(),
                 )
                 .with_uniform_padding(6.)
-                .with_background_color(self.colors.overlay(20))
-                .finish(),
-            );
+                .with_background_color(self.colors.overlay(if active { 30 } else { 15 }))
+                .finish();
+                col.add_child(
+                    Hoverable::new(mouse[4 + i].clone(), move |_| field)
+                        .on_click(move |ctx, _, _| {
+                            ctx.dispatch_typed_action(Action::WorkspaceField(i))
+                        })
+                        .finish(),
+                );
+            }
             col.add_child(item(
                 &mouse[0],
                 "Create    ↩".into(),
@@ -583,12 +777,21 @@ impl Workspace {
         let mut row = Flex::row()
             .with_main_axis_alignment(MainAxisAlignment::Center)
             .with_spacing(12.);
-        let actions = match self.workspace_id() {
-            Some(id) => vec![
+        let actions = match (self.workspace_id(), &self.deferred_restore) {
+            (Some(id), _) if self.panel.transport(id).is_err() => {
+                let label = if self.panel.folder(id).connection.is_some() {
+                    "Connecting via SSH…"
+                } else {
+                    "Connect via SSH"
+                };
+                vec![(label, Action::SelectWorkspace(id))]
+            }
+            (Some(id), _) => vec![
                 ("＋ New Terminal", Action::Add),
                 ("＋ New tmux Session…", Action::Menu(Menu::NewTmux(id))),
             ],
-            None => vec![("＋ New Local Workspace…", Action::Menu(Menu::NewWorkspace))],
+            (None, Some((id, _))) => vec![("Reconnect via SSH", Action::SelectWorkspace(*id))],
+            (None, None) => vec![("＋ New Workspace…", Action::Menu(Menu::NewWorkspace))],
         };
         for (index, (label, action)) in actions.into_iter().enumerate() {
             row.add_child(button(
@@ -607,7 +810,18 @@ impl Workspace {
         let colors = self.colors;
         let id = folder.workspace.id;
         let active = self.workspace_id() == Some(id);
-        let text = Text::new_inline(folder.workspace.name.clone(), self.ui, 13.)
+        let toggle = active && (folder.workspace.ssh.is_none() || folder.connection.is_some());
+        let title = if folder.workspace.ssh.is_some() {
+            let state = match &folder.connection {
+                Some(c) if c.transport.is_some() => "● SSH",
+                Some(_) => "SSH…",
+                None => "○ SSH",
+            };
+            format!("{state}  {}", folder.workspace.name)
+        } else {
+            folder.workspace.name.clone()
+        };
+        let text = Text::new_inline(title, self.ui, 13.)
             .with_color(if active { colors.fg } else { colors.muted })
             .with_clip(ClipConfig::ellipsis())
             .finish();
@@ -630,7 +844,7 @@ impl Workspace {
                 .finish()
         })
         .on_click(move |ctx, _, _| {
-            ctx.dispatch_typed_action(if active {
+            ctx.dispatch_typed_action(if toggle {
                 Action::ToggleWorkspace(id)
             } else {
                 Action::SelectWorkspace(id)
@@ -1764,6 +1978,15 @@ impl Workspace {
             }
             let collapsed = folder.collapsed && query.is_empty();
             list.add_child(self.folder_header(folder, collapsed));
+            if folder.workspace.ssh.is_some()
+                && let Some(err) = &folder.error
+            {
+                list.add_child(
+                    Text::new_inline(err.clone(), self.ui, 12.)
+                        .with_color(self.colors.fg)
+                        .finish(),
+                );
+            }
             if collapsed {
                 continue;
             }

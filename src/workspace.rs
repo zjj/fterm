@@ -44,16 +44,19 @@ impl WorkspaceId {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct LocalWorkspace {
+pub(super) struct WorkspaceConfig {
     pub id: WorkspaceId,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<crate::ssh::Config>,
 }
 
-impl LocalWorkspace {
+impl WorkspaceConfig {
     pub fn command() -> Self {
         Self {
             id: WorkspaceId::new(),
             name: "Command".into(),
+            ssh: None,
         }
     }
 }
@@ -63,7 +66,7 @@ struct Snapshot {
     version: u8,
     windows: Vec<Window>,
     #[serde(default, alias = "children")]
-    workspaces: Vec<LocalWorkspace>,
+    workspaces: Vec<WorkspaceConfig>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -168,8 +171,9 @@ impl Snapshot {
             name = format!("tmux {index}");
             index += 1;
         }
-        self.workspaces.push(LocalWorkspace {
+        self.workspaces.push(WorkspaceConfig {
             id: WorkspaceId::LEGACY_TMUX,
+            ssh: None,
             name,
         });
     }
@@ -183,7 +187,7 @@ fn restored_windows(snapshot: &Snapshot) -> Vec<(WorkspaceId, String, bool)> {
         .collect()
 }
 
-pub(super) fn catalog(ctx: &AppContext, legacy_tmux: bool) -> Result<Vec<LocalWorkspace>> {
+pub(super) fn catalog(ctx: &AppContext, legacy_tmux: bool) -> Result<Vec<WorkspaceConfig>> {
     let file = path(ctx);
     let mut snapshot = load(&file)?;
     if legacy_tmux
@@ -198,13 +202,25 @@ pub(super) fn catalog(ctx: &AppContext, legacy_tmux: bool) -> Result<Vec<LocalWo
     Ok(snapshot.workspaces)
 }
 
-pub(super) fn create(ctx: &AppContext, name: &str) -> Result<LocalWorkspace> {
-    add_workspace(&path(ctx), name)
+pub(super) fn create(
+    ctx: &AppContext,
+    name: &str,
+    ssh: Option<crate::ssh::Config>,
+) -> Result<WorkspaceConfig> {
+    add_workspace(&path(ctx), name, ssh)
 }
 
-fn add_workspace(file: &Path, name: &str) -> Result<LocalWorkspace> {
+fn add_workspace(
+    file: &Path,
+    name: &str,
+    ssh: Option<crate::ssh::Config>,
+) -> Result<WorkspaceConfig> {
     let mut snapshot = load(file)?;
-    let workspace = LocalWorkspace {
+    if ssh.is_some() {
+        snapshot.version = 4;
+    }
+    let workspace = WorkspaceConfig {
+        ssh,
         id: WorkspaceId::new(),
         name: name.trim().to_owned(),
     };
@@ -215,10 +231,20 @@ fn add_workspace(file: &Path, name: &str) -> Result<LocalWorkspace> {
 }
 
 fn validate(snapshot: &Snapshot) -> Result<()> {
-    ensure!(snapshot.version == 3, "Unsupported workspace version");
+    ensure!(
+        matches!(snapshot.version, 3 | 4),
+        "Unsupported workspace version"
+    );
     let mut ids = HashSet::new();
     let mut names = HashSet::new();
     for workspace in &snapshot.workspaces {
+        if let Some(ssh) = &workspace.ssh {
+            ensure!(
+                snapshot.version == 4 && workspace.id != WorkspaceId::LEGACY_TMUX,
+                "Invalid SSH workspace"
+            );
+            ssh.validate()?;
+        }
         ensure!(ids.insert(workspace.id), "Duplicate workspace ID");
         ensure!(
             !workspace.name.is_empty()
@@ -262,6 +288,38 @@ fn old_snapshots_restore_only_active_tmux_sessions() {
 }
 
 #[test]
+fn ssh_catalog_keeps_connection_settings_and_scoped_restore_without_passwords() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let config = crate::ssh::Config {
+        host: "build".into(),
+        user: "tester".into(),
+        port: Some(2222),
+    };
+    let item = add_workspace(&path, "Remote", Some(config)).unwrap();
+    let mut catalog = load(&path).unwrap();
+    catalog.windows.push(Window {
+        hidden: false,
+        workspace: Some(item.id),
+        tmux_session: Some("dev".into()),
+    });
+    settings::save_json(&catalog, &path).unwrap();
+    let saved = load(&path).unwrap();
+    assert_eq!(
+        restored_windows(&saved),
+        vec![(item.id, "dev".into(), false)]
+    );
+    assert_eq!(
+        serde_json::to_value(&saved.workspaces[0]).unwrap()["ssh"],
+        serde_json::json!({"host":"build","user":"tester","port":2222})
+    );
+    let mut invalid = serde_json::to_value(&saved).unwrap();
+    invalid["workspaces"][0]["ssh"]["password"] = serde_json::json!("not allowed");
+    fs::write(&path, invalid.to_string()).unwrap();
+    assert!(load(&path).is_err());
+}
+
+#[test]
 fn flat_workspaces_preserve_old_ids_and_do_not_reserve_names() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("workspace.json");
@@ -272,11 +330,11 @@ fn flat_workspaces_preserve_old_ids_and_do_not_reserve_names() {
     )
     .unwrap();
     let a = load(&file).unwrap().workspaces.remove(0);
-    let b = add_workspace(&file, " Root ").unwrap();
+    let b = add_workspace(&file, " Root ", None).unwrap();
     assert_ne!(a.id.socket(), b.id.socket());
     assert_ne!(b.id.socket(), "fterm");
     for name in ["Root", "项目 A", " ", "a\nb"] {
-        assert!(add_workspace(&file, name).is_err());
+        assert!(add_workspace(&file, name, None).is_err());
     }
     let saved = load(&file).unwrap();
     assert_eq!(saved.workspaces.len(), 2);
@@ -284,7 +342,7 @@ fn flat_workspaces_preserve_old_ids_and_do_not_reserve_names() {
     assert_eq!(saved.workspaces[1].name, "Root");
     assert!(restored_windows(&saved).is_empty());
     fs::write(&file, b"{broken").unwrap();
-    assert!(add_workspace(&file, "C").is_err());
+    assert!(add_workspace(&file, "C", None).is_err());
     assert_eq!(fs::read(&file).unwrap(), b"{broken");
 }
 
@@ -323,6 +381,14 @@ pub fn save(ctx: &AppContext) -> Result<()> {
                         workspace: w.workspace_id(),
                         hidden: w.panel.hidden,
                         tmux_session: Some(name.to_owned()),
+                    });
+                } else if let Some((id, name)) = &w.deferred_restore
+                    && w.workspace_id().is_none_or(|active| active == *id)
+                {
+                    windows.push(Window {
+                        workspace: Some(*id),
+                        hidden: false,
+                        tmux_session: Some(name.clone()),
                     });
                 }
             }

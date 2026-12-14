@@ -4,7 +4,7 @@
 
 <img src="assets/fterm.png" alt="fterm 应用图标" width="128">
 
-fterm 是一款面向 macOS 和 Linux（原生 Wayland）的本地终端，使用 WarpUI 构建界面，以 Alacritty 作为终端核心。可在工作区中管理普通终端和 tmux 会话。无需登录，没有 AI Agent、云服务或遥测。
+fterm 是一款面向 macOS 和 Linux（原生 Wayland）的终端，使用 WarpUI 构建界面，以 Alacritty 作为终端核心。可在本地或 SSH 工作区中管理普通终端和 tmux 会话。无需应用登录，没有 AI Agent、云服务或遥测。
 
 ## 为什么叫 fterm？
 
@@ -18,13 +18,19 @@ fterm 是一款面向 macOS 和 Linux（原生 Wayland）的本地终端，使�
 - **实验性 tmux 模式**：在同一窗口中切换多个会话，使用 fterm 的原生侧栏、标签和分屏，不显示嵌套的 tmux 界面。
 - **本地设置**：可配置主题、等宽字体、字号、行距和启动 Shell。应用自身无需联网运行。
 
-## 本地工作区
+## 工作区
 
-首次启动时，点击 **New Local Workspace…** 或 **Workspaces** 右侧的 `+`，输入名称并回车。最外层只能创建工作区。所有工作区都是并列的一级文件夹，可以同时展开。
+点击 **New Workspace…** 或 **Workspaces** 右侧的 `+`，选择 **Local** 或 **Remote (SSH)**，输入名称。远程工作区还需填写主机或 SSH 配置别名，用户名和端口留空时沿用 OpenSSH 配置。按 Tab 切换字段，回车创建。
 
 点击任一文件夹右侧的 `+`，选择 **New Terminal** 或 **New tmux Session…**。普通终端（命令提示符图标）与 tmux 会话（分格图标）在同一列表中，点击即可切换。点击文件夹左侧箭头只折叠或展开，不会停止任务。右键标签可新建分组。
 
-切换时后台终端继续运行。每个工作区有独立的 tmux socket，可使用同名会话。无需恢复 tmux 时，新窗口会在第一个已保存的工作区打开新 Shell。当前仅支持本地工作区。
+切换时后台终端继续运行。每个工作区有独立的 tmux socket，即使连接同一台服务器也可使用同名会话。
+
+### 远程工作区（SSH）
+
+创建或打开远程工作区时，系统 OpenSSH 使用已有 SSH 配置、密钥和 Agent，需交互时才弹出认证框。macOS 提供内置备用对话框；Linux 请安装 SSH askpass 助手，必要时设置 `SSH_ASKPASS`。fterm 不保存密码或密钥口令。取消后可点击文件夹重试。
+
+同一窗口内，一个工作区的终端、分屏和 tmux 共用 SSH 连接。远端需能在非交互命令环境中运行 tmux 3.8。普通 Shell 不跨重启恢复。即使退出时正在使用远程 tmux，重启 fterm 也不会主动连接 SSH，直到你打开远程工作区。
 
 ## tmux 模式（实验性）
 
@@ -46,7 +52,7 @@ tmux -L fterm list-sessions
 tmux -L fterm attach -t '=Project A'
 ```
 
-退出 fterm 只断开连接，不结束 tmux 会话。下次启动会在原工作区尝试重连退出时正在前台显示的会话；如果会话已不存在，就显示该工作区的空态。本地终端的标签、分组、分屏和工作目录不会跨重启恢复，Shell 自己的命令历史不受影响。
+退出 fterm 只断开连接，不结束 tmux 会话。退出时在前台的本地会话在下次启动时重连，远程会话在选择对应工作区时重连。已不存在的会话不会自动重建。本地终端的标签、分组、分屏和工作目录不会跨重启恢复，Shell 自己的命令历史不受影响。
 
 ## 从源码运行
 

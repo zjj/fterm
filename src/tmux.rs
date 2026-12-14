@@ -60,13 +60,38 @@ fn session_record(record: &str) -> Result<(u64, String)> {
     Ok((prefixed(id, '$')?, name.to_owned()))
 }
 
-pub(super) fn list_sessions(socket: &str) -> Result<Vec<(u64, String)>> {
-    let output = with_binary(|binary| {
-        command(binary, socket)
-            .args(["list-sessions", "-F", "#{session_id} #{session_name}"])
-            .env("LC_ALL", "C")
-            .output()
-    })?;
+use crate::ssh::Transport;
+
+fn execute<T>(
+    socket: &str,
+    remote: Option<&Transport>,
+    configure: impl Fn(&mut Command),
+    mut run: impl FnMut(Command) -> std::io::Result<T>,
+) -> Result<T> {
+    if let Some(remote) = remote {
+        let mut cmd = command("tmux", socket);
+        configure(&mut cmd);
+        return run(remote.tmux(&cmd)).context("Cannot run remote tmux over SSH");
+    }
+    with_binary(|binary| {
+        let mut cmd = command(binary, socket);
+        configure(&mut cmd);
+        run(cmd)
+    })
+}
+
+pub(super) fn list_sessions(
+    socket: &str,
+    remote: Option<&Transport>,
+) -> Result<Vec<(u64, String)>> {
+    let output = execute(
+        socket,
+        remote,
+        |cmd| {
+            cmd.args(["list-sessions", "-F", "#{session_id} #{session_name}"]);
+        },
+        |mut cmd| cmd.env("LC_ALL", "C").output(),
+    )?;
     if !output.status.success() {
         let reason = String::from_utf8_lossy(&output.stderr);
         if reason.starts_with("no server running on ")
@@ -240,14 +265,28 @@ impl Commands {
 pub(super) struct Client(Commands);
 
 impl Client {
-    pub fn start(socket: &str, target: Target) -> (Self, async_channel::Receiver<Update>) {
-        Self::connect(socket, target, None)
+    pub fn start(
+        socket: &str,
+        target: Target,
+        remote: Option<Transport>,
+    ) -> (Self, async_channel::Receiver<Update>) {
+        Self::connect_to(socket, target, None, remote)
     }
 
+    #[cfg(test)]
     fn connect(
         socket: &str,
         target: Target,
         shell: Option<&str>,
+    ) -> (Self, async_channel::Receiver<Update>) {
+        Self::connect_to(socket, target, shell, None)
+    }
+
+    fn connect_to(
+        socket: &str,
+        target: Target,
+        shell: Option<&str>,
+        remote: Option<Transport>,
     ) -> (Self, async_channel::Receiver<Update>) {
         let (tx, rx) = mpsc::channel();
         let (updates, output) = async_channel::bounded(256);
@@ -256,7 +295,7 @@ impl Client {
         let shell = shell.map(str::to_owned);
         thread::spawn(move || {
             let result = (|| -> Result<()> {
-                let mut child = spawn(&socket, target, shell.as_deref())?;
+                let mut child = spawn(&socket, target, shell.as_deref(), remote.as_ref())?;
                 let stdout = child.stdout.take().context("Missing tmux stdout")?;
                 let mut stdin = child.stdin.take().context("Missing tmux stdin")?;
                 let (credit, slots) = mpsc::sync_channel(128);
@@ -294,7 +333,7 @@ impl Client {
                 match result? {
                     Exit::Detached => (),
                     Exit::Closed(id) => {
-                        if list_sessions(&socket)?
+                        if list_sessions(&socket, remote.as_ref())?
                             .iter()
                             .any(|(session, _)| *session == id)
                         {
@@ -343,7 +382,12 @@ fn with_binary<T>(mut run: impl FnMut(&str) -> std::io::Result<T>) -> Result<T> 
     bail!("tmux was not found. Install tmux and reopen the workspace.")
 }
 
-fn spawn(socket: &str, mut target: Target, shell: Option<&str>) -> Result<Child> {
+fn spawn(
+    socket: &str,
+    mut target: Target,
+    shell: Option<&str>,
+    remote: Option<&Transport>,
+) -> Result<Child> {
     if let Target::Open(name) | Target::Create(name) = &mut target {
         validate_name(name)?;
         // new-session expands tmux formats even in argv.
@@ -355,20 +399,25 @@ fn spawn(socket: &str, mut target: Target, shell: Option<&str>) -> Result<Child>
             name.insert(name.len() - 1, '\\');
         }
     }
-    with_binary(|binary| {
-        let mut command = command(binary, socket);
-        command.arg("-C");
-        match &target {
-            Target::Open(name) => command.args(["new-session", "-A", "-s", name]),
-            Target::Create(name) => command.args(["new-session", "-s", name]),
-            Target::Attach(id) => command.args(["attach-session", "-t", &format!("${id}")]),
-            Target::Restore(name) => command.args(["attach-session", "-t", &format!("={name}")]),
-        };
-        if let Some(shell) = shell {
-            command.arg(shell);
-        }
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()
-    })
+    execute(
+        socket,
+        remote,
+        |command| {
+            command.arg("-C");
+            match &target {
+                Target::Open(name) => command.args(["new-session", "-A", "-s", name]),
+                Target::Create(name) => command.args(["new-session", "-s", name]),
+                Target::Attach(id) => command.args(["attach-session", "-t", &format!("${id}")]),
+                Target::Restore(name) => {
+                    command.args(["attach-session", "-t", &format!("={name}")])
+                }
+            };
+            if let Some(shell) = shell {
+                command.arg(shell);
+            }
+        },
+        |mut command| command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn(),
+    )
 }
 
 #[derive(Debug)]
@@ -695,15 +744,15 @@ mod tests {
         }
         let a = Socket::new();
         let b = Socket::new();
-        let (_first, left) = Client::start(&a.0, Target::Create("dev".into()));
-        let (_second, right) = Client::start(&b.0, Target::Create("dev".into()));
+        let (_first, left) = Client::start(&a.0, Target::Create("dev".into()), None);
+        let (_second, right) = Client::start(&b.0, Target::Create("dev".into()), None);
         let left = layout_when(&left, |windows| windows.len() == 1);
         let right = layout_when(&right, |windows| windows.len() == 1);
         assert_eq!(left[0].panes[0].id, right[0].panes[0].id);
         assert_ne!(left[0].panes[0].pid, right[0].panes[0].pid);
         a.run(&["rename-session", "-t", "=dev", "renamed"]);
-        assert_eq!(list_sessions(&a.0).unwrap()[0].1, "renamed");
-        assert_eq!(list_sessions(&b.0).unwrap()[0].1, "dev");
+        assert_eq!(list_sessions(&a.0, None).unwrap()[0].1, "renamed");
+        assert_eq!(list_sessions(&b.0, None).unwrap()[0].1, "dev");
     }
 
     #[test]
@@ -713,14 +762,14 @@ mod tests {
             return;
         }
         let socket = Socket::new();
-        assert!(list_sessions(&socket.0).unwrap().is_empty());
+        assert!(list_sessions(&socket.0, None).unwrap().is_empty());
         let (_first, a) = Client::connect(&socket.0, Target::Open(DEFAULT_SESSION.into()), None);
         let original = layout_when(&a, |windows| windows.len() == 1);
         let name = "项目 #{pid};";
         let (second, b) = Client::connect(&socket.0, Target::Create(name.into()), None);
         let other = layout_when(&b, |windows| windows.len() == 1);
         assert_ne!(original[0].id, other[0].id);
-        let sessions = list_sessions(&socket.0).unwrap();
+        let sessions = list_sessions(&socket.0, None).unwrap();
         assert_eq!(sessions.len(), 2);
         let (id, _) = sessions.iter().find(|(_, n)| n == name).unwrap();
         let target = format!("${id}");

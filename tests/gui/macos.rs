@@ -389,6 +389,49 @@ pub fn run() -> anyhow::Result<()> {
             });
             wait().await;
             assert!(!settings_path.with_file_name("workspace.json").exists());
+            let remote_file = settings_path.with_file_name("workspace.json");
+            std::fs::write(&remote_file, serde_json::json!({
+                "version":4,
+                "workspaces":[{"id":42,"name":"Server","ssh":{"host":"example.invalid","user":"tester","port":22}}],
+                "windows":[{"workspace":42,"hidden":true,"tmux_session":"dev"}]
+            }).to_string()).unwrap();
+            let deferred = app.update(|ctx| {
+                let old = ctx.window_ids().collect::<Vec<_>>();
+                fterm::reopen(ctx, false);
+                ctx.window_ids().find(|w| !old.contains(w)).unwrap()
+            });
+            wait().await;
+            app.update(|ctx| {
+                assert!(ctx.element_position_by_id_at_last_frame(deferred, "workspace_fterm-ws-000000000000002a").is_some());
+                assert!(ctx.element_position_by_id_at_last_frame(deferred, "pane_1").is_none());
+                fterm::save_workspace(ctx).unwrap();
+                let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&remote_file).unwrap()).unwrap();
+                assert_eq!(saved["windows"][0]["tmux_session"], "dev");
+                ctx.windows().close_window(deferred, TerminationMode::ForceTerminate);
+            });
+            std::fs::remove_file(&remote_file).unwrap();
+            wait().await;
+            app.update(|ctx| choose(ctx, fresh, "new_workspace"));
+            wait().await;
+            app.update(|ctx| choose(ctx, fresh, "remote_workspace"));
+            wait().await;
+            app.update(|ctx| {
+                for event in [
+                    Event::TypedCharacters { chars: "Server".into() }, key("tab"),
+                    Event::TypedCharacters { chars: "example.invalid".into() }, key("tab"),
+                    Event::TypedCharacters { chars: "tester".into() }, key("tab"),
+                    Event::TypedCharacters { chars: "65536".into() }, key("enter"),
+                ] {
+                    ctx.simulate_window_event(event, fresh, ctx.presenter(fresh).unwrap());
+                }
+            });
+            wait().await;
+            assert!(!settings_path.with_file_name("workspace.json").exists());
+            app.update(|ctx| {
+                assert!(ctx.element_position_by_id_at_last_frame(fresh, "remote_workspace").is_some());
+                ctx.simulate_window_event(key("escape"), fresh, ctx.presenter(fresh).unwrap());
+            });
+            wait().await;
             app.update(|ctx| choose(ctx, fresh, "new_workspace"));
             wait().await;
             app.update(|ctx| {
