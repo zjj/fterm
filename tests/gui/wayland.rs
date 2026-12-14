@@ -54,6 +54,12 @@ fn assert_glyphs_match(frame: &CapturedFrame) {
             "gap in box drawing at pixel row {y}"
         );
     }
+    for x in left + 4 * cell_width + 1..left + 7 * cell_width - 1 {
+        assert!(
+            (top..top + height / 4).any(|y| pixel(x, y) < 180),
+            "gap in box drawing at pixel column {x}"
+        );
+    }
     let glyphs: Vec<Vec<u8>> = (0..4)
         .map(|line| {
             let start = top + line * height / 4;
@@ -97,7 +103,11 @@ pub fn run() -> anyhow::Result<()> {
         ));
         let dir = tempfile::tempdir().unwrap();
         let settings = dir.path().join("settings.json");
-        std::fs::write(&settings, br#"{"line_spacing":6}"#).unwrap();
+        std::fs::write(
+            &settings,
+            br#"{"font_size":24,"line_spacing":6,"character_spacing":2}"#,
+        )
+        .unwrap();
         fterm::install_settings(ctx, settings);
         // Use a solid terminal color unavailable in the normal UI to prove EGL actually drew.
         let shell = tty::Shell::new(
@@ -105,7 +115,7 @@ pub fn run() -> anyhow::Result<()> {
             vec![
                 "-c".into(),
                 "until [ \"$(stty size | cut -d' ' -f2)\" -ge 8 ]; do sleep 0.05; done; \
-                 printf '\\033[38;2;0;0;0;48;2;250;0;199m H │%4s\\033[0m\\r\\n' '' '' '' ''; \
+                 printf '\\033[38;2;0;0;0;48;2;250;0;199m H │─── %s\\033[0m\\r\\n' '' '' '' ''; \
                  IFS= read -r line && printf '%s' \"$line\" > \"$1\"; read next"
                     .into(),
                 "fterm-gui".into(),

@@ -9,7 +9,7 @@ use core_text::{
     font_collection,
     font_descriptor::{SymbolicTraitAccessors, TraitAccessors},
 };
-use crossfont::{FontDesc, Rasterize, Rasterizer, Size, Slant, Style, Weight};
+use crossfont::{FontDesc, GlyphKey, Rasterize, Rasterizer, Size, Slant, Style, Weight};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -308,6 +308,7 @@ fn validate_size([width, height]: [u16; 2]) -> Result<()> {
 
 const MAX_LINE_SPACING: i8 = 12;
 const MIN_LINE_ADJUSTMENT: i8 = -4;
+const MAX_CHARACTER_SPACING: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -354,6 +355,7 @@ pub struct Preferences {
     pub font_family: String,
     pub font_size: u8,
     pub line_spacing: LineSpacing,
+    pub character_spacing: u8,
     #[serde(skip)]
     pub cell: [u16; 2],
     pub window_size: [u16; 2],
@@ -370,6 +372,7 @@ impl Default for Preferences {
             font_family: String::new(),
             font_size: 13,
             line_spacing: LineSpacing::AUTO,
+            character_spacing: 0,
             cell: [8, 19],
             window_size: DEFAULT_SIZE,
             theme: Theme::Classic,
@@ -407,6 +410,10 @@ impl Preferences {
             },
             "Line spacing adjustment must be {MIN_LINE_ADJUSTMENT} to {MAX_LINE_SPACING} pt (0 to {MAX_LINE_SPACING} pt for fixed spacing)"
         );
+        ensure!(
+            self.character_spacing <= MAX_CHARACTER_SPACING,
+            "Character spacing must be 0 to {MAX_CHARACTER_SPACING} pt"
+        );
         Ok(())
     }
 
@@ -439,13 +446,19 @@ impl Preferences {
         );
         let mut rasterizer = Rasterizer::new()?;
         let key = rasterizer.load_font(&desc, size)?;
+        // FreeType initializes size-dependent metrics when it loads the first glyph.
+        rasterizer.get_glyph(GlyphKey {
+            character: 'm',
+            font_key: key,
+            size,
+        })?;
         let metrics = rasterizer.metrics(key, size)?;
         let base = metrics
             .line_height
             .max(f64::from(self.font_size) * 1.35)
             .ceil();
         self.cell = [
-            metrics.average_advance.ceil().max(1.) as u16,
+            (metrics.average_advance.ceil().max(1.) + f64::from(self.character_spacing)) as u16,
             (base + self.line_spacing.padding(base)) as u16,
         ];
         Ok(())
@@ -584,6 +597,8 @@ pub struct SettingsPanel {
     tighter: MouseStateHandle,
     looser: MouseStateHandle,
     auto_spacing: MouseStateHandle,
+    narrower: MouseStateHandle,
+    wider: MouseStateHandle,
     font_scroll: ClippedScrollStateHandle,
     themes: [MouseStateHandle; 8],
     shells: [MouseStateHandle; 5],
@@ -662,6 +677,7 @@ impl Workspace {
             if prefs.font_family != store.prefs.font_family
                 || prefs.font_size != store.prefs.font_size
                 || prefs.line_spacing != store.prefs.line_spacing
+                || prefs.character_spacing != store.prefs.character_spacing
             {
                 prefs.measure_font()?;
             } else {
@@ -866,6 +882,41 @@ impl Workspace {
                         12.,
                         c.muted,
                     ));
+                    col.add_child(
+                        Flex::row()
+                            .with_spacing(6.)
+                            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                            .with_child(
+                                Expanded::new(1., text("Character spacing", 14., c.fg)).finish(),
+                            )
+                            .with_child(item(
+                                &self.settings.narrower,
+                                "character_spacing_narrower",
+                                false,
+                                text("−", 13., c.fg),
+                                Action::Apply(Preferences {
+                                    character_spacing: prefs.character_spacing.saturating_sub(1),
+                                    ..prefs.clone()
+                                }),
+                            ))
+                            .with_child(text(
+                                &format!("+{} pt", prefs.character_spacing),
+                                12.,
+                                c.fg,
+                            ))
+                            .with_child(item(
+                                &self.settings.wider,
+                                "character_spacing_wider",
+                                false,
+                                text("+", 13., c.fg),
+                                Action::Apply(Preferences {
+                                    character_spacing: (prefs.character_spacing + 1)
+                                        .min(MAX_CHARACTER_SPACING),
+                                    ..prefs.clone()
+                                }),
+                            ))
+                            .finish(),
+                    );
                     col.add_child(text(
                         "Choose an installed monospace font. Changes apply to all panes.",
                         12.,
@@ -1204,6 +1255,47 @@ mod tests {
         assert_eq!(loaded, prefs);
         loaded.font_family = "fterm Missing Font".into();
         assert!(loaded.measure_font().is_err());
+    }
+
+    #[test]
+    fn increasing_font_size_increases_natural_cell_width() {
+        let (_, mono) = default_fonts().unwrap();
+        let mut prefs = Preferences {
+            font_family: mono.into(),
+            font_size: 12,
+            ..Preferences::default()
+        };
+        prefs.measure_font().unwrap();
+        let small_width = prefs.cell[0];
+
+        prefs.font_size = 24;
+        prefs.measure_font().unwrap();
+        assert!(
+            prefs.cell[0] > small_width + small_width / 2,
+            "doubling the font size barely changed the cell width: {small_width} -> {}",
+            prefs.cell[0]
+        );
+    }
+
+    #[test]
+    fn character_spacing_widens_cells_without_changing_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"font_size":24}"#).unwrap();
+        let mut prefs = Preferences::load(&path).unwrap();
+        assert_eq!(prefs.character_spacing, 0);
+        let (_, mono) = default_fonts().unwrap();
+        assert_eq!(resolve_font(&mut prefs, mono), None);
+        let [width, height] = prefs.cell;
+
+        prefs.character_spacing = 2;
+        prefs.measure_font().unwrap();
+        assert_eq!(prefs.cell, [width + 2, height]);
+        prefs.save(&path).unwrap();
+        assert_eq!(Preferences::load(&path).unwrap().character_spacing, 2);
+
+        fs::write(&path, br#"{"character_spacing":5}"#).unwrap();
+        assert!(Preferences::load(&path).is_err());
     }
 
     #[test]

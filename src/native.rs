@@ -70,36 +70,43 @@ struct Surface {
     renderer: Renderer,
     glyphs: GlyphCache,
     family: String,
-    box_offset: i8,
+    box_offset: [i8; 2],
     framebuffer: u32,
     buffer: u32,
     capacity: [i32; 2],
     context: PossiblyCurrentContext,
 }
 
-fn font(prefs: &Preferences, scale: f32, box_offset: i8) -> Font {
+fn font(prefs: &Preferences, scale: f32, box_offset: [i8; 2]) -> Font {
     let mut font = Font::default()
         .with_family(prefs.font_family.clone())
         .with_size(Size::new(prefs.font_size.into()).scale(scale));
     // Alacritty uses the cell offset to extend its built-in box drawing glyphs.
-    font.offset.y = box_offset;
+    [font.offset.x, font.offset.y] = box_offset;
     font
 }
 
-// Rows land on whole pixels, so adjacent row origins can be up to ceil(cell height) apart.
+// Cell origins land on whole pixels, so adjacent origins can be up to ceil(cell size) apart.
 // Size built-in box glyphs to that step so continuous lines never leave a gap.
-fn box_offset(line_height: f64, prefs: &Preferences, scale: f32) -> i8 {
-    let row = (f32::from(prefs.cell[1]) * scale).ceil() as i32;
-    (row - line_height as i32).clamp(i8::MIN.into(), i8::MAX.into()) as i8
+fn box_offset(metrics: [f64; 2], prefs: &Preferences, scale: f32) -> [i8; 2] {
+    let mut offset = std::array::from_fn(|axis| {
+        let step = (f32::from(prefs.cell[axis]) * scale).ceil() as i32;
+        (step - metrics[axis] as i32).clamp(i8::MIN.into(), i8::MAX.into()) as i8
+    });
+    if prefs.character_spacing == 0 {
+        offset[0] = 0;
+    }
+    offset
 }
 
 fn load_box_offset(
     glyphs: &mut GlyphCache,
     prefs: &Preferences,
     scale: f32,
-    current: i8,
-) -> Result<i8> {
-    let offset = box_offset(glyphs.font_metrics().line_height, prefs, scale);
+    current: [i8; 2],
+) -> Result<[i8; 2]> {
+    let metrics = glyphs.font_metrics();
+    let offset = box_offset([metrics.average_advance, metrics.line_height], prefs, scale);
     if offset != current {
         glyphs.update_font_size(&font(prefs, scale, offset))?;
     }
@@ -120,8 +127,8 @@ impl Surface {
         #[cfg(target_os = "linux")]
         let context = PossiblyCurrentContext::Egl(context.make_current_surfaceless()?);
         let mut renderer = Renderer::new(&context, None)?;
-        let mut glyphs = GlyphCache::new(Rasterizer::new()?, &font(prefs, scale, 0))?;
-        let box_offset = load_box_offset(&mut glyphs, prefs, scale, 0)?;
+        let mut glyphs = GlyphCache::new(Rasterizer::new()?, &font(prefs, scale, [0; 2]))?;
+        let box_offset = load_box_offset(&mut glyphs, prefs, scale, [0; 2])?;
         renderer.with_loader(|mut loader| glyphs.load_common_glyphs(&mut loader));
         let (mut framebuffer, mut buffer) = (0, 0);
         // SAFETY: Alacritty loaded GL for the current main-thread context.
@@ -304,13 +311,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn box_glyphs_cover_pixel_aligned_rows() {
+    fn box_glyphs_cover_pixel_aligned_cells_with_spacing() {
         let prefs = Preferences {
             cell: [10, 21],
+            character_spacing: 2,
             ..Preferences::default()
         };
         // 21 × 1.25 = 26.25 px rows can start 27 px apart.
-        assert_eq!(box_offset(25., &prefs, 1.25), 2);
-        assert_eq!(box_offset(20., &prefs, 1.), 1);
+        assert_eq!(box_offset([10., 25.], &prefs, 1.25), [3, 2]);
+        assert_eq!(box_offset([8., 20.], &prefs, 1.), [2, 1]);
     }
 }
