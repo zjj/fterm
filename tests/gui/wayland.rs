@@ -176,6 +176,10 @@ pub fn run() -> anyhow::Result<()> {
                 .await;
                 assert_eq!(std::fs::read_to_string(input).unwrap(), "wayland-input");
                 app.update(|ctx| {
+                    let pane = ctx
+                        .element_position_by_id_at_last_frame(window_id, "pane_2")
+                        .expect("terminal pane in the new tab");
+                    assert_eq!(pane.origin().x(), 248. + 16., "sidebar to terminal gap");
                     assert!(ctx.simulate_window_event(
                         key("ctrl-shift-Q", Some("q")),
                         window_id,
