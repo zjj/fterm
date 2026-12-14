@@ -398,11 +398,11 @@ impl Preferences {
         let metrics = rasterizer.metrics(key, size)?;
         self.cell = [
             metrics.average_advance.ceil().max(1.) as u16,
-            metrics
+            (metrics
                 .line_height
                 .max(f64::from(self.font_size) * 1.35)
-                .ceil() as u16
-                + u16::from(self.line_spacing),
+                .ceil()
+                + f64::from(self.line_spacing)) as u16,
         ];
         Ok(())
     }
