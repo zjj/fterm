@@ -856,9 +856,10 @@ impl Workspace {
             || {
                 let [w, h] = self.prefs.window_size;
                 let [cw, ch] = self.prefs.cell;
-                let inset = 2. * PANE_PADDING;
-                let columns = (f32::from(w) - sidebar::DEFAULT_WIDTH - inset) / f32::from(cw);
-                let lines = (f32::from(h) - TITLE_HEIGHT - inset) / f32::from(ch);
+                let columns =
+                    (f32::from(w) - sidebar::DEFAULT_WIDTH - SIDEBAR_PANE_PADDING - PANE_PADDING)
+                        / f32::from(cw);
+                let lines = (f32::from(h) - TITLE_HEIGHT - 2. * PANE_PADDING) / f32::from(ch);
                 GridSize(
                     (columns as usize).max(2),
                     (lines as usize).max(1),
@@ -1333,6 +1334,7 @@ impl Workspace {
 }
 
 const PANE_PADDING: f32 = 12.;
+const SIDEBAR_PANE_PADDING: f32 = 16.;
 const TITLE_HEIGHT: f32 = 28.;
 
 impl Entity for Workspace {
@@ -1384,6 +1386,11 @@ impl View for Workspace {
                 1.,
                 Container::new(right.finish())
                     .with_uniform_padding(PANE_PADDING)
+                    .with_padding_left(if self.panel.hidden {
+                        PANE_PADDING
+                    } else {
+                        SIDEBAR_PANE_PADDING
+                    })
                     .finish(),
             )
             .finish(),
