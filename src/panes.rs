@@ -156,7 +156,12 @@ impl PaneNode {
                         Default::default()
                     },
                 );
-                let grid = Clipped::new(grid.finish()).finish();
+                let grid = Hoverable::new(pane.pointer.clone(), |_| {
+                    Clipped::new(grid.finish()).finish()
+                })
+                .with_cursor(Cursor::IBeam)
+                .with_propagate_drag()
+                .finish();
                 if workspace.tmux.is_some() || tab.panes.len() == 1 {
                     grid
                 } else {
