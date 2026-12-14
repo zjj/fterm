@@ -70,16 +70,24 @@ struct Surface {
     renderer: Renderer,
     glyphs: GlyphCache,
     family: String,
+    line_spacing_px: i8,
     framebuffer: u32,
     buffer: u32,
     capacity: [i32; 2],
     context: PossiblyCurrentContext,
 }
 
+fn line_spacing_px(prefs: &Preferences, scale: f32) -> i8 {
+    (f32::from(prefs.line_spacing) * scale).round() as i8
+}
+
 fn font(prefs: &Preferences, scale: f32) -> Font {
-    Font::default()
+    let mut font = Font::default()
         .with_family(prefs.font_family.clone())
-        .with_size(Size::new(prefs.font_size.into()).scale(scale))
+        .with_size(Size::new(prefs.font_size.into()).scale(scale));
+    // Alacritty uses the cell offset to extend its built-in box drawing glyphs.
+    font.offset.y = line_spacing_px(prefs, scale);
+    font
 }
 
 impl Surface {
@@ -96,7 +104,8 @@ impl Surface {
         #[cfg(target_os = "linux")]
         let context = PossiblyCurrentContext::Egl(context.make_current_surfaceless()?);
         let mut renderer = Renderer::new(&context, None)?;
-        let mut glyphs = GlyphCache::new(Rasterizer::new()?, &font(prefs, scale))?;
+        let font = font(prefs, scale);
+        let mut glyphs = GlyphCache::new(Rasterizer::new()?, &font)?;
         renderer.with_loader(|mut loader| glyphs.load_common_glyphs(&mut loader));
         let (mut framebuffer, mut buffer) = (0, 0);
         // SAFETY: Alacritty loaded GL for the current main-thread context.
@@ -108,6 +117,7 @@ impl Surface {
             renderer,
             glyphs,
             family: prefs.font_family.clone(),
+            line_spacing_px: font.offset.y,
             framebuffer,
             buffer,
             capacity: [0; 2],
@@ -128,11 +138,14 @@ impl Surface {
 
     fn prepare(&mut self, width: i32, height: i32, scale: f32, prefs: &Preferences) -> Result<()> {
         self.activate()?;
+        let line_spacing_px = line_spacing_px(prefs, scale);
         if self.family != prefs.font_family
             || self.glyphs.font_size != Size::new(prefs.font_size.into()).scale(scale)
+            || self.line_spacing_px != line_spacing_px
         {
             self.glyphs.update_font_size(&font(prefs, scale))?;
             self.family.clone_from(&prefs.font_family);
+            self.line_spacing_px = line_spacing_px;
             self.renderer
                 .with_loader(|mut loader| self.glyphs.reset_glyph_cache(&mut loader));
         }

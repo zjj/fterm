@@ -306,11 +306,14 @@ fn validate_size([width, height]: [u16; 2]) -> Result<()> {
     Ok(())
 }
 
+const MAX_LINE_SPACING: u8 = 12;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
     pub font_family: String,
     pub font_size: u8,
+    pub line_spacing: u8,
     #[serde(skip)]
     pub cell: [u16; 2],
     pub window_size: [u16; 2],
@@ -326,6 +329,7 @@ impl Default for Preferences {
             #[cfg(target_os = "linux")]
             font_family: String::new(),
             font_size: 13,
+            line_spacing: 0,
             cell: [8, 18],
             window_size: DEFAULT_SIZE,
             theme: Theme::Classic,
@@ -350,11 +354,20 @@ fn validate_shell(program: &str) -> Result<()> {
 }
 
 impl Preferences {
-    pub(super) fn measure_font(&mut self) -> Result<()> {
+    fn validate_font_dimensions(&self) -> Result<()> {
         ensure!(
             (9..=32).contains(&self.font_size),
             "Font size must be 9–32 pt"
         );
+        ensure!(
+            self.line_spacing <= MAX_LINE_SPACING,
+            "Line spacing must be 0–{MAX_LINE_SPACING} pt"
+        );
+        Ok(())
+    }
+
+    pub(super) fn measure_font(&mut self) -> Result<()> {
+        self.validate_font_dimensions()?;
         #[cfg(target_os = "macos")]
         {
             let faces = font_collection::create_for_family(&self.font_family)
@@ -388,7 +401,8 @@ impl Preferences {
             metrics
                 .line_height
                 .max(f64::from(self.font_size) * 1.35)
-                .ceil() as u16,
+                .ceil() as u16
+                + u16::from(self.line_spacing),
         ];
         Ok(())
     }
@@ -412,10 +426,7 @@ impl Preferences {
             Ok(bytes) => {
                 let prefs: Self = serde_json::from_slice(&bytes)?;
                 validate_size(prefs.window_size)?;
-                ensure!(
-                    (9..=32).contains(&prefs.font_size),
-                    "Font size must be 9–32 pt"
-                );
+                prefs.validate_font_dimensions()?;
                 Ok(prefs)
             }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
@@ -424,6 +435,7 @@ impl Preferences {
     }
     fn save(&self, path: &Path) -> Result<()> {
         validate_size(self.window_size)?;
+        self.validate_font_dimensions()?;
         if let Some(shell) = &self.shell {
             validate_shell(shell)?;
         }
@@ -525,6 +537,8 @@ pub struct SettingsPanel {
     font: MouseStateHandle,
     smaller: MouseStateHandle,
     larger: MouseStateHandle,
+    tighter: MouseStateHandle,
+    looser: MouseStateHandle,
     font_scroll: ClippedScrollStateHandle,
     themes: [MouseStateHandle; 8],
     shells: [MouseStateHandle; 5],
@@ -602,6 +616,7 @@ impl Workspace {
             }
             if prefs.font_family != store.prefs.font_family
                 || prefs.font_size != store.prefs.font_size
+                || prefs.line_spacing != store.prefs.line_spacing
             {
                 prefs.measure_font()?;
             } else {
@@ -763,6 +778,34 @@ impl Workspace {
                         ));
                     }
                 } else {
+                    col.add_child(
+                        Flex::row()
+                            .with_spacing(6.)
+                            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                            .with_child(Expanded::new(1., text("Line spacing", 14., c.fg)).finish())
+                            .with_child(item(
+                                &self.settings.tighter,
+                                "line_spacing_tighter",
+                                false,
+                                text("−", 13., c.fg),
+                                Action::Apply(Preferences {
+                                    line_spacing: prefs.line_spacing.saturating_sub(1),
+                                    ..prefs.clone()
+                                }),
+                            ))
+                            .with_child(text(&format!("+{} pt", prefs.line_spacing), 12., c.fg))
+                            .with_child(item(
+                                &self.settings.looser,
+                                "line_spacing_looser",
+                                false,
+                                text("+", 13., c.fg),
+                                Action::Apply(Preferences {
+                                    line_spacing: (prefs.line_spacing + 1).min(MAX_LINE_SPACING),
+                                    ..prefs.clone()
+                                }),
+                            ))
+                            .finish(),
+                    );
                     col.add_child(text(
                         "Choose an installed monospace font. Changes apply to all panes.",
                         12.,
@@ -1101,6 +1144,31 @@ mod tests {
         assert_eq!(loaded, prefs);
         loaded.font_family = "fterm Missing Font".into();
         assert!(loaded.measure_font().is_err());
+    }
+
+    #[test]
+    fn line_spacing_defaults_to_zero_and_only_changes_cell_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"font_size":13}"#).unwrap();
+        let mut prefs = Preferences::load(&path).unwrap();
+        assert_eq!(prefs.line_spacing, 0);
+        let (_, mono) = default_fonts().unwrap();
+        assert_eq!(resolve_font(&mut prefs, mono), None);
+        let [width, height] = prefs.cell;
+
+        prefs.line_spacing = 4;
+        prefs.measure_font().unwrap();
+        assert_eq!(prefs.cell, [width, height + 4]);
+        prefs.save(&path).unwrap();
+        let mut loaded = Preferences::load(&path).unwrap();
+        loaded.measure_font().unwrap();
+        assert_eq!(loaded, prefs);
+
+        loaded.line_spacing = MAX_LINE_SPACING + 1;
+        assert!(loaded.save(&path).is_err());
+        fs::write(&path, br#"{"line_spacing":13}"#).unwrap();
+        assert!(Preferences::load(&path).is_err());
     }
 
     #[test]
