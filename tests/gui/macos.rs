@@ -580,11 +580,11 @@ pub fn run() -> anyhow::Result<()> {
                 assert!(ctx.element_position_by_id_at_last_frame(id,"tab_2").is_some());
                 println!("Split panes: resize, nested layout, sidebar focus, context menu, collapse and tab restore passed");
             });
-            let output=std::env::temp_dir().join(format!("fterm-size-{}",uuid::Uuid::new_v4()));
+            let output=settings_dir.path().join("pane-size");
             let size_window=app.update(|ctx|{
                 let previous=ctx.window_ids().collect::<Vec<_>>();
                 let shell=tty::Shell::new("/bin/sh".into(),vec!["-c".into(),
-                    "read line; stty size > \"$1\"; read line; stty size >> \"$1\"; IFS= read -r line; { stty size; printf '%s' \"$line\"; } >> \"$1\"; read line".into(),"sh".into(),output.to_str().unwrap().into()]);
+                    "for step in baseline right left; do read line; stty size >> \"$1\"; done; IFS= read -r line; { stty size; printf '%s' \"$line\"; } >> \"$1\"; read line".into(),"sh".into(),output.to_str().unwrap().into()]);
                 fterm::open(ctx,Some(shell),false);
                 ctx.window_ids().find(|w|!previous.contains(w)).unwrap()
             });
@@ -607,18 +607,26 @@ pub fn run() -> anyhow::Result<()> {
                 assert!(ctx.simulate_window_event(event,size_window,ctx.presenter(size_window).unwrap()));
             };
             let before_zoom=std::fs::read(&settings_path).unwrap();
+            app.update(|ctx|ctx.simulate_window_event(key("enter"),size_window,ctx.presenter(size_window).unwrap()));
+            wait().await;
+            let baseline=std::fs::read_to_string(&output).expect("left pane did not receive Enter");
+            let parse_size=|line:&str| {
+                let (rows,cols)=line.trim().split_once(' ').expect("stty rows and columns");
+                (rows.parse::<usize>().unwrap(),cols.trim().parse::<usize>().unwrap())
+            };
+            let (rows,cols)=parse_size(&baseline);
             app.update(|ctx|zoom(ctx,800.,true,1.,false));
             wait().await;
             app.update(|ctx|ctx.simulate_window_event(key("enter"),size_window,ctx.presenter(size_window).unwrap()));
             wait().await;
-            assert_eq!(std::fs::read_to_string(&output).unwrap(),"33 37\n","zooming the right pane changed left geometry or keyboard focus");
+            assert_eq!(std::fs::read_to_string(&output).unwrap(),baseline.repeat(2),"zooming the right pane changed left geometry or keyboard focus");
             app.update(|ctx|zoom(ctx,320.,false,1.,false));
             wait().await;
             app.update(|ctx|ctx.simulate_window_event(key("enter"),size_window,ctx.presenter(size_window).unwrap()));
             wait().await;
             let sizes=std::fs::read_to_string(&output).unwrap();
-            let larger:Vec<usize>=sizes.lines().nth(1).unwrap().split_whitespace().map(|v|v.parse().unwrap()).collect();
-            assert!(larger[0]<33 && larger[1]<37,"Ctrl-scroll did not enlarge left pane text: {sizes}");
+            let (zoom_rows,zoom_cols)=parse_size(sizes.lines().nth(2).expect("left pane size after zoom"));
+            assert!(zoom_rows<rows && zoom_cols<cols,"Ctrl-scroll did not enlarge left pane text: {sizes}");
             app.update(|ctx|{
                 zoom(ctx,320.,true,-20.,true);
                 zoom(ctx,320.,true,-20.,true);
@@ -638,7 +646,7 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             let dimensions=std::fs::read_to_string(&output).expect("focused pane did not receive Enter");
             std::fs::remove_file(&output).unwrap();
-            assert_eq!(dimensions,format!("{sizes}33 37\n中文e\u{301}👩‍💻"));
+            assert_eq!(dimensions,format!("{sizes}{baseline}中文e\u{301}👩‍💻"));
             println!("Resized split PTY: {}",dimensions.trim());
             app.update(|ctx|{
                 assert!(ctx.simulate_window_event(key("cmd-,"),size_window,ctx.presenter(size_window).unwrap()));
