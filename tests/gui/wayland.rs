@@ -269,6 +269,18 @@ pub fn run() -> anyhow::Result<()> {
                 .await;
                 app.update(|ctx| click(ctx, window_id, "preferences"));
                 wait_for(|| app.update(|ctx| visible(ctx, window_id, "settings_done"))).await;
+                app.update(|ctx| click(ctx, window_id, "nav_shortcuts"));
+                wait_for(|| app.update(|ctx| visible(ctx, window_id, "hint_shortcut"))).await;
+                app.update(|ctx| click(ctx, window_id, "hint_shortcut"));
+                app.update(|ctx| {
+                    assert!(ctx.simulate_window_event(
+                        key("ctrl-shift-K", Some("k")), window_id, ctx.presenter(window_id).unwrap(),
+                    ));
+                });
+                wait_for(|| {
+                    let prefs: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
+                    prefs["hint_shortcut"]["key"] == "k"
+                }).await;
                 app.update(|ctx| click(ctx, window_id, "settings_done"));
                 wait_for(|| app.update(|ctx| !visible(ctx, window_id, "popup"))).await;
                 for shown in [false, true] {
@@ -291,7 +303,7 @@ pub fn run() -> anyhow::Result<()> {
                 };
                 app.update(|ctx| {
                     assert!(ctx.simulate_window_event(
-                        key("ctrl-shift-J", Some("j")),
+                        key("ctrl-shift-K", Some("k")),
                         window_id,
                         ctx.presenter(window_id).unwrap(),
                     ));
@@ -314,6 +326,11 @@ pub fn run() -> anyhow::Result<()> {
                     capture_hints(ctx);
                 });
                 wait_for(|| rx.try_recv().is_ok_and(|frame| !has_badges(frame))).await;
+                app.update(|ctx| click(ctx, window_id, "preferences"));
+                wait_for(|| app.update(|ctx| visible(ctx, window_id, "default_hint_shortcut"))).await;
+                app.update(|ctx| click(ctx, window_id, "default_hint_shortcut"));
+                app.update(|ctx| click(ctx, window_id, "settings_done"));
+                wait_for(|| app.update(|ctx| !visible(ctx, window_id, "popup"))).await;
                 app.update(|ctx| {
                     for event in [
                         Event::TypedCharacters {

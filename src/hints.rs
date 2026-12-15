@@ -42,16 +42,57 @@ impl Target {
 
 pub(super) type Visible = Rc<RefCell<Vec<Target>>>;
 
-pub(super) fn is_shortcut(key: &Keystroke) -> bool {
-    key.key.eq_ignore_ascii_case("j")
-        && key.shift
-        && !key.alt
-        && !key.meta
-        && if cfg!(target_os = "macos") {
-            key.cmd && !key.ctrl
-        } else {
-            key.ctrl && !key.cmd
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "Keystroke")]
+pub(super) struct Shortcut(Keystroke);
+
+impl Default for Shortcut {
+    fn default() -> Self {
+        Self(Keystroke {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: cfg!(target_os = "linux"),
+            shift: true,
+            key: "j".into(),
+            ..Default::default()
+        })
+    }
+}
+
+impl TryFrom<Keystroke> for Shortcut {
+    type Error = &'static str;
+
+    fn try_from(mut key: Keystroke) -> Result<Self, Self::Error> {
+        key.key.make_ascii_lowercase();
+        let modified = (cfg!(target_os = "macos") && key.cmd)
+            || (!key.cmd && key.ctrl && (key.shift || key.alt));
+        if key.meta || !modified || !matches!(key.key.as_bytes(), [b'a'..=b'z']) {
+            return Err("Use a letter with the modifiers shown above.");
         }
+        if crate::is_app_shortcut(&key)
+            && (matches!(
+                key.key.as_str(),
+                "q" | "n" | "t" | "d" | "w" | "c" | "v" | "f" | "g"
+            ) || (key.shift && key.key == "b"))
+        {
+            return Err("This shortcut is already in use.");
+        }
+        Ok(Self(key))
+    }
+}
+
+impl Shortcut {
+    pub(super) fn matches(&self, key: &Keystroke) -> bool {
+        self.0.key.eq_ignore_ascii_case(&key.key)
+            && self.0.cmd == key.cmd
+            && self.0.ctrl == key.ctrl
+            && self.0.shift == key.shift
+            && self.0.alt == key.alt
+            && !key.meta
+    }
+
+    pub(super) fn displayed(&self) -> String {
+        self.0.displayed()
+    }
 }
 
 pub(super) struct Mode {
@@ -253,11 +294,22 @@ mod tests {
             ctrl: true,
             ..key("j")
         };
-        assert!(!crate::is_app_shortcut(&key));
+        let default = Shortcut::default();
+        assert!(!default.matches(&key));
+        assert!(Shortcut::try_from(key.clone()).is_err());
         key.shift = true;
         key.ctrl = cfg!(target_os = "linux");
         key.cmd = cfg!(target_os = "macos");
-        assert!(is_shortcut(&key));
-        assert!(crate::is_app_shortcut(&key));
+        assert!(default.matches(&key));
+        key.key = "T".into();
+        assert!(Shortcut::try_from(key.clone()).is_err());
+        key.key = "K".into();
+        let custom = Shortcut::try_from(key.clone()).unwrap();
+        assert!(custom.matches(&key));
+        assert!(!default.matches(&key));
+        assert_eq!(
+            serde_json::from_value::<Shortcut>(serde_json::to_value(&custom).unwrap()).unwrap(),
+            custom
+        );
     }
 }

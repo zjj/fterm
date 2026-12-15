@@ -383,6 +383,7 @@ pub struct Preferences {
     pub window_size: [u16; 2],
     pub theme: Theme,
     pub sidebar_size: SidebarSize,
+    pub(super) hint_shortcut: crate::hints::Shortcut,
     pub shell: Option<String>,
     pub login_shell: bool,
 }
@@ -400,6 +401,7 @@ impl Default for Preferences {
             window_size: DEFAULT_SIZE,
             theme: Theme::Classic,
             sidebar_size: SidebarSize::Default,
+            hint_shortcut: Default::default(),
             shell: None,
             login_shell: true,
         }
@@ -597,6 +599,7 @@ pub fn install(ctx: &mut AppContext, path: PathBuf) {
 pub enum Field {
     Shell,
     Size,
+    HintShortcut,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -606,13 +609,16 @@ pub enum Page {
     Font,
     Window,
     Shell,
+    Shortcuts,
     About,
 }
 
 #[derive(Default)]
 pub struct SettingsPanel {
     page: Page,
-    navigation: [MouseStateHandle; 5],
+    navigation: [MouseStateHandle; 6],
+    hint_shortcut: MouseStateHandle,
+    default_hint_shortcut: MouseStateHandle,
     fonts: Vec<(String, MouseStateHandle)>,
     pub choosing_font: bool,
     font: MouseStateHandle,
@@ -676,6 +682,7 @@ impl Workspace {
         let mut prefs = self.prefs.clone();
         match &self.settings.edit {
             None => return self.panel.cancel(),
+            Some((Field::HintShortcut, _)) => return,
             Some((Field::Shell, path)) => prefs.shell = Some(path.clone()),
             Some((Field::Size, input)) => {
                 let size = input
@@ -785,13 +792,14 @@ impl Workspace {
             (Page::Font, "Font", "nav_font"),
             (Page::Window, "Window", "nav_window"),
             (Page::Shell, "Shell", "nav_shell"),
+            (Page::Shortcuts, "Shortcuts", "nav_shortcuts"),
             (Page::About, "About", "nav_about"),
         ]) {
             let selected = self.settings.page == page;
             let label = text(label, 13., if selected { c.fg } else { c.muted });
             navigation.add_child(
                 Expanded::new(
-                    1.,
+                    if page == Page::Shortcuts { 1.35 } else { 1. },
                     item(mouse, id, selected, label, Action::SettingsPage(page)),
                 )
                 .finish(),
@@ -803,6 +811,47 @@ impl Workspace {
             .with_spacing(10.)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
         match self.settings.page {
+            Page::Shortcuts => {
+                let recording = matches!(self.settings.edit, Some((Field::HintShortcut, _)));
+                let binding = if recording {
+                    "Press shortcut…".to_owned()
+                } else {
+                    prefs.hint_shortcut.displayed()
+                };
+                col.add_child(
+                    Flex::row()
+                        .with_spacing(8.)
+                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                        .with_child(
+                            Expanded::new(1., text("Show keyboard hints", 14., c.fg)).finish(),
+                        )
+                        .with_child(item(
+                            &self.settings.hint_shortcut,
+                            "hint_shortcut",
+                            recording,
+                            text(&binding, 13., c.fg),
+                            Action::EditSetting(Field::HintShortcut),
+                        ))
+                        .with_child(item(
+                            &self.settings.default_hint_shortcut,
+                            "default_hint_shortcut",
+                            false,
+                            text("Default", 12., c.fg),
+                            Action::Apply(Preferences {
+                                hint_shortcut: Default::default(),
+                                ..prefs.clone()
+                            }),
+                        ))
+                        .finish(),
+                );
+                let help = if cfg!(target_os = "macos") {
+                    "Click the shortcut and press ⌘, Ctrl+Shift or Ctrl+Option with a letter."
+                } else {
+                    "Click the shortcut and press Ctrl+Shift or Ctrl+Alt with a letter."
+                };
+                col.add_child(text(help, 12., c.muted));
+                col.add_child(text("Press Esc to cancel.", 12., c.muted));
+            }
             Page::Font => {
                 let mut fonts = Flex::row()
                     .with_spacing(6.)

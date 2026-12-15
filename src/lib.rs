@@ -1321,9 +1321,32 @@ impl Workspace {
             && self.marked.is_empty()
     }
 
+    fn recording_shortcut(&self) -> bool {
+        matches!(self.panel.menu, Some(Menu::Settings))
+            && matches!(self.settings.edit, Some((settings::Field::HintShortcut, _)))
+    }
+
     fn key(&mut self, k: &Keystroke, sequence: Option<&String>, ctx: &mut ViewContext<Self>) {
         let tmux_prefix = std::mem::take(&mut self.tmux_prefix);
-        if hints::is_shortcut(k) {
+        if self.recording_shortcut() {
+            if k.key == "escape" {
+                self.settings.edit = None;
+                self.settings.error = None;
+            } else {
+                match hints::Shortcut::try_from(k.clone()) {
+                    Ok(hint_shortcut) => self.save_preferences(
+                        Preferences {
+                            hint_shortcut,
+                            ..self.prefs.clone()
+                        },
+                        ctx,
+                    ),
+                    Err(error) => self.settings.error = Some(error.into()),
+                }
+            }
+            return;
+        }
+        if self.prefs.hint_shortcut.matches(k) {
             if self.hints.take().is_none() && self.can_hint() {
                 self.hints = hints::Mode::new(&self.hint_targets.borrow());
             }
@@ -1657,6 +1680,8 @@ impl View for Workspace {
             child: content,
             empty: self.current().is_none(),
             hinting: self.hints.is_some() && self.can_hint(),
+            recording_shortcut: self.recording_shortcut(),
+            hint_shortcut: self.prefs.hint_shortcut.clone(),
             hint_targets: self.hint_targets.clone(),
         }
         .finish()
@@ -2027,9 +2052,6 @@ fn copy_text(ctx: &mut ViewContext<Workspace>, text: &str) {
 }
 
 fn is_app_shortcut(key: &Keystroke) -> bool {
-    if hints::is_shortcut(key) {
-        return true;
-    }
     #[cfg(target_os = "macos")]
     {
         key.cmd

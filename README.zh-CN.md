@@ -102,7 +102,7 @@ Linux Wayland 下，可用 `./target/debug/fterm --borderless` 启动，不显�
 | 向右 / 向下分屏 | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+Alt+D` |
 | 关闭当前窗格 | `⌘W` | `Ctrl+Shift+W` |
 | 在当前窗格中查找 | `⌘F` | `Ctrl+Shift+F` |
-| 显示键盘提示（工作区、标签、分组、tmux 会话、分屏窗格） | `⌘⇧J` | `Ctrl+Shift+J` |
+| 显示键盘提示（工作区、标签、分组、tmux 会话、分屏窗格，可在 Settings → Shortcuts 修改） | `⌘⇧J` | `Ctrl+Shift+J` |
 | 打开设置 | `⌘,` | `Ctrl+Shift+,` |
 | 复制 / 粘贴 | `⌘C` / `⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 

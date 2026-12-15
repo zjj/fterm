@@ -128,6 +128,8 @@ pub(super) struct WorkspaceInput {
     pub child: Box<dyn Element>,
     pub empty: bool,
     pub hinting: bool,
+    pub recording_shortcut: bool,
+    pub hint_shortcut: crate::hints::Shortcut,
     pub hint_targets: crate::hints::Visible,
 }
 
@@ -157,11 +159,27 @@ impl Element for WorkspaceInput {
         app: &AppContext,
     ) -> bool {
         let raw = event.raw_event();
-        if self.hinting {
+        if let Event::KeyDown {
+            keystroke,
+            details,
+            is_composing: false,
+            ..
+        } = raw
+            && (self.recording_shortcut || keystroke.ctrl || keystroke.cmd)
+        {
+            let key = shortcut_key(keystroke, details.key_without_modifiers.as_deref());
+            if self.recording_shortcut || self.hint_shortcut.matches(&key) {
+                ctx.dispatch_typed_action(Action::Key(key, None));
+                return true;
+            }
+        }
+        if self.hinting || self.recording_shortcut {
             if dispatch_keyboard(raw, ctx, None, true) {
                 return true;
             }
-            if raw.mouse_down_position().is_some() || matches!(raw, Event::ScrollWheel { .. }) {
+            if self.hinting
+                && (raw.mouse_down_position().is_some() || matches!(raw, Event::ScrollWheel { .. }))
+            {
                 ctx.dispatch_typed_action(Action::CancelHints);
             }
         }
@@ -508,6 +526,17 @@ impl Element for Grid {
     }
 }
 
+fn shortcut_key(
+    key: &warpui::keymap::Keystroke,
+    unmodified: Option<&str>,
+) -> warpui::keymap::Keystroke {
+    let mut key = key.clone();
+    if cfg!(target_os = "linux") {
+        key.key = unmodified.unwrap_or(&key.key).to_ascii_lowercase();
+    }
+    key
+}
+
 fn dispatch_keyboard(
     event: &Event,
     ctx: &mut EventContext,
@@ -521,18 +550,7 @@ fn dispatch_keyboard(
             chars,
             details,
         } => {
-            #[cfg(target_os = "linux")]
-            let shortcut_key = {
-                let mut key = keystroke.clone();
-                key.key = details
-                    .key_without_modifiers
-                    .as_deref()
-                    .unwrap_or(&key.key)
-                    .to_ascii_lowercase();
-                key
-            };
-            #[cfg(target_os = "macos")]
-            let shortcut_key = keystroke.clone();
+            let shortcut_key = shortcut_key(keystroke, details.key_without_modifiers.as_deref());
             let shortcut = is_app_shortcut(&shortcut_key);
             if hinting {
                 ctx.dispatch_typed_action(Action::Key(

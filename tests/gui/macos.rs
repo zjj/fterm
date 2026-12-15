@@ -163,8 +163,36 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             app.update(|ctx|{
                 assert!(ctx.element_position_by_id_at_last_frame(id,"font_picker").is_none());
-                choose(ctx,id,"nav_font");
+                choose(ctx,id,"nav_shortcuts");
             });
+            wait().await;
+            app.update(|ctx| choose(ctx, id, "hint_shortcut"));
+            wait().await;
+            let saved_hint = || {
+                let prefs: serde_json::Value = serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+                prefs["hint_shortcut"].clone()
+            };
+            app.update(|ctx| {
+                for shortcut in ["cmd-t", "cmd-shift-K"] {
+                    assert!(ctx.simulate_window_event(key(shortcut), id, ctx.presenter(id).unwrap()));
+                }
+            });
+            wait().await;
+            let custom = saved_hint();
+            assert_eq!(custom["key"], "k");
+            assert_eq!(custom["cmd"], true);
+            assert_eq!(custom["shift"], true);
+            app.update(|ctx| choose(ctx, id, "hint_shortcut"));
+            wait().await;
+            app.update(|ctx| {
+                assert!(ctx.simulate_window_event(key("escape"), id, ctx.presenter(id).unwrap()));
+            });
+            wait().await;
+            assert_eq!(saved_hint(), custom);
+            app.update(|ctx| choose(ctx, id, "default_hint_shortcut"));
+            wait().await;
+            assert_eq!(saved_hint()["key"], "j");
+            app.update(|ctx| choose(ctx, id, "nav_font"));
             wait().await;
             app.update(|ctx|choose(ctx,id,"font_picker"));
             wait().await;
