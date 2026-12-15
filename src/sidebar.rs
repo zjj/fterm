@@ -825,25 +825,32 @@ impl Workspace {
         let toggle = active
             && (folder.workspace.ssh.is_none() || folder.connection.is_some())
             && !self.restore_pending(id);
-        let title = if folder.workspace.ssh.is_some() {
-            let state = match &folder.connection {
-                Some(c) if c.transport.is_some() => "● SSH",
-                Some(_) => "SSH…",
-                None => "○ SSH",
+        let (title, connected) = if folder.workspace.ssh.is_some() {
+            let (state, connected) = match &folder.connection {
+                Some(c) if c.transport.is_some() => ("● SSH", true),
+                Some(_) => ("SSH…", false),
+                None => ("○ SSH", false),
             };
-            format!("{state}  {}", folder.workspace.name)
+            (format!("{state}  {}", folder.workspace.name), connected)
         } else {
-            folder.workspace.name.clone()
+            (folder.workspace.name.clone(), false)
         };
         let text = Text::new_inline(title, self.ui, 13.)
             .with_color(if active { colors.fg } else { colors.muted })
-            .with_clip(ClipConfig::ellipsis())
-            .finish();
+            .with_clip(ClipConfig::ellipsis());
+        let text = if connected {
+            text.with_single_highlight(
+                Highlight::new().with_foreground_color(ColorU::from_u32(colors.ansi[0][2])),
+                vec![0],
+            )
+        } else {
+            text
+        };
         let title = Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_spacing(6.)
             .with_child(icon(colors, "folder.svg", 16.))
-            .with_child(Expanded::new(1., text).finish())
+            .with_child(Expanded::new(1., text.finish()).finish())
             .finish();
         let title = Hoverable::new(folder.label.clone(), move |state| {
             Container::new(title)
