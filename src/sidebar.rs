@@ -2395,6 +2395,13 @@ impl Workspace {
         else {
             return stack.finish();
         };
+        if matches!(menu, Menu::Settings) {
+            stack = stack.with_child(
+                Rect::new()
+                    .with_background(Fill::Solid(ColorU::new(0, 0, 0, 72)))
+                    .finish(),
+            );
+        }
         let at = |pos| {
             OffsetPositioning::offset_from_parent(
                 pos,

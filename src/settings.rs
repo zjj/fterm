@@ -736,6 +736,16 @@ impl Workspace {
     pub fn preferences_panel(&self) -> Box<dyn Element> {
         let c = self.colors;
         let prefs = &self.prefs;
+        let radius = |size| CornerRadius::with_all(Radius::Pixels(size));
+        let accent_ink = if 299 * u32::from(c.accent.r)
+            + 587 * u32::from(c.accent.g)
+            + 114 * u32::from(c.accent.b)
+            > 140_000
+        {
+            ColorU::from_u32(0x101418ff)
+        } else {
+            ColorU::from_u32(0xffffffff)
+        };
         let text = |label: &str, size, color| {
             Text::new_inline(label.to_owned(), self.ui, size)
                 .with_clip(ClipConfig::ellipsis())
@@ -747,22 +757,34 @@ impl Workspace {
                     selected: bool,
                     child: Box<dyn Element>,
                     action: Action| {
+            let navigation = matches!(action, Action::SettingsPage(_));
+            let primary = matches!(action, Action::Dismiss);
             let row = Hoverable::new(mouse.clone(), move |state| {
+                let hovered = state.is_hovered();
+                let (background, border) = if primary {
+                    (
+                        mix(c.accent, accent_ink, if hovered { 10 } else { 0 }),
+                        c.accent,
+                    )
+                } else if selected {
+                    (
+                        mix(c.surface(), c.accent, if hovered { 25 } else { 17 }),
+                        c.accent,
+                    )
+                } else if navigation {
+                    (c.overlay(if hovered { 18 } else { 0 }), c.overlay(0))
+                } else {
+                    (
+                        c.overlay(if hovered { 24 } else { 9 }),
+                        c.overlay(if hovered { 58 } else { 30 }),
+                    )
+                };
                 Container::new(child)
-                    .with_uniform_padding(7.)
-                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
-                    .with_border(Border::all(1.).with_border_fill(if selected {
-                        Fill::Solid(c.accent)
-                    } else {
-                        Fill::Solid(c.overlay(28))
-                    }))
-                    .with_background_color(c.overlay(if state.is_hovered() {
-                        28
-                    } else if selected {
-                        16
-                    } else {
-                        0
-                    }))
+                    .with_horizontal_padding(if primary { 18. } else { 10. })
+                    .with_vertical_padding(8.)
+                    .with_corner_radius(radius(8.))
+                    .with_border(Border::all(1.).with_border_fill(Fill::Solid(border)))
+                    .with_background_color(background)
                     .finish()
             })
             .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
@@ -771,22 +793,29 @@ impl Workspace {
             SavePosition::new(row, id).for_single_frame().finish()
         };
         let mut panel = Flex::column()
-            .with_spacing(12.)
+            .with_spacing(16.)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
         panel.add_child(
             Flex::row()
+                .with_spacing(12.)
                 .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_child(Expanded::new(1., text("Settings", 19., c.fg)).finish())
+                .with_child(
+                    ConstrainedBox::new(Icon::new("gear.svg", c.accent).finish())
+                        .with_width(24.)
+                        .with_height(24.)
+                        .finish(),
+                )
+                .with_child(Expanded::new(1., text("Settings", 24., c.fg)).finish())
                 .with_child(item(
                     &self.settings.done,
                     "settings_done",
                     false,
-                    text("Done", 12., c.fg),
+                    text("Done", 13., accent_ink),
                     Action::Dismiss,
                 ))
                 .finish(),
         );
-        let mut navigation = Flex::row().with_spacing(6.);
+        let mut navigation = Flex::row().with_spacing(4.);
         for (mouse, (page, label, id)) in self.settings.navigation.iter().zip([
             (Page::Theme, "Theme", "nav_theme"),
             (Page::Font, "Font", "nav_font"),
@@ -796,7 +825,11 @@ impl Workspace {
             (Page::About, "About", "nav_about"),
         ]) {
             let selected = self.settings.page == page;
-            let label = text(label, 13., if selected { c.fg } else { c.muted });
+            let label = ConstrainedBox::new(
+                Align::new(text(label, 13., if selected { c.fg } else { c.muted })).finish(),
+            )
+            .with_height(18.)
+            .finish();
             navigation.add_child(
                 Expanded::new(
                     if page == Page::Shortcuts { 1.35 } else { 1. },
@@ -805,10 +838,33 @@ impl Workspace {
                 .finish(),
             );
         }
-        panel.add_child(navigation.finish());
+        panel.add_child(
+            Container::new(navigation.finish())
+                .with_uniform_padding(4.)
+                .with_corner_radius(radius(11.))
+                .with_background_color(c.bg)
+                .finish(),
+        );
+        let input_field = |input: &str, font| {
+            let input = Text::new_inline(format!("{input}{}│", self.marked), font, 14.)
+                .with_color(c.fg)
+                .with_clip(ClipConfig::start())
+                .copy_value(input.to_owned());
+            Container::new(Align::new(input).left().finish())
+                .with_horizontal_padding(12.)
+                .with_vertical_padding(10.)
+                .with_background_color(c.bg)
+                .with_border(Border::all(1.).with_border_fill(Fill::Solid(c.accent)))
+                .with_corner_radius(radius(8.))
+                .finish()
+        };
         let mut col = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
-            .with_spacing(10.)
+            .with_spacing(if self.settings.page == Page::Theme {
+                10.
+            } else {
+                14.
+            })
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
         match self.settings.page {
             Page::Shortcuts => {
@@ -823,7 +879,7 @@ impl Workspace {
                         .with_spacing(8.)
                         .with_cross_axis_alignment(CrossAxisAlignment::Center)
                         .with_child(
-                            Expanded::new(1., text("Show keyboard hints", 14., c.fg)).finish(),
+                            Expanded::new(1., text("Show keyboard hints", 17., c.fg)).finish(),
                         )
                         .with_child(item(
                             &self.settings.hint_shortcut,
@@ -849,14 +905,14 @@ impl Workspace {
                 } else {
                     "Click the shortcut and press Ctrl+Shift or Ctrl+Alt with a letter."
                 };
-                col.add_child(text(help, 12., c.muted));
-                col.add_child(text("Press Esc to cancel.", 12., c.muted));
+                col.add_child(text(help, 13., c.muted));
+                col.add_child(text("Press Esc to cancel.", 13., c.muted));
             }
             Page::Font => {
                 let mut fonts = Flex::row()
                     .with_spacing(6.)
                     .with_cross_axis_alignment(CrossAxisAlignment::Center);
-                fonts.add_child(text("Terminal font", 14., c.fg));
+                fonts.add_child(text("Terminal font", 17., c.fg));
                 fonts.add_child(
                     Expanded::new(
                         1.,
@@ -995,7 +1051,7 @@ impl Workspace {
                             .finish(),
                     );
                     col.add_child(text(
-                        "Choose an installed monospace font. Changes apply to all panes.",
+                        "Character spacing adds space between columns without stretching glyphs.",
                         12.,
                         c.muted,
                     ));
@@ -1008,7 +1064,7 @@ impl Workspace {
                     Flex::row()
                         .with_spacing(6.)
                         .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                        .with_child(Expanded::new(1., text("New window size", 14., c.fg)).finish())
+                        .with_child(Expanded::new(1., text("New window size", 17., c.fg)).finish())
                         .with_child(item(
                             &self.settings.size,
                             "window_size",
@@ -1029,16 +1085,7 @@ impl Workspace {
                         .finish(),
                 );
                 if let Some((Field::Size, input)) = &self.settings.edit {
-                    col.add_child(
-                        Align::new(
-                            Text::new_inline(format!("{input}{}│", self.marked), self.ui, 13.)
-                                .with_color(c.fg)
-                                .with_clip(ClipConfig::start())
-                                .copy_value(input.clone()),
-                        )
-                        .left()
-                        .finish(),
-                    );
+                    col.add_child(input_field(input, self.ui));
                     col.add_child(text(
                         "Type 1200x720 (width x height). Return to save, Esc to cancel.",
                         12.,
@@ -1047,41 +1094,49 @@ impl Workspace {
                 } else {
                     col.add_child(text(
                         "Applies to new and restored windows. Open windows keep their size.",
-                        12.,
+                        13.,
                         c.muted,
                     ));
                 }
             }
             Page::Theme => {
                 for (row_index, pair) in THEMES.chunks(2).enumerate() {
-                    let mut row = Flex::row().with_spacing(8.);
+                    let mut row = Flex::row().with_spacing(12.);
                     for (j, &theme) in pair.iter().enumerate() {
                         let preview = theme.colors();
                         let selected = theme == prefs.theme;
-                        let mut sample = Flex::row()
-                            .with_spacing(3.)
-                            .with_cross_axis_alignment(CrossAxisAlignment::Center);
-                        sample.add_child(
-                            Expanded::new(1., text(preview.name, 12., preview.fg)).finish(),
-                        );
-                        for n in 1..=5 {
-                            sample.add_child(
-                                ConstrainedBox::new(
-                                    Rect::new()
-                                        .with_background(Fill::Solid(ColorU::from_u32(
-                                            preview.ansi[0][n],
-                                        )))
-                                        .finish(),
-                                )
-                                .with_width(8.)
-                                .with_height(12.)
-                                .finish(),
+                        let mut title = Flex::row()
+                            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                            .with_child(
+                                Expanded::new(1., text(preview.name, 14., preview.fg)).finish(),
                             );
+                        if selected {
+                            title.add_child(text("✓", 14., preview.fg));
                         }
-                        let card = Container::new(sample.finish())
-                            .with_uniform_padding(6.)
+                        let mut swatches = Flex::row().with_spacing(4.);
+                        for color in preview.ansi[0] {
+                            let swatch = Container::new(Rect::new().finish())
+                                .with_corner_radius(radius(3.))
+                                .with_background_color(ColorU::from_u32(color))
+                                .finish();
+                            swatches.add_child(Expanded::new(1., swatch).finish());
+                        }
+                        let sample = Flex::column()
+                            .with_main_axis_size(MainAxisSize::Min)
+                            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+                            .with_spacing(8.)
+                            .with_child(title.finish())
+                            .with_child(
+                                ConstrainedBox::new(swatches.finish())
+                                    .with_height(9.)
+                                    .finish(),
+                            )
+                            .finish();
+                        let card = Container::new(sample)
+                            .with_horizontal_padding(12.)
+                            .with_vertical_padding(8.)
                             .with_background_color(preview.bg)
-                            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+                            .with_corner_radius(radius(6.))
                             .finish();
                         row.add_child(
                             Expanded::new(
@@ -1133,8 +1188,8 @@ impl Workspace {
                         .with_child(
                             SavePosition::new(
                                 ConstrainedBox::new(icon)
-                                    .with_width(64.)
-                                    .with_height(64.)
+                                    .with_width(80.)
+                                    .with_height(80.)
                                     .finish(),
                                 "about_icon",
                             )
@@ -1150,13 +1205,13 @@ impl Workspace {
                 }
             }
             Page::Shell => {
-                col.add_child(text("Startup shell", 14., c.fg));
+                col.add_child(text("Startup shell", 17., c.fg));
                 col.add_child(text(
                     "Applies to new windows, tabs and panes. Running shells stay open.",
-                    12.,
+                    13.,
                     c.muted,
                 ));
-                let mut shell_row = Flex::row().with_spacing(6.);
+                let mut shell_row = Flex::row().with_spacing(8.);
                 let fish = [
                     "/opt/homebrew/bin/fish",
                     "/usr/local/bin/fish",
@@ -1184,7 +1239,7 @@ impl Workspace {
                         &self.settings.shells[i],
                         label,
                         prefs.shell.as_deref() == path,
-                        text(label, 12., c.fg),
+                        text(label, 13., c.fg),
                         Action::Apply(Preferences {
                             shell: path.map(String::from),
                             ..prefs.clone()
@@ -1195,21 +1250,12 @@ impl Workspace {
                     &self.settings.custom,
                     "shell_custom",
                     matches!(self.settings.edit, Some((Field::Shell, _))),
-                    text("Custom…", 12., c.fg),
+                    text("Custom…", 13., c.fg),
                     Action::EditSetting(Field::Shell),
                 ));
                 col.add_child(shell_row.finish());
                 if let Some((Field::Shell, input)) = &self.settings.edit {
-                    col.add_child(
-                        Align::new(
-                            Text::new_inline(format!("{input}{}│", self.marked), self.mono, 12.)
-                                .with_color(c.fg)
-                                .with_clip(ClipConfig::start())
-                                .copy_value(input.clone()),
-                        )
-                        .left()
-                        .finish(),
-                    );
+                    col.add_child(input_field(input, self.mono));
                     col.add_child(text(
                         "Enter an absolute executable path. Return to save, Esc to cancel.",
                         12.,
@@ -1220,30 +1266,31 @@ impl Workspace {
                         prefs
                             .shell
                             .as_deref()
-                            .unwrap_or("Uses your macOS default login shell"),
-                        12.,
+                            .unwrap_or("Uses the system default login shell"),
+                        13.,
                         c.muted,
                     ));
                 }
                 if prefs.shell.is_some() {
-                    col.add_child(item(
-                        &self.settings.login,
-                        "login_shell",
-                        prefs.login_shell,
-                        text(
-                            if prefs.login_shell {
-                                "✓  Run as login shell (-l)"
-                            } else {
-                                "Run as login shell (-l)"
-                            },
-                            12.,
-                            c.fg,
-                        ),
-                        Action::Apply(Preferences {
-                            login_shell: !prefs.login_shell,
-                            ..prefs.clone()
-                        }),
-                    ));
+                    col.add_child(
+                        Flex::row()
+                            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                            .with_child(
+                                Expanded::new(1., text("Run as login shell (-l)", 14., c.fg))
+                                    .finish(),
+                            )
+                            .with_child(item(
+                                &self.settings.login,
+                                "login_shell",
+                                prefs.login_shell,
+                                text(if prefs.login_shell { "✓  On" } else { "Off" }, 13., c.fg),
+                                Action::Apply(Preferences {
+                                    login_shell: !prefs.login_shell,
+                                    ..prefs.clone()
+                                }),
+                            ))
+                            .finish(),
+                    );
                 }
             }
         }
@@ -1252,9 +1299,18 @@ impl Workspace {
         } else {
             &self.settings.scroll
         };
+        let content = if self.settings.page == Page::Theme {
+            col.finish()
+        } else {
+            Container::new(col.finish())
+                .with_uniform_padding(18.)
+                .with_background_color(mix(c.surface(), c.bg, 60))
+                .with_corner_radius(radius(12.))
+                .finish()
+        };
         let body = ClippedScrollable::vertical(
             scroll.clone(),
-            col.finish(),
+            content,
             ScrollbarWidth::Custom(4.),
             Fill::Solid(c.overlay(40)),
             Fill::Solid(c.overlay(90)),
@@ -1271,7 +1327,7 @@ impl Workspace {
                 Flex::row()
                     .with_cross_axis_alignment(CrossAxisAlignment::Center)
                     .with_child(
-                        Expanded::new(1., text("Saved locally on this Mac", 12., c.muted)).finish(),
+                        Expanded::new(1., text("Changes are saved locally", 12., c.muted)).finish(),
                     )
                     .with_child(item(
                         &self.settings.reset,
@@ -1285,15 +1341,15 @@ impl Workspace {
         }
         let panel = ConstrainedBox::new(
             Container::new(panel.finish())
-                .with_uniform_padding(18.)
+                .with_uniform_padding(24.)
                 .with_background_color(c.surface())
                 .with_border(Border::all(1.).with_border_fill(Fill::Solid(c.overlay(50))))
-                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(12.)))
+                .with_corner_radius(radius(18.))
                 .with_drop_shadow(DropShadow::default())
                 .finish(),
         )
-        .with_width(548.)
-        .with_height(392.)
+        .with_width(700.)
+        .with_height(530.)
         .finish();
         EventHandler::new(panel)
             .on_left_mouse_down(|_, _, _| DispatchEventResult::StopPropagation)

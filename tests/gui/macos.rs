@@ -163,6 +163,20 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             app.update(|ctx|{
                 assert!(ctx.element_position_by_id_at_last_frame(id,"font_picker").is_none());
+                let bounds = |name| ctx.element_position_by_id_at_last_frame(id, name).unwrap();
+                let last = bounds("Gruvbox Light");
+                let footer = bounds("reset_settings");
+                assert!(last.origin_y() + last.height() <= footer.origin_y(), "theme cards overlap the footer");
+                if let Some(path) = std::env::var_os("FTERM_THEME_FRAME") {
+                    ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(Box::new(move |mut frame| {
+                        frame.ensure_rgba();
+                        image::save_buffer(path,&frame.data,frame.width,frame.height,image::ColorType::Rgba8).unwrap();
+                    }));
+                    ctx.invalidate_all_views();
+                }
+            });
+            wait().await;
+            app.update(|ctx|{
                 choose(ctx,id,"nav_shortcuts");
             });
             wait().await;
