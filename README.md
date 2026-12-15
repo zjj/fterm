@@ -12,7 +12,7 @@ The `f` comes from Mary Shelley's *Frankenstein*, and `term` is short for *termi
 
 ## Features
 
-- **Vertical tabs**: Search, group, and drag tabs to reorder them in a collapsible sidebar. Use the context menu to create a named tab.
+- **Vertical tabs**: Search, group, and drag tabs to reorder them in a collapsible sidebar. Click `+` to create a named tab.
 - **Nested splits**: Each pane runs its own shell. Drag the dividers to resize panes.
 - **Terminal search**: Search the active pane's screen contents and scrollback.
 - **Experimental tmux mode**: Switch between sessions in the same window using fterm's own sidebar, tabs, and splits, without a nested tmux interface.
@@ -22,13 +22,13 @@ The `f` comes from Mary Shelley's *Frankenstein*, and `term` is short for *termi
 
 Click **New Workspace…** or `+` next to **Workspaces**, choose **Local** or **Remote (SSH)** and enter a name. For SSH, enter a host or SSH config alias. Leave user and port blank to use OpenSSH defaults. Use Tab to move between fields and Return to create.
 
-To change a workspace's display name, right-click its folder and choose **Rename Workspace…**. This keeps existing terminals, SSH connections, and tmux sessions unchanged.
+Right-click a workspace header or blank space inside its border for workspace details and management actions. Choose **Rename Workspace…** to change the display name without affecting terminals, SSH connections, or tmux sessions.
 
 To remove a workspace, choose **Delete Workspace** from the same menu once it has no terminals or tmux sessions. Connect remote workspaces over SSH first so fterm can check for detached sessions.
 
 Right-click a workspace, terminal, or tmux session to move it up or down among its peers. A tmux session carries its own order while it exists, without changing its name; ordinary terminal order lasts for the current window.
 
-Click `+` next to a folder to create a terminal or tmux session. Terminals (window with a `>_` prompt) and tmux sessions (split rectangle icon) share one list. Click an entry to switch directly, or use the folder arrow to collapse it without stopping any jobs. Right-click a tab to create a group.
+Click `+` next to a folder to create a terminal or tmux session. Terminals (window with a `>_` prompt) and tmux sessions (split rectangle icon) share one list. Use `›` / `⌄` to expand or collapse workspaces, session windows, and split panes independently. Multiple connected sessions can stay expanded as you switch terminals. Click any window to switch directly. Right-click a tab to create a group.
 
 Switching keeps background terminals running. Each workspace has its own tmux socket, so session names can repeat even on the same host.
 
@@ -40,12 +40,12 @@ Within a window, terminals, splits and tmux share the workspace connection. Remo
 
 ## tmux mode (experimental)
 
-Install tmux (3.8 recommended), then click an existing session in its workspace to attach. Use the workspace `+` to create a session or the active session’s `+` to create a tmux window. Restoring a pane does not require `capture-pane -L`.
+Install tmux (3.8 recommended), then click an existing session in its workspace to attach. Use the workspace `+` to create a session or a connected session’s `+` to create a tmux window. Restoring a pane does not require `capture-pane -L`.
 
 | tmux | In fterm |
 | --- | --- |
 | Session | A row in its workspace alongside ordinary terminals |
-| Window | A tab under the active session, such as `API (5 panes)`; simple single-window sessions occupy just one row |
+| Window | A tab under its session, such as `API (5 panes)`; simple single-window sessions occupy just one row |
 | Pane | A split pane within a tab |
 
 A tmux window named `Project :: API` appears as the `API` tab in the `Project` group. Only the first ` :: ` separator, with spaces on both sides, is recognized. Dragging a tab onto another group's header updates the tmux window name. On reconnect, fterm restores groups from those names.

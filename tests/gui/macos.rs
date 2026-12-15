@@ -993,8 +993,7 @@ pub fn run() -> anyhow::Result<()> {
                         ] {
                             assert!(ctx.simulate_window_event(event, window, ctx.presenter(window).unwrap()));
                         }
-                        let plus = ctx.element_position_by_id_at_last_frame(window, "sidebar_add").unwrap().center();
-                        right(ctx, window, plus.x(), plus.y(), false);
+                        choose(ctx, window, "sidebar_add");
                     });
                     wait().await;
                     app.update(|ctx| choose(ctx, window, "new_tab_with_name"));
@@ -1007,6 +1006,15 @@ pub fn run() -> anyhow::Result<()> {
                     });
                     wait().await;
                     assert_eq!(tmux_text(&["-u", "display-message", "-p", "-t", "@1", "#{window_name}"]).trim(), tab_name);
+                    let toggle_a = format!("toggle_{session_a}");
+                    app.update(|ctx| choose(ctx, window, &toggle_a));
+                    wait().await;
+                    app.update(|ctx| {
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "tab_1").is_none());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_1").is_some());
+                        choose(ctx, window, &toggle_a);
+                    });
+                    wait().await;
                     let mut rendered_tabs = Vec::new();
                     for field in [None, Some("option_3_Working Directory")] {
                         if let Some(field) = field {
@@ -1340,7 +1348,7 @@ pub fn run() -> anyhow::Result<()> {
                     println!("Window restore: exact tmux session reattached with the same PID and layout; missing session returned to local");
                 }
                 let window = app.update(|ctx| ctx.window_ids().next().unwrap());
-                app.update(|ctx| right(ctx, window, 96., 310., false));
+                app.update(|ctx| choose(ctx, window, "new_workspace"));
                 wait().await;
                 app.update(|ctx| {
                     assert!(ctx.element_position_by_id_at_last_frame(window, "new_tab_with_name").is_none());

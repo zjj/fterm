@@ -80,7 +80,7 @@ fn wait_for(mut assertion: impl FnMut() -> bool) -> impl Future<Output = ()> {
     }
 }
 
-fn assert_glyphs_match(frame: &CapturedFrame) {
+fn assert_glyphs_match(frame: &CapturedFrame, scale: f32) {
     let width = frame.width as usize;
     let pixels = frame.data.chunks_exact(4);
     let is_marker = |pixel: &[u8]| pixel[0] > 210 && pixel[1] < 45 && pixel[2] > 150;
@@ -93,6 +93,13 @@ fn assert_glyphs_match(frame: &CapturedFrame) {
         bottom = bottom.max(y);
     }
     let pixel = |x, y| frame.data[(y * width + x) * 4];
+    let mid = frame.height as usize / 2;
+    let background = pixel(width - 1, mid);
+    assert!(
+        (width - (6. * scale).ceil() as usize..width - 1)
+            .any(|x| pixel(x, mid).abs_diff(background) > 10),
+        "missing terminal frame in the right gutter"
+    );
     // The marker is eight cells wide and four rows high. Sample the H away from cell edges.
     let cell_width = (right + 1 - left) / 8;
     let height = bottom + 1 - top;
@@ -140,6 +147,31 @@ fn assert_glyphs_match(frame: &CapturedFrame) {
             glyph.len(),
             glyphs[0].len()
         );
+    }
+}
+
+struct TestServer(String);
+
+impl TestServer {
+    fn run(&self, args: &[&str]) {
+        let output = std::process::Command::new("tmux")
+            .args(["-L", &self.0, "-f", "/dev/null"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("tmux")
+            .args(["-L", &self.0, "kill-server"])
+            .output();
     }
 }
 
@@ -201,7 +233,8 @@ pub fn run() -> anyhow::Result<()> {
                             .chunks_exact(4)
                             .any(|p| p[0] > 210 && p[1] < 45 && p[2] > 150)
                         {
-                            assert_glyphs_match(&frame);
+                            let scale = app.update(|ctx| ctx.windows().platform_window(window_id).unwrap().as_ctx().backing_scale_factor());
+                            assert_glyphs_match(&frame, scale);
                             return true;
                         }
                     }
@@ -273,6 +306,7 @@ pub fn run() -> anyhow::Result<()> {
                 wait_for(|| app.update(|ctx| visible(ctx, remote, region))).await;
                 app.update(|ctx| right_click(ctx, remote, region, true));
                 wait_for(|| app.update(|ctx| visible(ctx, remote, "rename_workspace"))).await;
+                app.update(|ctx| assert!(!visible(ctx, remote, "new_terminal") && !visible(ctx, remote, "new_tmux")));
                 app.update(|ctx| click(ctx, remote, "rename_workspace"));
                 wait_for(|| app.update(|ctx| visible(ctx, remote, "workspace_rename_submit"))).await;
                 app.update(|ctx| {
@@ -314,11 +348,27 @@ pub fn run() -> anyhow::Result<()> {
                     wait_for(|| app.update(|ctx| visible(ctx, peer, busy))).await;
                     app.update(|ctx| click(ctx, peer, busy));
                     wait_for(|| app.update(|ctx| visible(ctx, peer, "new_terminal"))).await;
+                    app.update(|ctx| assert!(!visible(ctx, peer, "rename_workspace")));
                     app.update(|ctx| click(ctx, peer, "new_terminal"));
                     wait_for(|| app.update(|ctx| visible(ctx, peer, "pane_1"))).await;
+                    let toggle = "toggle_fterm-ws-000000000000002b";
+                    app.update(|ctx| click(ctx, peer, toggle));
+                    wait_for(|| app.update(|ctx| !visible(ctx, peer, "tab_1") && visible(ctx, peer, "pane_1"))).await;
+                    app.update(|ctx| click(ctx, peer, toggle));
+                    wait_for(|| app.update(|ctx| visible(ctx, peer, "tab_1"))).await;
+                    app.update(|ctx| {
+                        ctx.simulate_window_event(key("ctrl-shift-D", Some("d")), peer, ctx.presenter(peer).unwrap());
+                    });
+                    let panes = "toggle_panes_fterm-ws-000000000000002b_0_1";
+                    wait_for(|| app.update(|ctx| visible(ctx, peer, panes))).await;
+                    app.update(|ctx| click(ctx, peer, panes));
+                    wait_for(|| app.update(|ctx| visible(ctx, peer, "pane_item_2"))).await;
+                    app.update(|ctx| click(ctx, peer, panes));
+                    wait_for(|| app.update(|ctx| !visible(ctx, peer, "pane_item_2") && visible(ctx, peer, "pane_2"))).await;
                     app.update(|ctx| right_click(ctx, peer, "tab_1", false));
                     wait_for(|| app.update(|ctx| visible(ctx, peer, "tab_menu_Close Tab"))).await;
-                    app.update(|ctx| click(ctx, remote, busy));
+                    let busy_header = "workspace_fterm-ws-000000000000002b";
+                    app.update(|ctx| right_click(ctx, remote, busy_header, false));
                     wait_for(|| app.update(|ctx| visible(ctx, remote, "delete_workspace"))).await;
                     app.update(|ctx| click(ctx, remote, "delete_workspace"));
                     wait_for(|| app.update(|ctx| visible(ctx, remote, "workspace_menu_error"))).await;
@@ -333,7 +383,7 @@ pub fn run() -> anyhow::Result<()> {
                     wait_for(|| app.update(|ctx| !visible(ctx, remote, "delete_workspace"))).await;
 
                     let empty = "add_fterm-ws-000000000000002c";
-                    app.update(|ctx| click(ctx, remote, empty));
+                    app.update(|ctx| right_click(ctx, remote, "workspace_fterm-ws-000000000000002c", false));
                     wait_for(|| app.update(|ctx| visible(ctx, remote, "delete_workspace"))).await;
                     app.update(|ctx| click(ctx, remote, "delete_workspace"));
                     wait_for(|| app.update(|ctx| !visible(ctx, remote, empty) && !visible(ctx, peer, empty))).await;
@@ -342,7 +392,7 @@ pub fn run() -> anyhow::Result<()> {
                         serde_json::from_slice::<serde_json::Value>(&std::fs::read(&catalog).unwrap()).unwrap(),
                         snapshot
                     );
-                    app.update(|ctx| click(ctx, remote, busy));
+                    app.update(|ctx| right_click(ctx, remote, busy_header, false));
                     wait_for(|| app.update(|ctx| visible(ctx, remote, "Move Workspace Up"))).await;
                     app.update(|ctx| click(ctx, remote, "Move Workspace Up"));
                     wait_for(|| app.update(|ctx| {
@@ -361,6 +411,44 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| {
                         ctx.windows().close_window(peer, TerminationMode::ForceTerminate);
                     });
+                    let id = uuid::Uuid::new_v4().as_u64_pair().0;
+                    let server = TestServer(format!("fterm-ws-{id:016x}"));
+                    server.run(&["new-session", "-d", "-s", "alpha", "-n", "editor"]);
+                    server.run(&["new-session", "-d", "-s", "beta", "-n", "logs"]);
+                    let sessions = serde_json::json!({
+                        "version": 4, "windows": [], "workspaces": [{"id": id, "name": "Sessions"}]
+                    });
+                    std::fs::write(&catalog, sessions.to_string()).unwrap();
+                    let tree = app.update(|ctx| {
+                        fterm::open(ctx, None, false);
+                        ctx.window_ids().find(|&id| id != window_id && id != remote).unwrap()
+                    });
+                    let alpha = format!("{}_session_0", server.0);
+                    let beta = format!("{}_session_1", server.0);
+                    let toggle = format!("toggle_{alpha}");
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, &alpha))).await;
+                    app.update(|ctx| click(ctx, tree, &alpha));
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, &toggle))).await;
+                    app.update(|ctx| click(ctx, tree, &beta));
+                    let editor = "parked_1_tab_0";
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, editor) && visible(ctx, tree, "tab_1"))).await;
+                    app.update(|ctx| click(ctx, tree, &toggle));
+                    wait_for(|| app.update(|ctx| !visible(ctx, tree, editor) && visible(ctx, tree, "pane_1"))).await;
+                    app.update(|ctx| click(ctx, tree, &toggle));
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, editor) && visible(ctx, tree, "pane_1"))).await;
+                    server.run(&["new-window", "-d", "-t", "alpha:", "-n", "shell"]);
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, "parked_1_tab_2"))).await;
+                    app.update(|ctx| click(ctx, tree, "parked_1_tab_2"));
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, "pane_2") && visible(ctx, tree, "parked_2_tab_1"))).await;
+                    app.update(|ctx| click(ctx, tree, &toggle));
+                    wait_for(|| app.update(|ctx| !visible(ctx, tree, "tab_2"))).await;
+                    app.update(|ctx| click(ctx, tree, "parked_2_tab_1"));
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, "tab_1"))).await;
+                    app.update(|ctx| click(ctx, tree, &alpha));
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, "pane_2"))).await;
+                    app.update(|ctx| assert!(!visible(ctx, tree, "tab_2") && visible(ctx, tree, "parked_2_tab_1")));
+                    app.update(|ctx| ctx.windows().close_window(tree, TerminationMode::ForceTerminate));
+                    std::fs::write(&catalog, snapshot.to_string()).unwrap();
                 }
                 app.update(|ctx| {
                     ctx.windows()

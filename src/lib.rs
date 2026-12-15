@@ -98,12 +98,14 @@ enum Action {
     WorkspaceType(bool),
     WorkspaceField(usize),
     ToggleWorkspace(WorkspaceId),
+    ToggleWindows(Source),
+    TogglePanes(Source, u64),
     SelectWorkspace(WorkspaceId),
     DeleteWorkspace(WorkspaceId),
     MoveWorkspace(WorkspaceId, WorkspaceId),
     MoveSession(WorkspaceId, u64, u64),
     SwapTerminals(u64, u64),
-    LocalAction(WorkspaceId, Box<Action>),
+    SourceAction(Source, Box<Action>),
     OpenTmux(WorkspaceId, u64),
     SubmitName,
     ConfirmClose,
@@ -191,7 +193,14 @@ impl Pane {
     }
 }
 
+#[derive(Default)]
+struct Disclosure {
+    collapsed: bool,
+    mouse: MouseStateHandle,
+}
+
 struct Tab {
+    pane_list: Disclosure,
     id: u64,
     root: PaneNode,
     tmux_layout: Option<(tmux::Layout, String)>,
@@ -237,7 +246,7 @@ struct Group {
     menu_mouse: MouseStateHandle,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Source {
     workspace: WorkspaceId,
     connection: u64,
@@ -289,6 +298,8 @@ struct Workspace {
 }
 
 struct TmuxWorkspace {
+    window_list: Disclosure,
+    add: MouseStateHandle,
     remote: bool,
     session: Option<u64>,
     name: String,
@@ -577,22 +588,11 @@ impl Workspace {
             return;
         };
         if let tmux::Target::Attach(id) = target {
-            if self
-                .tmux
-                .as_ref()
-                .is_some_and(|tmux| tmux.session == Some(id))
-            {
-                return;
-            }
-            if let Some((&source, _)) = self.parked.iter().find(|(source, state)| {
-                source.workspace == workspace
-                    && state
-                        .tmux
-                        .as_ref()
-                        .is_some_and(|tmux| tmux.session == Some(id))
-            }) {
-                let state = self.parked.remove(&source).expect("parked terminal exists");
-                self.switch_terminal(source, state);
+            if let Some(view) = self.session_view(workspace, id) {
+                let source = view.source;
+                if let Some(state) = self.parked.remove(&source) {
+                    self.switch_terminal(source, state);
+                }
                 return;
             }
         }
@@ -621,6 +621,8 @@ impl Workspace {
             source,
             TerminalView {
                 tmux: Some(TmuxWorkspace {
+                    window_list: Default::default(),
+                    add: Default::default(),
                     remote: is_remote,
                     session: None,
                     name,
@@ -722,7 +724,11 @@ impl Workspace {
                     tmux.name = name;
                 }
             }
-            tmux::Update::Windows(windows) => self.sync_tmux(windows, foreground),
+            tmux::Update::Windows(windows) => {
+                self.sync_tmux(windows, foreground);
+                ctx.notify();
+                return;
+            }
             tmux::Update::Output(id, bytes) => {
                 if let Some(i) = self.owner(id) {
                     self.tabs[i].pane(id).session.tmux_output(&bytes);
@@ -826,6 +832,7 @@ impl Workspace {
                 self.tabs.insert(
                     i,
                     Tab {
+                        pane_list: self.panel.pane_list(),
                         id: window.id,
                         root: PaneNode::from_tmux(&window.layout),
                         tmux_layout: Some((window.layout, window.encoded)),
@@ -863,7 +870,10 @@ impl Workspace {
         {
             if foreground
                 && !self.panel.naming()
-                && !matches!(self.panel.menu, Some(Menu::Workspace(..)))
+                && !matches!(
+                    self.panel.menu,
+                    Some(Menu::Workspace(..) | Menu::WorkspaceAdd(..) | Menu::NewTab(_))
+                )
             {
                 self.select(id);
             } else {
@@ -1116,6 +1126,7 @@ impl Workspace {
         self.tabs.insert(
             index,
             Tab {
+                pane_list: self.panel.pane_list(),
                 id,
                 root: PaneNode::Leaf(id),
                 tmux_layout: None,
@@ -1291,9 +1302,7 @@ impl Workspace {
             Event::Exit => self.close_pane(id, ctx, foreground),
             _ => return,
         }
-        if foreground || self.tmux.is_none() {
-            ctx.notify();
-        }
+        ctx.notify();
     }
     fn search_output(&mut self, advance: bool, forward: bool) {
         if let Some(session) = self.current_pane().map(|p| p.session.clone())
@@ -1568,20 +1577,18 @@ impl View for Workspace {
         } else if self.tmux.is_none() && self.persistent {
             right.add_child(self.empty_workspace());
         }
-        row.add_child(
-            Expanded::new(
-                1.,
-                Container::new(right.finish())
-                    .with_uniform_padding(PANE_PADDING)
-                    .with_padding_left(if self.panel.hidden {
-                        PANE_PADDING
-                    } else {
-                        SIDEBAR_PANE_PADDING
-                    })
-                    .finish(),
-            )
-            .finish(),
-        );
+        // Split the existing grid inset between the frame and its outer margin.
+        let inset = 8.;
+        let left = if self.panel.hidden {
+            PANE_PADDING
+        } else {
+            SIDEBAR_PANE_PADDING
+        };
+        let terminal = sidebar::region_frame(self.colors, right.finish(), inset)
+            .with_uniform_margin(PANE_PADDING - inset)
+            .with_margin_left(left - inset)
+            .finish();
+        row.add_child(Expanded::new(1., terminal).finish());
         let window = Flex::column()
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
             .with_child(self.title_bar())
@@ -1627,6 +1634,23 @@ impl TypedActionView for Workspace {
             Action::WorkspaceType(remote) => self.panel.set_remote(remote),
             Action::WorkspaceField(index) => self.panel.select_field(index),
             Action::ToggleWorkspace(id) => self.toggle_workspace(id, ctx),
+            Action::ToggleWindows(source) => {
+                self.in_source(source, |view, _| {
+                    if let Some(tmux) = &mut view.tmux {
+                        tmux.window_list.collapsed = tmux.window_list.expanded(&view.panel);
+                    }
+                });
+                self.panel.cancel();
+            }
+            Action::TogglePanes(source, id) => {
+                self.in_source(source, |view, _| {
+                    if let Some(index) = view.index(id) {
+                        let list = &mut view.tabs[index].pane_list;
+                        list.collapsed = list.expanded(&view.panel);
+                    }
+                });
+                self.panel.cancel();
+            }
             Action::DeleteWorkspace(id) => self.delete_workspace(id, ctx),
             Action::MoveWorkspace(id, neighbor) => self.move_workspace(id, neighbor, ctx),
             Action::MoveSession(id, session, neighbor) => {
@@ -1649,13 +1673,25 @@ impl TypedActionView for Workspace {
                     self.switch_tmux(tmux::Target::Restore(name.clone()), ctx);
                 }
             }
-            Action::LocalAction(id, ref action) => {
-                self.select_workspace(id, ctx);
-                self.switch_local();
+            Action::SourceAction(source, ref action) => {
+                if matches!(**action, Action::Click(Target::Group(_))) {
+                    self.in_source(source, |view, _| view.panel_action(action));
+                    ctx.notify();
+                    return;
+                }
+                if source.connection == 0 {
+                    self.select_workspace(source.workspace, ctx);
+                    self.switch_local();
+                } else if self.source != Some(source) {
+                    let Some(state) = self.parked.remove(&source) else {
+                        return;
+                    };
+                    self.switch_terminal(source, state);
+                }
                 self.handle_action(action, ctx);
                 return;
             }
-            Action::Menu(menu @ Menu::Workspace(id, _)) => {
+            Action::Menu(menu @ (Menu::Workspace(id, _) | Menu::WorkspaceAdd(id, _))) => {
                 self.find = None;
                 self.marked.clear();
                 self.panel.cancel();
