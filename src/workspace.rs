@@ -250,6 +250,24 @@ fn rename_workspace(file: &Path, id: WorkspaceId, name: &str) -> Result<String> 
     Ok(name.to_owned())
 }
 
+pub(super) fn remove(ctx: &AppContext, id: WorkspaceId) -> Result<()> {
+    remove_workspace(&path(ctx), id)
+}
+
+fn remove_workspace(file: &Path, id: WorkspaceId) -> Result<()> {
+    let mut snapshot = load(file)?;
+    let index = snapshot
+        .workspaces
+        .iter()
+        .position(|workspace| workspace.id == id)
+        .context("Workspace no longer exists.")?;
+    snapshot.workspaces.remove(index);
+    snapshot
+        .windows
+        .retain(|window| window.workspace != Some(id));
+    settings::save_json(&snapshot, file)
+}
+
 fn validate(snapshot: &Snapshot) -> Result<()> {
     ensure!(
         matches!(snapshot.version, 3 | 4),
@@ -402,6 +420,36 @@ fn flat_workspaces_preserve_old_ids_and_do_not_reserve_names() {
     fs::write(&file, b"{broken").unwrap();
     assert!(add_workspace(&file, "C", None).is_err());
     assert_eq!(fs::read(&file).unwrap(), b"{broken");
+}
+
+#[test]
+fn remove_prunes_only_the_deleted_workspaces_restore_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("workspace.json");
+    let removed = add_workspace(&file, "Removed", None).unwrap();
+    let kept = add_workspace(&file, "Kept", None).unwrap();
+    let mut snapshot = load(&file).unwrap();
+    snapshot.windows = vec![
+        Window {
+            hidden: true,
+            workspace: Some(removed.id),
+            tmux_session: Some("dev".into()),
+        },
+        Window {
+            hidden: false,
+            workspace: Some(kept.id),
+            tmux_session: Some("dev".into()),
+        },
+    ];
+    settings::save_json(&snapshot, &file).unwrap();
+    remove_workspace(&file, removed.id).unwrap();
+    let saved = load(&file).unwrap();
+    assert_eq!(
+        restored_windows(&saved),
+        vec![(kept.id, "dev".into(), false)]
+    );
+    assert_eq!(saved.workspaces.len(), 1);
+    assert_eq!(saved.workspaces[0].id, kept.id);
 }
 
 pub fn reopen(ctx: &mut AppContext, hold: bool) {

@@ -41,14 +41,22 @@ fn click(ctx: &mut warpui::AppContext, id: WindowId, name: &str) {
     }
 }
 
-async fn wait_for(mut assertion: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !assertion() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Wayland GUI test timed out"
-        );
-        Timer::after(Duration::from_millis(50)).await;
+fn visible(ctx: &warpui::AppContext, id: WindowId, name: &str) -> bool {
+    ctx.element_position_by_id_at_last_frame(id, name).is_some()
+}
+
+#[track_caller]
+fn wait_for(mut assertion: impl FnMut() -> bool) -> impl Future<Output = ()> {
+    let caller = std::panic::Location::caller();
+    async move {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !assertion() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Wayland GUI test timed out at {caller}"
+            );
+            Timer::after(Duration::from_millis(50)).await;
+        }
     }
 }
 
@@ -219,25 +227,25 @@ pub fn run() -> anyhow::Result<()> {
                 let mut snapshot = serde_json::json!({
                     "version": 4,
                     "windows": [],
-                    "workspaces": [{"id": 42, "name": "Server", "ssh": {
-                        "host": "unavailable.invalid", "user": "", "port": null
-                    }}]
+                    "workspaces": [
+                        {"id": 42, "name": "Server", "ssh": {
+                            "host": "unavailable.invalid", "user": "", "port": null
+                        }},
+                        {"id": 43, "name": "Busy"},
+                        {"id": 44, "name": "Empty"}
+                    ]
                 });
                 std::fs::write(&catalog, snapshot.to_string()).unwrap();
                 let remote = app.update(|ctx| {
                     fterm::open(ctx, None, false);
                     ctx.window_ids().find(|&id| id != window_id).unwrap()
                 });
-                let visible = |ctx: &warpui::AppContext, name| {
-                    ctx.element_position_by_id_at_last_frame(remote, name)
-                        .is_some()
-                };
                 let add = "add_fterm-ws-000000000000002a";
-                wait_for(|| app.update(|ctx| visible(ctx, add))).await;
+                wait_for(|| app.update(|ctx| visible(ctx, remote, add))).await;
                 app.update(|ctx| click(ctx, remote, add));
-                wait_for(|| app.update(|ctx| visible(ctx, "rename_workspace"))).await;
+                wait_for(|| app.update(|ctx| visible(ctx, remote, "rename_workspace"))).await;
                 app.update(|ctx| click(ctx, remote, "rename_workspace"));
-                wait_for(|| app.update(|ctx| visible(ctx, "workspace_rename_submit"))).await;
+                wait_for(|| app.update(|ctx| visible(ctx, remote, "workspace_rename_submit"))).await;
                 app.update(|ctx| {
                     for event in [
                         Event::TypedCharacters {
@@ -256,6 +264,49 @@ pub fn run() -> anyhow::Result<()> {
                 let saved: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
                 assert_eq!(saved, snapshot);
+                if std::process::Command::new("tmux")
+                    .arg("-V")
+                    .output()
+                    .is_ok_and(|output| output.status.success())
+                {
+                    let peer = app.update(|ctx| {
+                        fterm::open(ctx, None, false);
+                        ctx.window_ids().find(|&id| id != window_id && id != remote).unwrap()
+                    });
+                    let busy = "add_fterm-ws-000000000000002b";
+                    wait_for(|| app.update(|ctx| visible(ctx, peer, busy))).await;
+                    app.update(|ctx| click(ctx, peer, busy));
+                    wait_for(|| app.update(|ctx| visible(ctx, peer, "new_terminal"))).await;
+                    app.update(|ctx| click(ctx, peer, "new_terminal"));
+                    wait_for(|| app.update(|ctx| visible(ctx, peer, "pane_1"))).await;
+                    app.update(|ctx| click(ctx, remote, busy));
+                    wait_for(|| app.update(|ctx| visible(ctx, remote, "delete_workspace"))).await;
+                    app.update(|ctx| click(ctx, remote, "delete_workspace"));
+                    wait_for(|| app.update(|ctx| visible(ctx, remote, "workspace_menu_error"))).await;
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&catalog).unwrap()).unwrap(),
+                        snapshot
+                    );
+                    app.update(|ctx| {
+                        assert!(visible(ctx, peer, "pane_1"));
+                        ctx.simulate_window_event(key("escape", None), remote, ctx.presenter(remote).unwrap());
+                    });
+                    wait_for(|| app.update(|ctx| !visible(ctx, remote, "delete_workspace"))).await;
+
+                    let empty = "add_fterm-ws-000000000000002c";
+                    app.update(|ctx| click(ctx, remote, empty));
+                    wait_for(|| app.update(|ctx| visible(ctx, remote, "delete_workspace"))).await;
+                    app.update(|ctx| click(ctx, remote, "delete_workspace"));
+                    wait_for(|| app.update(|ctx| !visible(ctx, remote, empty) && !visible(ctx, peer, empty))).await;
+                    snapshot["workspaces"].as_array_mut().unwrap().pop();
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&catalog).unwrap()).unwrap(),
+                        snapshot
+                    );
+                    app.update(|ctx| {
+                        ctx.windows().close_window(peer, TerminationMode::ForceTerminate);
+                    });
+                }
                 app.update(|ctx| {
                     ctx.windows()
                         .close_window(remote, TerminationMode::ForceTerminate);
@@ -307,7 +358,7 @@ pub fn run() -> anyhow::Result<()> {
                     click(ctx, window_id, "close_anyway");
                 });
                 println!(
-                    "Wayland rendering, PTY input, tab shortcut, offline workspace rename, and guarded window close passed"
+                    "Wayland rendering, PTY input, tab shortcut, workspace operations, and guarded window close passed"
                 );
             })
             .detach();

@@ -24,6 +24,8 @@ Click **New Workspace…** or `+` next to **Workspaces**, choose **Local** or **
 
 To change a workspace's display name, right-click its folder and choose **Rename Workspace…**. This keeps existing terminals, SSH connections, and tmux sessions unchanged.
 
+To remove a workspace, choose **Delete Workspace** from the same menu once it has no terminals or tmux sessions. Connect remote workspaces over SSH first so fterm can check for detached sessions.
+
 Click `+` next to a folder to create a terminal or tmux session. Terminals (prompt icon) and tmux sessions (split rectangle icon) share one list. Click an entry to switch directly, or use the folder arrow to collapse it without stopping any jobs. Right-click a tab to create a group.
 
 Switching keeps background terminals running. Each workspace has its own tmux socket, so session names can repeat even on the same host.

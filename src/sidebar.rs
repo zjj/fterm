@@ -320,10 +320,11 @@ impl Panel {
         self.reveal(active);
     }
     fn folder_mut(&mut self, id: WorkspaceId) -> &mut Folder {
-        self.folders
-            .iter_mut()
-            .find(|f| f.workspace.id == id)
-            .expect("known workspace")
+        self.find_folder_mut(id).expect("known workspace")
+    }
+
+    fn find_folder_mut(&mut self, id: WorkspaceId) -> Option<&mut Folder> {
+        self.folders.iter_mut().find(|f| f.workspace.id == id)
     }
     pub(super) fn reveal_workspace(&mut self, id: WorkspaceId) {
         self.folder_mut(id).collapsed = false;
@@ -426,7 +427,9 @@ impl Workspace {
         ctx.spawn_stream_local(
             events,
             move |view: &mut Workspace, result, ctx| {
-                let folder = view.panel.folder_mut(id);
+                let Some(folder) = view.panel.find_folder_mut(id) else {
+                    return;
+                };
                 match result {
                     Err(err) => {
                         folder.pending_ssh = None;
@@ -487,8 +490,23 @@ impl Workspace {
         id: WorkspaceId,
         ctx: &mut warpui::ViewContext<Self>,
     ) {
-        let Ok(remote) = self.panel.transport(id) else {
-            return;
+        self.query_sessions(id, false, ctx);
+    }
+
+    fn query_sessions(
+        &mut self,
+        id: WorkspaceId,
+        deleting: bool,
+        ctx: &mut warpui::ViewContext<Self>,
+    ) {
+        let remote = match self.panel.transport(id) {
+            Ok(remote) => remote,
+            Err(err) => {
+                if deleting {
+                    self.panel.session_error = Some(err.into());
+                }
+                return;
+            }
         };
         let folder = self.panel.folder_mut(id);
         folder.request += 1;
@@ -497,7 +515,11 @@ impl Workspace {
         ctx.spawn(
             async move { tmux::list_sessions(&socket, remote.as_ref()) },
             move |workspace, result, ctx| {
-                let folder = workspace.panel.folder_mut(id);
+                let deleting = deleting
+                    && matches!(workspace.panel.menu, Some(Menu::Workspace(target, _)) if target == id);
+                let Some(folder) = workspace.panel.find_folder_mut(id) else {
+                    return;
+                };
                 if folder.request != request {
                     return;
                 }
@@ -511,9 +533,94 @@ impl Workspace {
                     }
                     Err(err) => folder.error = Some(err.to_string()),
                 }
+                if deleting && folder.error.is_none() {
+                    if folder.sessions.is_empty() {
+                        workspace.finish_workspace_deletion(id, ctx);
+                    } else {
+                        workspace.panel.session_error = Some("Close all tmux sessions first.".into());
+                    }
+                }
                 ctx.notify();
             },
         );
+    }
+
+    fn workspace_in_use(&self, id: WorkspaceId) -> bool {
+        (self.workspace_id() == Some(id) && (self.tmux.is_some() || !self.tabs.is_empty()))
+            || self.parked.iter().any(|(source, view)| {
+                source.workspace == id && (view.tmux.is_some() || !view.tabs.is_empty())
+            })
+            || self
+                .panel
+                .folders
+                .iter()
+                .any(|folder| folder.workspace.id == id && folder.pending_ssh.is_some())
+    }
+
+    pub(super) fn delete_workspace(
+        &mut self,
+        id: WorkspaceId,
+        ctx: &mut warpui::ViewContext<Self>,
+    ) {
+        if !self.persistent {
+            return;
+        }
+        self.panel.session_error = None;
+        self.query_sessions(id, true, ctx);
+    }
+
+    fn finish_workspace_deletion(&mut self, id: WorkspaceId, ctx: &mut warpui::ViewContext<Self>) {
+        let others: Vec<_> = ctx
+            .window_ids()
+            .filter(|&window| window != ctx.window_id())
+            .filter_map(|window| ctx.root_view::<Workspace>(window))
+            .collect();
+        if self.workspace_in_use(id)
+            || others
+                .iter()
+                .any(|handle| handle.read(ctx, |view, _| view.workspace_in_use(id)))
+        {
+            self.panel.session_error =
+                Some("Close all terminals and tmux sessions in this workspace first.".into());
+            return;
+        }
+        if let Err(err) = workspace::remove(ctx, id) {
+            self.panel.session_error = Some(format!("Cannot delete workspace: {err}"));
+            return;
+        }
+        self.remove_workspace(id);
+        for handle in others {
+            handle.update(ctx, |view, ctx| {
+                view.remove_workspace(id);
+                ctx.notify();
+            });
+        }
+    }
+
+    fn remove_workspace(&mut self, id: WorkspaceId) {
+        self.panel
+            .folders
+            .retain(|folder| folder.workspace.id != id);
+        self.workspaces.remove(&id);
+        self.parked.retain(|source, _| source.workspace != id);
+        self.deferred_restore
+            .take_if(|(workspace, _)| *workspace == id);
+        if self.workspace_id() == Some(id) {
+            self.source = None;
+            self.swap_terminal(&mut crate::TerminalView::default());
+            self.reset_terminal_ui();
+        } else if matches!(
+            self.panel.menu,
+            Some(
+                Menu::Workspace(target, _)
+                    | Menu::RenameWorkspace(target)
+                    | Menu::NewTmux(target)
+                    | Menu::NameTab(Some(target))
+            ) if target == id
+        ) {
+            self.panel.cancel();
+            self.marked.clear();
+        }
     }
 
     pub(super) fn submit_name(&mut self, ctx: &mut warpui::ViewContext<Self>) {
@@ -801,6 +908,14 @@ impl Workspace {
                     Action::Menu(Menu::RenameWorkspace(id)),
                     "rename_workspace",
                 ));
+                if folder.sessions.is_empty() && !self.workspace_in_use(id) {
+                    col.add_child(item(
+                        &mouse[4],
+                        "Delete Workspace".into(),
+                        Action::DeleteWorkspace(id),
+                        "delete_workspace",
+                    ));
+                }
             }
             if let Some(err) = &folder.error {
                 col.add_child(label(err.clone()));
@@ -814,10 +929,14 @@ impl Workspace {
                 "new_tab_with_name",
             ));
         }
-        if self.panel.naming()
+        if (self.panel.naming() || matches!(menu, Menu::Workspace(..)))
             && let Some(error) = &self.panel.session_error
         {
-            col.add_child(label(error.clone()));
+            col.add_child(
+                SavePosition::new(label(error.clone()), "workspace_menu_error")
+                    .for_single_frame()
+                    .finish(),
+            );
         }
         col.finish()
     }
@@ -1962,7 +2081,7 @@ impl Workspace {
                 if source.connection == 0 {
                     "terminal.svg"
                 } else {
-                    "tmux.svg"
+                    "window.svg"
                 },
             );
             list.add_child(

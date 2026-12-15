@@ -60,6 +60,9 @@ impl AssetProvider for Assets {
         if path == "tmux.svg" {
             return Ok(Cow::Borrowed(include_bytes!("../assets/tmux.svg")));
         }
+        if path == "window.svg" {
+            return Ok(Cow::Borrowed(include_bytes!("../assets/window.svg")));
+        }
         macro_rules! icons {
             ($($name:literal),*)=>{match path {
                 $($name=>include_bytes!(concat!("../vendor/warp/app/assets/bundled/svg/",$name)) as &[u8],)*
@@ -94,6 +97,7 @@ enum Action {
     WorkspaceField(usize),
     ToggleWorkspace(WorkspaceId),
     SelectWorkspace(WorkspaceId),
+    DeleteWorkspace(WorkspaceId),
     LocalAction(WorkspaceId, Box<Action>),
     OpenTmux(WorkspaceId, u64),
     SubmitName,
@@ -520,6 +524,10 @@ impl Workspace {
             self.parked.insert(previous, state);
         }
         self.workspaces.get_mut(&source.workspace).unwrap().selected = source;
+        self.reset_terminal_ui();
+    }
+
+    fn reset_terminal_ui(&mut self) {
         self.tmux_prefix = false;
         self.find = None;
         self.grid_pressed = None;
@@ -1614,6 +1622,7 @@ impl TypedActionView for Workspace {
             Action::WorkspaceType(remote) => self.panel.set_remote(remote),
             Action::WorkspaceField(index) => self.panel.select_field(index),
             Action::ToggleWorkspace(id) => self.toggle_workspace(id, ctx),
+            Action::DeleteWorkspace(id) => self.delete_workspace(id, ctx),
             Action::SelectWorkspace(id) => {
                 self.select_workspace(id, ctx);
                 if self.restore_pending(id)
@@ -1632,6 +1641,7 @@ impl TypedActionView for Workspace {
                 self.find = None;
                 self.marked.clear();
                 self.panel.cancel();
+                self.panel.session_error = None;
                 self.panel.menu = Some(menu);
                 self.refresh_sessions(id, ctx);
             }
