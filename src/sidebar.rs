@@ -1507,24 +1507,37 @@ impl Workspace {
         .finish();
         SavePosition::new(button, "view_options").finish()
     }
-    pub fn title_bar(&self) -> Box<dyn Element> {
+    fn sidebar_footer(&self) -> Box<dyn Element> {
         let gear = button(
             self.colors,
             &self.panel.controls[3],
             icon(self.colors, "gear.svg", 16.),
             Action::Settings,
         );
+        let clock = Text::new_inline(
+            chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+            self.mono,
+            12.,
+        )
+        .with_color(self.colors.muted)
+        .finish();
         let row = Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_child(Expanded::new(1., Rect::new().finish()).finish())
+            .with_spacing(18.)
             .with_child(
                 SavePosition::new(gear, "preferences")
                     .for_single_frame()
                     .finish(),
             )
+            .with_child(
+                SavePosition::new(clock, "local_clock")
+                    .for_single_frame()
+                    .finish(),
+            )
             .finish();
-        ConstrainedBox::new(Container::new(row).with_padding_right(12.).finish())
-            .with_height(crate::TITLE_HEIGHT)
+        Container::new(row)
+            .with_horizontal_padding(10.)
+            .with_vertical_padding(7.)
             .finish()
     }
     fn controls(&self) -> Box<dyn Element> {
@@ -2665,7 +2678,12 @@ impl Workspace {
             Fill::Solid(colors.overlay(90)),
             self.controls(),
         );
-        let inner = Container::new(content).with_background_color(colors.overlay(13));
+        let panel = Flex::column()
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+            .with_child(Expanded::new(1., content).finish())
+            .with_child(self.sidebar_footer())
+            .finish();
+        let inner = Container::new(panel).with_background_color(colors.overlay(13));
         layout::resizable_panel(
             self.panel.width.clone(),
             DropTarget::new(inner.finish(), Target::End).finish(),

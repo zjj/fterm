@@ -15,7 +15,7 @@
 | 项目 | 行为 |
 | --- | --- |
 | 窗口布局 | 左侧栏可调宽、可收起；单个标签时仍显示。右侧终端区使用与工作区一致的圆角细边框，所有分屏共用一个边框。侧栏展开时与终端网格之间保留 16 个逻辑像素的间距。收起后仍可用键盘切换。Linux 的 `--borderless` 隐藏本次运行所有窗口的原生标题栏，不改变全屏状态或合成器边框。 |
-| 设置 | `⌘,` 或顶部齿轮打开 Settings。顶部导航分为 Theme、Font、Window、Shell 和 About，单个窗口记住上次打开的页；切页取消未提交的输入。导航和底栏固定，只有内容区滚动。点击面板内的文字或空白不会关闭，点击面板外、Done 或 Esc 可关闭。Restore all defaults 重置全部偏好，不会重启 Shell。 |
+| 设置与时钟 | `⌘,` 或侧栏左下角齿轮打开 Settings。侧栏底部固定显示齿轮和本机日期时间，两者以留白分隔。时钟以 `YYYY-MM-DD HH:MM` 格式每分钟刷新，随侧栏一起收起。设置顶部导航分为 Theme、Font、Window、Shell 和 About，单个窗口记住上次打开的页；切页取消未提交的输入。导航和底栏固定，只有内容区滚动。点击面板内的文字或空白不会关闭，点击面板外、Done 或 Esc 可关闭。Restore all defaults 重置全部偏好，不会重启 Shell。 |
 | 关于 | Settings → About 显示应用图标、当前构建版本、项目许可证和离线隐私说明，并借玛丽·雪莱的《科学怪人》介绍 fterm 如何将 WarpUI 界面与 Alacritty 终端核心拼接在一起。页面只读，不提供重置操作。macOS 顶部菜单栏的 fterm → About fterm 打开原生关于窗口，使用同一张应用图标。 |
 | 主题 | fterm、Warp Dark、Warp Light、Dracula、Solarized Dark/Light 和 Gruvbox Dark/Light。色卡预览前景、背景和 ANSI 色。切换即时同步应用内所有窗口、侧栏、菜单和窗格；程序显式指定的 RGB 颜色保留。 |
 | 启动 Shell | 默认使用系统 Shell。可选已安装的 zsh、bash、sh，以及在常见安装位置检测到的 fish；Custom 输入绝对可执行路径，Return 保存或 Esc 取消。指定 Shell 可切换登录模式（`-l`）。修改只影响新窗口、新标签和新分屏；`-e`/`--command` 优先。 |

@@ -345,8 +345,15 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             app.update(|ctx|{
                 assert!(ctx.element_position_by_id_at_last_frame(id,"tab_2").is_none());
+                assert!(ctx.element_position_by_id_at_last_frame(id,"local_clock").is_none());
+                assert!(ctx.simulate_window_event(key("cmd-shift-B"),id,ctx.presenter(id).unwrap()));
+            });
+            wait().await;
+            app.update(|ctx|{
                 let gear=ctx.element_position_by_id_at_last_frame(id,"preferences").unwrap();
-                assert!(gear.origin().x()>990. && gear.origin().y()>=0. && gear.origin().y()+gear.height()<=28.);
+                let clock=ctx.element_position_by_id_at_last_frame(id,"local_clock").unwrap();
+                assert!(gear.origin_x()<20. && gear.origin_y()>=620.);
+                assert!(clock.origin_x()>gear.origin_x()+gear.width()+16.);
                 choose(ctx,id,"preferences");
             });
             wait().await;
@@ -362,10 +369,6 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             app.update(|ctx|{
                 assert!(ctx.element_position_by_id_at_last_frame(id,"settings_done").is_none(),"second gear click did not dismiss settings");
-            });
-            wait().await;
-            app.update(|ctx|{
-                assert!(ctx.simulate_window_event(key("cmd-shift-B"),id,ctx.presenter(id).unwrap()));
             });
             wait().await;
             app.update(|ctx|{

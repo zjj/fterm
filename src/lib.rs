@@ -365,6 +365,7 @@ fn open_window(
         ..Default::default()
     };
     ctx.add_window(options, move |ctx| {
+        schedule_clock_tick(ctx);
         let (errors, render_errors) = async_channel::bounded(1);
         ctx.spawn_stream_local(
             render_errors,
@@ -1529,7 +1530,21 @@ impl Workspace {
 
 const PANE_PADDING: f32 = 12.;
 const SIDEBAR_PANE_PADDING: f32 = 16.;
-const TITLE_HEIGHT: f32 = 28.;
+// Leave room for the native macOS window controls.
+const TITLE_HEIGHT: f32 = if cfg!(target_os = "macos") { 28. } else { 0. };
+
+fn schedule_clock_tick(ctx: &mut ViewContext<Workspace>) {
+    let delay = 60_000 - chrono::Utc::now().timestamp_millis().rem_euclid(60_000);
+    ctx.spawn(
+        warpui::r#async::Timer::after(std::time::Duration::from_millis(delay as u64)),
+        |view, _, ctx| {
+            if !view.panel.hidden {
+                ctx.notify();
+            }
+            schedule_clock_tick(ctx);
+        },
+    );
+}
 
 impl Entity for Workspace {
     type Event = ();
@@ -1589,12 +1604,8 @@ impl View for Workspace {
             .with_margin_left(left - inset)
             .finish();
         row.add_child(Expanded::new(1., terminal).finish());
-        let window = Flex::column()
-            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
-            .with_child(self.title_bar())
-            .with_child(Expanded::new(1., row.finish()).finish())
-            .finish();
-        let content = Container::new(window)
+        let content = Container::new(row.finish())
+            .with_padding_top(TITLE_HEIGHT)
             .with_background_color(self.colors.bg)
             .finish();
         let content = EventHandler::new(content)

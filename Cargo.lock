@@ -1899,6 +1899,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "async-channel",
+ "chrono",
  "core-text 20.1.0",
  "crossfont",
  "fontconfig",

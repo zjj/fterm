@@ -233,7 +233,23 @@ pub fn run() -> anyhow::Result<()> {
                             .chunks_exact(4)
                             .any(|p| p[0] > 210 && p[1] < 45 && p[2] > 150)
                         {
-                            let scale = app.update(|ctx| ctx.windows().platform_window(window_id).unwrap().as_ctx().backing_scale_factor());
+                            let scale = app.update(|ctx| {
+                                let scale = ctx.windows().platform_window(window_id).unwrap().as_ctx().backing_scale_factor();
+                                let bounds = |key| ctx.element_position_by_id_at_last_frame(window_id, key).unwrap();
+                                let gear = bounds("preferences");
+                                let clock = bounds("local_clock");
+                                assert!(gear.origin().x() < 20. && frame.height as f32 / scale - gear.center().y() < 20.);
+                                assert!((gear.center().y() - clock.center().y()).abs() <= 1.);
+                                let left = gear.origin().x() + gear.width();
+                                assert!(clock.origin().x() - left >= 18.);
+                                assert!(clock.width() > 90. && clock.origin().x() + clock.width() < 248.);
+                                let y = (gear.center().y() * scale) as usize;
+                                let red = |x: usize| frame.data[(y * frame.width as usize + x) * 4];
+                                let start = ((left + 2.) * scale) as usize;
+                                let end = ((clock.origin().x() - 2.) * scale) as usize;
+                                assert!((start..end).all(|x| red(x).abs_diff(red(start)) <= 2), "unexpected clock divider");
+                                scale
+                            });
                             assert_glyphs_match(&frame, scale);
                             return true;
                         }
@@ -251,6 +267,16 @@ pub fn run() -> anyhow::Result<()> {
                     false
                 })
                 .await;
+                app.update(|ctx| click(ctx, window_id, "preferences"));
+                wait_for(|| app.update(|ctx| visible(ctx, window_id, "settings_done"))).await;
+                app.update(|ctx| click(ctx, window_id, "settings_done"));
+                wait_for(|| app.update(|ctx| !visible(ctx, window_id, "popup"))).await;
+                for shown in [false, true] {
+                    app.update(|ctx| {
+                        ctx.simulate_window_event(key("ctrl-shift-B", Some("b")), window_id, ctx.presenter(window_id).unwrap());
+                    });
+                    wait_for(|| app.update(|ctx| visible(ctx, window_id, "local_clock") == shown && visible(ctx, window_id, "preferences") == shown)).await;
+                }
                 app.update(|ctx| {
                     for event in [
                         Event::TypedCharacters {

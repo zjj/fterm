@@ -6,6 +6,7 @@ license = "AGPL-3.0-only"
 publish = false
 
 [dependencies]
+chrono = "0.4"
 crossfont = "0.8.1"
 glutin = { version = "0.32.2", default-features = false }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }

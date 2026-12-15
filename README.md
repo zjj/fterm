@@ -16,7 +16,7 @@ The `f` comes from Mary Shelley's *Frankenstein*, and `term` is short for *termi
 - **Nested splits**: Each pane runs its own shell. Drag the dividers to resize panes.
 - **Terminal search**: Search the active pane's screen contents and scrollback.
 - **Experimental tmux mode**: Switch between sessions in the same window using fterm's own sidebar, tabs, and splits, without a nested tmux interface.
-- **Local settings**: Choose a theme, monospace font, font size, line spacing, and startup shell. The app itself works offline.
+- **Local settings**: Click the gear at the bottom of the sidebar to choose a theme, monospace font, font size, line spacing, and startup shell. The clock beside it shows the local date and time (`YYYY-MM-DD HH:MM`). The app itself works offline.
 
 ## Workspaces
 
