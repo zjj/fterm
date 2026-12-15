@@ -22,6 +22,8 @@ The `f` comes from Mary Shelley's *Frankenstein*, and `term` is short for *termi
 
 Click **New Workspace…** or `+` next to **Workspaces**, choose **Local** or **Remote (SSH)** and enter a name. For SSH, enter a host or SSH config alias. Leave user and port blank to use OpenSSH defaults. Use Tab to move between fields and Return to create.
 
+To change a workspace's display name, right-click its folder and choose **Rename Workspace…**. This keeps existing terminals, SSH connections, and tmux sessions unchanged.
+
 Click `+` next to a folder to create a terminal or tmux session. Terminals (prompt icon) and tmux sessions (split rectangle icon) share one list. Click an entry to switch directly, or use the folder arrow to collapse it without stopping any jobs. Right-click a tab to create a group.
 
 Switching keeps background terminals running. Each workspace has its own tmux socket, so session names can repeat even on the same host.

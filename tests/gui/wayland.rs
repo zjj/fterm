@@ -20,6 +20,27 @@ fn key(binding: &str, base: Option<&str>) -> Event {
     }
 }
 
+fn click(ctx: &mut warpui::AppContext, id: WindowId, name: &str) {
+    let position = ctx
+        .element_position_by_id_at_last_frame(id, name)
+        .unwrap()
+        .center();
+    for event in [
+        Event::LeftMouseDown {
+            position,
+            modifiers: Default::default(),
+            click_count: 1,
+            is_first_mouse: false,
+        },
+        Event::LeftMouseUp {
+            position,
+            modifiers: Default::default(),
+        },
+    ] {
+        ctx.simulate_window_event(event, id, ctx.presenter(id).unwrap());
+    }
+}
+
 async fn wait_for(mut assertion: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !assertion() {
@@ -194,6 +215,51 @@ pub fn run() -> anyhow::Result<()> {
                 })
                 .await;
                 assert_eq!(std::fs::read_to_string(input).unwrap(), "wayland-input");
+                let catalog = dir.path().join("workspace.json");
+                let mut snapshot = serde_json::json!({
+                    "version": 4,
+                    "windows": [],
+                    "workspaces": [{"id": 42, "name": "Server", "ssh": {
+                        "host": "unavailable.invalid", "user": "", "port": null
+                    }}]
+                });
+                std::fs::write(&catalog, snapshot.to_string()).unwrap();
+                let remote = app.update(|ctx| {
+                    fterm::open(ctx, None, false);
+                    ctx.window_ids().find(|&id| id != window_id).unwrap()
+                });
+                let visible = |ctx: &warpui::AppContext, name| {
+                    ctx.element_position_by_id_at_last_frame(remote, name)
+                        .is_some()
+                };
+                let add = "add_fterm-ws-000000000000002a";
+                wait_for(|| app.update(|ctx| visible(ctx, add))).await;
+                app.update(|ctx| click(ctx, remote, add));
+                wait_for(|| app.update(|ctx| visible(ctx, "rename_workspace"))).await;
+                app.update(|ctx| click(ctx, remote, "rename_workspace"));
+                wait_for(|| app.update(|ctx| visible(ctx, "workspace_rename_submit"))).await;
+                app.update(|ctx| {
+                    for event in [
+                        Event::TypedCharacters {
+                            chars: "项目 A".into(),
+                        },
+                        key("enter", None),
+                    ] {
+                        assert!(ctx.simulate_window_event(
+                            event,
+                            remote,
+                            ctx.presenter(remote).unwrap(),
+                        ));
+                    }
+                });
+                snapshot["workspaces"][0]["name"] = serde_json::json!("项目 A");
+                let saved: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
+                assert_eq!(saved, snapshot);
+                app.update(|ctx| {
+                    ctx.windows()
+                        .close_window(remote, TerminationMode::ForceTerminate);
+                });
                 app.update(|ctx| {
                     let pane = ctx
                         .element_position_by_id_at_last_frame(window_id, "pane_2")
@@ -238,31 +304,10 @@ pub fn run() -> anyhow::Result<()> {
                 })
                 .await;
                 app.update(|ctx| {
-                    let position = ctx
-                        .element_position_by_id_at_last_frame(window_id, "close_anyway")
-                        .unwrap()
-                        .center();
-                    for event in [
-                        Event::LeftMouseDown {
-                            position,
-                            modifiers: Default::default(),
-                            click_count: 1,
-                            is_first_mouse: false,
-                        },
-                        Event::LeftMouseUp {
-                            position,
-                            modifiers: Default::default(),
-                        },
-                    ] {
-                        ctx.simulate_window_event(
-                            event,
-                            window_id,
-                            ctx.presenter(window_id).unwrap(),
-                        );
-                    }
+                    click(ctx, window_id, "close_anyway");
                 });
                 println!(
-                    "Wayland rendering, PTY input, tab shortcut, and guarded window close passed"
+                    "Wayland rendering, PTY input, tab shortcut, offline workspace rename, and guarded window close passed"
                 );
             })
             .detach();

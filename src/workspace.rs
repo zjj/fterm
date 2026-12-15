@@ -1,5 +1,5 @@
 use super::{Menu, Store, Workspace, open, open_window, settings, tmux};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -230,6 +230,26 @@ fn add_workspace(
     Ok(workspace)
 }
 
+pub(super) fn rename(ctx: &AppContext, id: WorkspaceId, name: &str) -> Result<String> {
+    rename_workspace(&path(ctx), id, name)
+}
+
+fn rename_workspace(file: &Path, id: WorkspaceId, name: &str) -> Result<String> {
+    let mut snapshot = load(file)?;
+    let workspace = snapshot
+        .workspaces
+        .iter_mut()
+        .find(|workspace| workspace.id == id)
+        .context("Workspace no longer exists.")?;
+    let name = name.trim();
+    if workspace.name != name {
+        workspace.name = name.to_owned();
+        validate(&snapshot)?;
+        settings::save_json(&snapshot, file)?;
+    }
+    Ok(name.to_owned())
+}
+
 fn validate(snapshot: &Snapshot) -> Result<()> {
     ensure!(
         matches!(snapshot.version, 3 | 4),
@@ -317,6 +337,44 @@ fn ssh_catalog_keeps_connection_settings_and_scoped_restore_without_passwords() 
     invalid["workspaces"][0]["ssh"]["password"] = serde_json::json!("not allowed");
     fs::write(&path, invalid.to_string()).unwrap();
     assert!(load(&path).is_err());
+}
+
+#[test]
+fn rename_preserves_workspace_identity_and_rejects_invalid_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("workspace.json");
+    let local = add_workspace(&file, "Local", None).unwrap();
+    let remote = add_workspace(
+        &file,
+        "Remote",
+        Some(crate::ssh::Config {
+            host: "build".into(),
+            user: "tester".into(),
+            port: Some(2222),
+        }),
+    )
+    .unwrap();
+    let mut snapshot = load(&file).unwrap();
+    snapshot.windows.push(Window {
+        hidden: true,
+        workspace: Some(remote.id),
+        tmux_session: Some("dev".into()),
+    });
+    settings::save_json(&snapshot, &file).unwrap();
+    let before = fs::read(&file).unwrap();
+    for name in ["Local", " ", "a\nb"] {
+        assert!(rename_workspace(&file, remote.id, name).is_err());
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+    assert_eq!(
+        rename_workspace(&file, remote.id, " 项目 A ").unwrap(),
+        "项目 A"
+    );
+    let mut expected: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    expected["workspaces"][1]["name"] = serde_json::json!("项目 A");
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(after, expected);
+    assert_eq!(rename_workspace(&file, local.id, "local").unwrap(), "local");
 }
 
 #[test]

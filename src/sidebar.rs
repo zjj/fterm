@@ -37,6 +37,7 @@ impl DropTargetData for TreeRows {
 pub(super) enum Menu {
     Workspace(WorkspaceId, Vector2F),
     NewWorkspace,
+    RenameWorkspace(WorkspaceId),
     NewTmux(WorkspaceId),
     NewTab(Vector2F),
     NameTab(Option<WorkspaceId>),
@@ -338,7 +339,13 @@ impl Panel {
     pub(super) fn naming(&self) -> bool {
         matches!(
             self.menu,
-            Some(Menu::NewWorkspace | Menu::NewTmux(_) | Menu::NameTab(_) | Menu::NameGroup(_))
+            Some(
+                Menu::NewWorkspace
+                    | Menu::RenameWorkspace(_)
+                    | Menu::NewTmux(_)
+                    | Menu::NameTab(_)
+                    | Menu::NameGroup(_)
+            )
         )
     }
     pub fn input(&mut self) -> Option<&mut String> {
@@ -385,7 +392,7 @@ impl Workspace {
             Action::SelectWorkspace(id)
             | Action::LocalAction(id, _)
             | Action::OpenTmux(id, _)
-            | Action::Menu(Menu::Workspace(id, _) | Menu::NewTmux(id)) => id,
+            | Action::Menu(Menu::NameTab(Some(id)) | Menu::NewTmux(id)) => id,
             Action::ToggleWorkspace(id) if self.panel.folder(id).collapsed => id,
             Action::Add => match self.workspace_id() {
                 Some(id) => id,
@@ -511,6 +518,32 @@ impl Workspace {
 
     pub(super) fn submit_name(&mut self, ctx: &mut warpui::ViewContext<Self>) {
         let name = self.panel.name_input.trim();
+        if let Some(Menu::RenameWorkspace(id)) = self.panel.menu {
+            match workspace::rename(ctx, id, name) {
+                Ok(name) => {
+                    for other in ctx
+                        .window_ids()
+                        .filter(|w| *w != ctx.window_id())
+                        .collect::<Vec<_>>()
+                    {
+                        if let Some(handle) = ctx.root_view::<Workspace>(other) {
+                            handle.update(ctx, |view, ctx| {
+                                if let Some(folder) =
+                                    view.panel.folders.iter_mut().find(|f| f.workspace.id == id)
+                                {
+                                    folder.workspace.name.clone_from(&name);
+                                    ctx.notify();
+                                }
+                            });
+                        }
+                    }
+                    self.panel.folder_mut(id).workspace.name = name;
+                    self.panel.cancel();
+                }
+                Err(err) => self.panel.session_error = Some(err.to_string()),
+            }
+            return;
+        }
         if matches!(self.panel.menu, Some(Menu::NewWorkspace)) {
             let ssh = if self.panel.remote {
                 let [host, user, port] = &self.panel.ssh_fields;
@@ -637,6 +670,7 @@ impl Workspace {
         let mouse = &self.panel.menu_items;
         if self.panel.naming() {
             let tmux = matches!(menu, Menu::NewTmux(_));
+            let rename = matches!(menu, Menu::RenameWorkspace(_));
             if matches!(menu, Menu::NewWorkspace) {
                 let mut types = Flex::row().with_spacing(8.);
                 for (i, title) in ["Local", "Remote (SSH)"].into_iter().enumerate() {
@@ -657,6 +691,8 @@ impl Workspace {
             col.add_child(label(
                 if matches!(menu, Menu::NewWorkspace) {
                     "Workspace name"
+                } else if rename {
+                    "New workspace name"
                 } else if tmux {
                     "New tmux session name"
                 } else if matches!(menu, Menu::NameGroup(_)) {
@@ -706,9 +742,16 @@ impl Workspace {
             }
             col.add_child(item(
                 &mouse[0],
-                "Create    ↩".into(),
+                if rename {
+                    "Rename    ↩"
+                } else {
+                    "Create    ↩"
+                }
+                .into(),
                 Action::SubmitName,
-                if tmux {
+                if rename {
+                    "workspace_rename_submit"
+                } else if tmux {
                     "tmux_create"
                 } else {
                     "named_tab_create"
@@ -751,6 +794,14 @@ impl Workspace {
                 Action::Menu(Menu::NewTmux(id)),
                 "new_tmux",
             ));
+            if self.persistent {
+                col.add_child(item(
+                    &mouse[3],
+                    "Rename Workspace…".into(),
+                    Action::Menu(Menu::RenameWorkspace(id)),
+                    "rename_workspace",
+                ));
+            }
             if let Some(err) = &folder.error {
                 col.add_child(label(err.clone()));
             }
@@ -1740,7 +1791,11 @@ impl Workspace {
         };
         let (body, position) = match menu {
             Menu::Workspace(_, pos) | Menu::NewTab(pos) => (self.creation_menu(menu), at(pos)),
-            Menu::NewWorkspace | Menu::NewTmux(_) | Menu::NameTab(_) | Menu::NameGroup(_) => (
+            Menu::NewWorkspace
+            | Menu::RenameWorkspace(_)
+            | Menu::NewTmux(_)
+            | Menu::NameTab(_)
+            | Menu::NameGroup(_) => (
                 self.creation_menu(menu),
                 OffsetPositioning::offset_from_parent(
                     vec2f(0., 0.),

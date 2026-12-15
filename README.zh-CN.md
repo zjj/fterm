@@ -22,6 +22,8 @@ fterm 是一款面向 macOS 和 Linux（原生 Wayland）的终端，使用 Warp
 
 点击 **New Workspace…** 或 **Workspaces** 右侧的 `+`，选择 **Local** 或 **Remote (SSH)**，输入名称。远程工作区还需填写主机或 SSH 配置别名，用户名和端口留空时沿用 OpenSSH 配置。按 Tab 切换字段，回车创建。
 
+右键点击工作区文件夹，选择 **Rename Workspace…** 即可修改显示名称，不影响现有终端、SSH 连接或 tmux 会话。
+
 点击任一文件夹右侧的 `+`，选择 **New Terminal** 或 **New tmux Session…**。普通终端（命令提示符图标）与 tmux 会话（分格图标）在同一列表中，点击即可切换。点击文件夹左侧箭头只折叠或展开，不会停止任务。右键标签可新建分组。
 
 切换时后台终端继续运行。每个工作区有独立的 tmux socket，即使连接同一台服务器也可使用同名会话。

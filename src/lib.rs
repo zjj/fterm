@@ -1640,7 +1640,9 @@ impl TypedActionView for Workspace {
                 self.marked.clear();
                 self.panel.new_workspace();
             }
-            Action::Menu(menu @ (Menu::NewTmux(_) | Menu::NameTab(_))) => {
+            Action::Menu(
+                menu @ (Menu::RenameWorkspace(_) | Menu::NewTmux(_) | Menu::NameTab(_)),
+            ) => {
                 self.panel.cancel();
                 self.find = None;
                 self.marked.clear();
