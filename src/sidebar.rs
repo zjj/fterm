@@ -180,6 +180,10 @@ struct Folder {
 }
 
 impl Folder {
+    fn disconnected(&self) -> bool {
+        self.workspace.ssh.is_some() && self.connection.is_none()
+    }
+
     fn new(workspace: WorkspaceConfig, collapsed: bool) -> Self {
         Self {
             workspace,
@@ -688,7 +692,11 @@ impl Workspace {
             return;
         }
         self.panel.session_error = None;
-        self.query_sessions(id, true, ctx);
+        if self.panel.folder(id).disconnected() {
+            self.finish_workspace_deletion(id, ctx);
+        } else {
+            self.query_sessions(id, true, ctx);
+        }
     }
 
     fn finish_workspace_deletion(&mut self, id: WorkspaceId, ctx: &mut warpui::ViewContext<Self>) {
@@ -697,10 +705,17 @@ impl Workspace {
             .filter(|&window| window != ctx.window_id())
             .filter_map(|window| ctx.root_view::<Workspace>(window))
             .collect();
+        let offline = self.panel.folder(id).disconnected();
         if self.workspace_in_use(id)
-            || others
-                .iter()
-                .any(|handle| handle.read(ctx, |view, _| view.workspace_in_use(id)))
+            || others.iter().any(|handle| {
+                handle.read(ctx, |view, _| {
+                    view.workspace_in_use(id)
+                        || (offline
+                            && view.panel.folders.iter().any(|other| {
+                                other.workspace.id == id && !other.sessions.is_empty()
+                            }))
+                })
+            })
         {
             self.panel.session_error =
                 Some("Close all terminals and tmux sessions in this workspace first.".into());

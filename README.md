@@ -24,7 +24,7 @@ Click **New Workspace…** or `+` next to **Workspaces**, choose **Local** or **
 
 Right-click a workspace header or blank space inside its border for workspace details and management actions. Choose **Rename Workspace…** to change the display name without affecting terminals, SSH connections, or tmux sessions.
 
-To remove a workspace, choose **Delete Workspace** from the same menu once it has no terminals or tmux sessions. Connect remote workspaces over SSH first so fterm can check for detached sessions.
+Choose **Delete Workspace** to remove an unused workspace. A disconnected SSH workspace can be removed without reconnecting. This deletes only its local configuration and restore records. Remote tmux sessions keep running, but recreating the workspace gives it a new socket and won't rediscover those sessions.
 
 Right-click a workspace, terminal, or tmux session to move it up or down among its peers. A tmux session carries its own order while it exists, without changing its name; ordinary terminal order lasts for the current window.
 

@@ -537,6 +537,15 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| ctx.windows().close_window(tree, TerminationMode::ForceTerminate));
                     std::fs::write(&catalog, snapshot.to_string()).unwrap();
                 }
+                app.update(|ctx| right_click(ctx, remote, region, true));
+                wait_for(|| app.update(|ctx| visible(ctx, remote, "delete_workspace"))).await;
+                app.update(|ctx| click(ctx, remote, "delete_workspace"));
+                wait_for(|| app.update(|ctx| !visible(ctx, remote, region))).await;
+                snapshot["workspaces"].as_array_mut().unwrap().retain(|item| item["id"] != 42);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&std::fs::read(&catalog).unwrap()).unwrap(),
+                    snapshot
+                );
                 app.update(|ctx| {
                     ctx.windows()
                         .close_window(remote, TerminationMode::ForceTerminate);
