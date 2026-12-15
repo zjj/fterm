@@ -3,7 +3,11 @@
 mod layout;
 
 pub(super) const DEFAULT_WIDTH: f32 = layout::PANEL_WIDTH;
-const TREE_INDENT: f32 = 20.;
+const TREE_INDENT: f32 = 12.;
+const BUTTON_PADDING: f32 = 4.;
+const CHEVRON_SIZE: f32 = 12.;
+const DISCLOSURE_WIDTH: f32 = CHEVRON_SIZE + 2. * BUTTON_PADDING;
+const TREE_ICON_INSET: f32 = 2.;
 
 use crate::{
     Action, Group, Pane, Source, Tab, TabGroup, Target, Workspace, panes::Direction, tmux,
@@ -477,6 +481,11 @@ fn chevron(collapsed: bool) -> &'static str {
     }
 }
 
+fn tree_row_padding(expanded: bool) -> Padding {
+    // pane_row adds a one-pixel border, unlike the workspace title.
+    Padding::uniform(if expanded { 13. } else { 8. }).with_left(TREE_ICON_INSET - 1.)
+}
+
 fn button(
     colors: Colors,
     mouse: &MouseStateHandle,
@@ -485,7 +494,7 @@ fn button(
 ) -> Box<dyn Element> {
     Hoverable::new(mouse.clone(), move |state| {
         Container::new(child)
-            .with_uniform_padding(4.)
+            .with_uniform_padding(BUTTON_PADDING)
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
             .with_background_color(colors.overlay(if state.is_hovered() { 26 } else { 0 }))
             .finish()
@@ -1334,6 +1343,7 @@ impl Workspace {
         let title = Hoverable::new(folder.label.clone(), move |state| {
             Container::new(title)
                 .with_vertical_padding(6.)
+                .with_padding_left(TREE_ICON_INSET)
                 .with_background_color(colors.overlay(
                     if state.is_hovered() || (active && collapsed) {
                         20
@@ -1365,7 +1375,7 @@ impl Workspace {
                     button(
                         colors,
                         &folder.toggle,
-                        icon(colors, chevron(collapsed), 12.),
+                        icon(colors, chevron(collapsed), CHEVRON_SIZE),
                         Action::ToggleWorkspace(id),
                     ),
                     &format!("toggle_{key}"),
@@ -1824,7 +1834,7 @@ impl Workspace {
             };
             let row = layout::pane_row(
                 content,
-                Padding::uniform(if expanded { 13. } else { 8. }),
+                tree_row_padding(expanded),
                 CornerRadius::default(),
                 state.is_hovered(),
                 selected,
@@ -2489,7 +2499,7 @@ impl Workspace {
             button(
                 self.colors,
                 &list.mouse,
-                icon(self.colors, chevron(collapsed), 12.),
+                icon(self.colors, chevron(collapsed), CHEVRON_SIZE),
                 action,
             ),
             key,
@@ -2522,11 +2532,7 @@ impl Workspace {
                         None,
                         chevron(collapsed),
                     );
-                    list.add_child(
-                        Container::new(header)
-                            .with_padding_left(TREE_INDENT)
-                            .finish(),
-                    );
+                    list.add_child(header);
                     last = t.group;
                 }
                 if collapsed {
@@ -2586,6 +2592,7 @@ impl Workspace {
                 },
             );
             let has_panes = t.panes.len() > 1;
+            let group_indent = if t.group.is_some() { TREE_INDENT } else { 0. };
             let row = if has_panes {
                 Flex::row()
                     .with_cross_axis_alignment(CrossAxisAlignment::Center)
@@ -2606,10 +2613,7 @@ impl Workspace {
             };
             list.add_child(
                 Container::new(row)
-                    .with_padding_left(
-                        if has_panes { 0. } else { TREE_INDENT }
-                            + if t.group.is_some() { 12. } else { 0. },
-                    )
+                    .with_padding_left(group_indent + if has_panes { 0. } else { DISCLOSURE_WIDTH })
                     .finish(),
             );
             if has_panes && t.pane_list.expanded(&self.panel) {
@@ -2644,7 +2648,7 @@ impl Workspace {
                             .for_single_frame()
                             .finish(),
                         )
-                        .with_padding_left(TREE_INDENT + if t.group.is_some() { 36. } else { 24. })
+                        .with_padding_left(group_indent + DISCLOSURE_WIDTH + 24.)
                         .finish(),
                     );
                 }
@@ -2652,9 +2656,9 @@ impl Workspace {
         }
         Container::new(list.finish())
             .with_padding_left(if source.connection == 0 {
-                0.
-            } else {
                 TREE_INDENT
+            } else {
+                2. * TREE_INDENT
             })
             .finish()
     }
@@ -2737,7 +2741,7 @@ impl Workspace {
                     let row = Hoverable::new(mouse.clone(), move |state| {
                         layout::pane_row(
                             content,
-                            Padding::uniform(8.),
+                            tree_row_padding(false),
                             CornerRadius::default(),
                             state.is_hovered(),
                             selected,
@@ -2804,7 +2808,14 @@ impl Workspace {
                 }
                 list.add_child(
                     Container::new(session_row.finish())
-                        .with_padding_left(if windows.is_some() { 0. } else { TREE_INDENT })
+                        .with_padding_left(
+                            TREE_INDENT
+                                + if windows.is_some() {
+                                    0.
+                                } else {
+                                    DISCLOSURE_WIDTH
+                                },
+                        )
                         .finish(),
                 );
                 if let Some(view) = windows

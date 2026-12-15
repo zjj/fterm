@@ -1018,7 +1018,14 @@ pub fn run() -> anyhow::Result<()> {
                     wait().await;
                     assert_eq!(tmux_text(&["-u", "display-message", "-p", "-t", "@1", "#{window_name}"]).trim(), tab_name);
                     let toggle_a = format!("toggle_{session_a}");
-                    app.update(|ctx| choose(ctx, window, &toggle_a));
+                    app.update(|ctx| {
+                        let x = |name: &str| ctx.element_position_by_id_at_last_frame(window, name).unwrap().origin_x();
+                        let indent = x(&toggle_a) - x(&first_toggle);
+                        assert!(indent > 0.);
+                        assert_eq!(x(&session_a) - x(&first_row), indent);
+                        assert_eq!(x("tab_1") - x(&session_a), indent);
+                        choose(ctx, window, &toggle_a);
+                    });
                     wait().await;
                     app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "tab_1").is_none());

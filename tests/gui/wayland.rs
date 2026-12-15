@@ -497,7 +497,13 @@ pub fn run() -> anyhow::Result<()> {
                     });
                     let panes = "toggle_panes_fterm-ws-000000000000002b_0_1";
                     wait_for(|| app.update(|ctx| visible(ctx, peer, panes))).await;
-                    app.update(|ctx| click(ctx, peer, panes));
+                    app.update(|ctx| {
+                        let x = |name: &str| ctx.element_position_by_id_at_last_frame(peer, name).unwrap().origin().x();
+                        let indent = x(panes) - x(toggle);
+                        assert!(indent > 0.);
+                        assert_eq!(x("tab_1") - x("workspace_fterm-ws-000000000000002b"), indent);
+                        click(ctx, peer, panes);
+                    });
                     wait_for(|| app.update(|ctx| visible(ctx, peer, "pane_item_2"))).await;
                     app.update(|ctx| click(ctx, peer, panes));
                     wait_for(|| app.update(|ctx| !visible(ctx, peer, "pane_item_2") && visible(ctx, peer, "pane_2"))).await;
