@@ -312,6 +312,55 @@ pub fn run() -> anyhow::Result<()> {
                     y("tab_2") < y("tab_1")
                 })).await;
                 let catalog = dir.path().join("workspace.json");
+                std::fs::write(&catalog, "{").unwrap();
+                let broken = app.update(|ctx| {
+                    fterm::open(ctx, None, false);
+                    ctx.window_ids().find(|&id| id != window_id).unwrap()
+                });
+                wait_for(|| app.update(|ctx| visible(ctx, broken, "error_copy"))).await;
+                app.update(|ctx| {
+                    let dialog = ctx.element_position_by_id_at_last_frame(broken, "popup").unwrap();
+                    let text = ctx.element_position_by_id_at_last_frame(broken, "error_message").unwrap();
+                    let start = text.origin() + vec2f(1., 8.);
+                    let end = start + vec2f(48., 0.);
+                    let padding = dialog.origin() + vec2f(10., 10.);
+                    let down = |position| Event::LeftMouseDown {
+                        position, modifiers: Default::default(), click_count: 1, is_first_mouse: false,
+                    };
+                    let up = |position| Event::LeftMouseUp { position, modifiers: Default::default() };
+                    for event in [down(padding), up(padding), Event::MouseMoved {
+                        position: start, cmd: false, shift: false, is_synthetic: false,
+                    }] {
+                        ctx.simulate_window_event(event, broken, ctx.presenter(broken).unwrap());
+                    }
+                    for event in [
+                        down(start), Event::LeftMouseDragged { position: end, modifiers: Default::default() },
+                        up(end), key("ctrl-shift-C", Some("c")),
+                    ] {
+                        ctx.simulate_window_event(event, broken, ctx.presenter(broken).unwrap());
+                    }
+                    let selected = ctx.clipboard().read().plain_text;
+                    assert!(selected.starts_with("Can") && "Cannot load".starts_with(&selected), "{selected:?}");
+                });
+                app.update(|ctx| click(ctx, broken, "error_copy"));
+                let message = app.update(|ctx| ctx.clipboard().read().plain_text);
+                assert!(message.starts_with("Cannot load workspaces: "), "{message:?}");
+                app.update(|ctx| {
+                    assert!(visible(ctx, broken, "error_ok"));
+                    ctx.simulate_window_event(key("escape", None), broken, ctx.presenter(broken).unwrap());
+                });
+                wait_for(|| app.update(|ctx| !visible(ctx, broken, "popup"))).await;
+                app.update(|ctx| {
+                    let position = ctx.element_position_by_id_at_last_frame(broken, "local_clock").unwrap().center();
+                    assert!(ctx.simulate_window_event(
+                        Event::RightMouseDown { position, shift: true, cmd: false, click_count: 1 },
+                        broken, ctx.presenter(broken).unwrap(),
+                    ));
+                    let copied = ctx.clipboard().read().plain_text;
+                    assert!(chrono::NaiveDateTime::parse_from_str(&copied, "%Y-%m-%d %H:%M").is_ok(), "{copied:?}");
+                    ctx.windows().close_window(broken, TerminationMode::ForceTerminate);
+                });
+                wait_for(|| app.update(|ctx| !ctx.window_ids().any(|id| id == broken))).await;
                 let mut snapshot = serde_json::json!({
                     "version": 4,
                     "windows": [],
@@ -330,6 +379,15 @@ pub fn run() -> anyhow::Result<()> {
                 });
                 let region = "workspace_region_fterm-ws-000000000000002a";
                 wait_for(|| app.update(|ctx| visible(ctx, remote, region))).await;
+                app.update(|ctx| click(ctx, remote, "workspace_fterm-ws-000000000000002a"));
+                wait_for(|| app.update(|ctx| visible(ctx, remote, "error_ok"))).await;
+                app.update(|ctx| {
+                    ctx.simulate_window_event(key("ctrl-shift-C", Some("c")), remote, ctx.presenter(remote).unwrap());
+                    let copied = ctx.clipboard().read().plain_text;
+                    assert!(copied.starts_with("Server\nSSH disconnected:"), "{copied:?}");
+                    click(ctx, remote, "error_ok");
+                });
+                wait_for(|| app.update(|ctx| !visible(ctx, remote, "popup"))).await;
                 app.update(|ctx| right_click(ctx, remote, region, true));
                 wait_for(|| app.update(|ctx| visible(ctx, remote, "rename_workspace"))).await;
                 app.update(|ctx| assert!(!visible(ctx, remote, "new_terminal") && !visible(ctx, remote, "new_tmux")));
@@ -348,6 +406,7 @@ pub fn run() -> anyhow::Result<()> {
                         Event::TypedCharacters {
                             chars: "项目 A".into(),
                         },
+                        key("ctrl-shift-C", Some("c")),
                         key("enter", None),
                     ] {
                         assert!(ctx.simulate_window_event(
@@ -357,6 +416,7 @@ pub fn run() -> anyhow::Result<()> {
                         ));
                     }
                 });
+                assert_eq!(app.update(|ctx| ctx.clipboard().read().plain_text), "项目 A");
                 snapshot["workspaces"][0]["name"] = serde_json::json!("项目 A");
                 let saved: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
@@ -437,6 +497,7 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| {
                         ctx.windows().close_window(peer, TerminationMode::ForceTerminate);
                     });
+                    wait_for(|| app.update(|ctx| !ctx.window_ids().any(|id| id == peer))).await;
                     let id = uuid::Uuid::new_v4().as_u64_pair().0;
                     let server = TestServer(format!("fterm-ws-{id:016x}"));
                     server.run(&["new-session", "-d", "-s", "alpha", "-n", "editor"]);

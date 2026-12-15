@@ -18,6 +18,30 @@ use crate::settings::Colors;
 use crate::ssh;
 use crate::workspace::{self, WorkspaceConfig, WorkspaceId};
 
+pub(super) trait CopyableText {
+    fn copyable(self) -> Box<dyn Element>;
+    fn copy_value(self, value: String) -> Box<dyn Element>;
+}
+
+impl CopyableText for Text {
+    fn copyable(self) -> Box<dyn Element> {
+        let value = self.text().to_owned();
+        self.copy_value(value)
+    }
+
+    fn copy_value(self, value: String) -> Box<dyn Element> {
+        EventHandler::new(self.finish())
+            .on_right_mouse_down(move |ctx, _, _, modifiers| {
+                if !modifiers.shift {
+                    return DispatchEventResult::PropagateToParent;
+                }
+                ctx.dispatch_typed_action(Action::CopyText(value.clone()));
+                DispatchEventResult::StopPropagation
+            })
+            .finish()
+    }
+}
+
 impl DropTargetData for Target {
     fn as_any(&self) -> &dyn Any {
         self
@@ -36,6 +60,7 @@ impl DropTargetData for TreeRows {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Menu {
+    Error,
     Workspace(WorkspaceId, Vector2F),
     WorkspaceAdd(WorkspaceId, Vector2F),
     Session(WorkspaceId, u64, Vector2F),
@@ -185,6 +210,11 @@ fn move_options<T: Copy>(
 }
 
 pub struct Panel {
+    errors: std::collections::VecDeque<String>,
+    error_scroll: ClippedScrollStateHandle,
+    error_pointer: MouseStateHandle,
+    error_selection: SelectionHandle,
+    pub(super) selected_error_text: Option<String>,
     remote: bool,
     ssh_fields: [String; 3],
     field: usize,
@@ -210,6 +240,11 @@ pub struct Panel {
 impl Default for Panel {
     fn default() -> Self {
         Self {
+            errors: Default::default(),
+            error_scroll: Default::default(),
+            error_pointer: Default::default(),
+            error_selection: Default::default(),
+            selected_error_text: None,
             name_input: String::new(),
             remote: false,
             ssh_fields: Default::default(),
@@ -241,6 +276,28 @@ impl crate::Disclosure {
 }
 
 impl Panel {
+    pub(super) fn report_error(&mut self, message: String) {
+        if !self.errors.contains(&message) {
+            self.errors.push_back(message);
+        }
+    }
+
+    pub(super) fn report_workspace_error(&mut self, id: WorkspaceId, message: String) {
+        let name = &self.folder(id).workspace.name;
+        self.report_error(format!("{name}\n{message}"));
+    }
+
+    pub(super) fn current_error(&self) -> Option<&str> {
+        self.errors.front().map(String::as_str)
+    }
+
+    pub(super) fn dismiss_error(&mut self) {
+        self.errors.pop_front();
+        self.error_scroll = Default::default();
+        self.error_selection.clear();
+        self.selected_error_text = None;
+    }
+
     pub(super) fn pane_list(&self) -> crate::Disclosure {
         crate::Disclosure {
             collapsed: !self.view_panes,
@@ -493,7 +550,8 @@ impl Workspace {
                         folder.request += 1;
                         folder.sessions.clear();
                         folder.collapsed = true;
-                        folder.error = Some(format!("{err:#}"));
+                        folder.error = None;
+                        view.panel.report_workspace_error(id, format!("{err:#}"));
                     }
                     Ok(transport) => {
                         folder.connection.as_mut().unwrap().transport = Some(transport);
@@ -587,9 +645,17 @@ impl Workspace {
                             .map(|(id, name)| (id, name, Default::default()))
                             .collect();
                     }
-                    Err(err) => folder.error = Some(err.to_string()),
+                    Err(err) => {
+                        let message = format!("{err:#}");
+                        if deleting || folder.error.as_ref() != Some(&message) {
+                            folder.error = Some(message.clone());
+                            workspace.panel.report_workspace_error(id, message);
+                        }
+                        ctx.notify();
+                        return;
+                    }
                 }
-                if deleting && folder.error.is_none() {
+                if deleting {
                     if folder.sessions.is_empty() {
                         workspace.finish_workspace_deletion(id, ctx);
                     } else {
@@ -641,7 +707,8 @@ impl Workspace {
             return;
         }
         if let Err(err) = workspace::remove(ctx, id) {
-            self.panel.session_error = Some(format!("Cannot delete workspace: {err}"));
+            self.panel
+                .report_workspace_error(id, format!("Cannot delete workspace: {err:#}"));
             return;
         }
         self.remove_workspace(id);
@@ -719,7 +786,9 @@ impl Workspace {
                         .unwrap_or(usize::MAX)
                 });
             }),
-            Err(err) => self.error = Some(format!("Cannot reorder workspaces: {err}")),
+            Err(err) => self
+                .panel
+                .report_error(format!("Cannot reorder workspaces: {err}")),
         }
     }
 
@@ -734,7 +803,7 @@ impl Workspace {
         let remote = match self.panel.transport(id) {
             Ok(remote) => remote,
             Err(err) => {
-                self.error = Some(err.into());
+                self.panel.report_error(err.into());
                 return;
             }
         };
@@ -759,7 +828,8 @@ impl Workspace {
                     }
                 }
                 if let Err(err) = result {
-                    view.error = Some(format!("Cannot reorder tmux sessions: {err:#}"));
+                    view.panel
+                        .report_error(format!("Cannot reorder tmux sessions: {err:#}"));
                 }
                 ctx.notify();
             },
@@ -934,7 +1004,7 @@ impl Workspace {
             Text::new_inline(text, self.ui, 12.)
                 .with_color(self.colors.fg)
                 .with_clip(ClipConfig::ellipsis())
-                .finish()
+                .copyable()
         };
         let item = |mouse: &MouseStateHandle, title: String, action: Action, key: &str| {
             SavePosition::new(button(self.colors, mouse, label(title), action), key)
@@ -1001,7 +1071,7 @@ impl Workspace {
                 let input = Text::new_inline(text, self.ui, 13.)
                     .with_color(self.colors.fg)
                     .with_clip(ClipConfig::start())
-                    .finish();
+                    .copy_value(value.clone());
                 let input = if active {
                     SavePosition::new(input, "active_name_input")
                         .for_single_frame()
@@ -1033,7 +1103,7 @@ impl Workspace {
                 col.add_child(
                     Text::new(error.clone(), self.ui, 12.)
                         .with_color(ColorU::from_u32(self.colors.ansi[0][1]))
-                        .finish(),
+                        .copyable(),
                 );
             }
             let submit = if rename {
@@ -1049,9 +1119,12 @@ impl Workspace {
                 "named_tab_cancel"
             };
             let actions = self.dialog_actions(
-                ("Cancel  Esc", cancel),
-                (if rename { "Rename  ↩" } else { "Create  ↩" }, submit),
-                Action::SubmitName,
+                ("Cancel  Esc", cancel, Action::Dismiss),
+                (
+                    if rename { "Rename  ↩" } else { "Create  ↩" },
+                    submit,
+                    Action::SubmitName,
+                ),
                 self.colors.accent,
             );
             col.add_child(Container::new(actions).with_padding_top(8.).finish());
@@ -1098,7 +1171,7 @@ impl Workspace {
                 col.add_child(
                     Text::new_inline(summary, self.ui, 12.)
                         .with_color(self.colors.muted)
-                        .finish(),
+                        .copyable(),
                 );
                 if self.persistent {
                     col.add_child(self.session_divider());
@@ -1130,9 +1203,6 @@ impl Workspace {
                         }
                     }
                 }
-            }
-            if let Some(err) = &folder.error {
-                col.add_child(label(err.clone()));
             }
         } else if let Menu::NewTab(_) = menu {
             col.add_child(item(&mouse[0], "New Tab".into(), Action::Add, "new_tab"));
@@ -1195,7 +1265,7 @@ impl Workspace {
                 &self.panel.empty_actions[index],
                 Text::new_inline(label, self.ui, 14.)
                     .with_color(self.colors.fg)
-                    .finish(),
+                    .copyable(),
                 action,
             ));
         }
@@ -1234,7 +1304,7 @@ impl Workspace {
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_spacing(6.)
             .with_child(icon(colors, "folder.svg", 16.))
-            .with_child(Expanded::new(1., text.finish()).finish())
+            .with_child(Expanded::new(1., text.copyable()).finish())
             .finish();
         let title = Hoverable::new(folder.label.clone(), move |state| {
             Container::new(title)
@@ -1482,7 +1552,7 @@ impl Workspace {
             let tip = Container::new(
                 Text::new_inline("View options".to_string(), font, 12.)
                     .with_color(colors.fg)
-                    .finish(),
+                    .copyable(),
             )
             .with_uniform_padding(6.)
             .with_background_color(colors.bg)
@@ -1520,7 +1590,7 @@ impl Workspace {
             12.,
         )
         .with_color(self.colors.muted)
-        .finish();
+        .copyable();
         let row = Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_spacing(18.)
@@ -1557,7 +1627,11 @@ impl Workspace {
                 } else {
                     ClipConfig::ellipsis()
                 })
-                .finish(),
+                .copy_value(if searching {
+                    self.panel.query().to_owned()
+                } else {
+                    "Workspaces".into()
+                }),
         )
         .with_uniform_padding(5.)
         .with_background_color(colors.overlay(if searching { 13 } else { 0 }))
@@ -1645,7 +1719,7 @@ impl Workspace {
                         Text::new_inline(value, self.ui, 12.)
                             .with_color(colors.fg)
                             .with_clip(ClipConfig::ellipsis())
-                            .finish(),
+                            .copyable(),
                     );
                 }
             }
@@ -1666,8 +1740,11 @@ impl Workspace {
         };
         let title = Text::new_inline(title, self.ui, 12.)
             .with_clip(ClipConfig::ellipsis())
-            .with_color(colors.fg)
-            .finish();
+            .with_color(colors.fg);
+        let title = match &self.panel.edit {
+            Some((_, value)) if editing => title.copy_value(value.clone()),
+            _ => title.copyable(),
+        };
         let title = if let (Some(tab), Some(count), false) = (tab, split_count, editing) {
             Flex::row()
                 .with_main_axis_size(MainAxisSize::Min)
@@ -1678,7 +1755,7 @@ impl Workspace {
                     SavePosition::new(
                         Text::new_inline(format!("({count} panes)"), self.ui, 11.)
                             .with_color(colors.muted)
-                            .finish(),
+                            .copyable(),
                         &if foreground {
                             format!("tab_{}_panes_{count}", tab.id)
                         } else {
@@ -1696,7 +1773,7 @@ impl Workspace {
             Text::new_inline(s, self.ui, if expanded { 12. } else { 10. })
                 .with_clip(ClipConfig::start())
                 .with_color(colors.muted)
-                .finish()
+                .copyable()
         });
         let content = if !expanded && let Some(detail) = subtitle {
             Flex::row()
@@ -1754,6 +1831,7 @@ impl Workspace {
         })
         .on_click(move |ctx, _, _| ctx.dispatch_typed_action(scoped(Action::Click(target))))
         .on_double_click(move |ctx, _, _| ctx.dispatch_typed_action(scoped(Action::Rename(target))))
+        .with_defer_events_to_children()
         .on_right_click(move |ctx, _, pos| {
             ctx.dispatch_typed_action(scoped(Action::Menu(Menu::Item(target, pos))))
         })
@@ -1860,7 +1938,7 @@ impl Workspace {
                 mouse,
                 Text::new_inline(label, self.ui, 12.)
                     .with_color(colors.fg)
-                    .finish(),
+                    .copyable(),
                 action,
             );
             col.add_child(
@@ -1878,7 +1956,7 @@ impl Workspace {
                     &g.menu_mouse,
                     Text::new_inline(label, self.ui, 12.)
                         .with_color(colors.fg)
-                        .finish(),
+                        .copyable(),
                     Action::Move(id, Target::Group(g.data.id)),
                 ));
             }
@@ -1888,7 +1966,7 @@ impl Workspace {
                     &self.panel.remove_mouse,
                     Text::new_inline("Remove from group", self.ui, 12.)
                         .with_color(colors.fg)
-                        .finish(),
+                        .copyable(),
                     Action::Move(id, Target::End),
                 ));
             }
@@ -1907,7 +1985,7 @@ impl Workspace {
             &self.panel.menu_items[index],
             Text::new_inline(text, self.ui, 12.)
                 .with_color(colors.fg)
-                .finish(),
+                .copyable(),
             action,
         );
         SavePosition::new(item, &format!("option_{index}_{label}"))
@@ -1943,9 +2021,8 @@ impl Workspace {
             },
         };
         let actions = self.dialog_actions(
-            ("Cancel", "close_cancel"),
-            ("Close Anyway", "close_anyway"),
-            Action::ConfirmClose,
+            ("Cancel", "close_cancel", Action::Dismiss),
+            ("Close Anyway", "close_anyway", Action::ConfirmClose),
             ColorU::from_u32(colors.ansi[0][1]),
         );
         let mut body = Flex::column()
@@ -1955,23 +2032,80 @@ impl Workspace {
         body.add_child(
             Text::new_inline(title, self.ui, 17.)
                 .with_color(colors.fg)
-                .finish(),
+                .copyable(),
         );
         body.add_child(
             Text::new(detail, self.ui, 13.)
                 .soft_wrap(cfg!(target_os = "linux"))
                 .with_color(colors.muted)
-                .finish(),
+                .copyable(),
         );
         body.add_child(Container::new(actions).with_padding_top(10.).finish());
         self.dialog_frame(body.finish())
     }
 
+    fn error_dialog(&self) -> Box<dyn Element> {
+        let message = self.panel.current_error().expect("pending error");
+        let colors = self.colors;
+        let detail = Text::new(message.to_owned(), self.ui, 13.)
+            .with_color(colors.fg)
+            .with_selection_color(colors.selection)
+            .copyable();
+        let detail = SelectableArea::new(
+            self.panel.error_selection.clone(),
+            |args, ctx, _| ctx.dispatch_typed_action(Action::SelectErrorText(args.selection)),
+            detail,
+        )
+        .finish();
+        let detail = Hoverable::new(self.panel.error_pointer.clone(), move |_| detail)
+            .with_cursor(warpui::platform::Cursor::IBeam)
+            .with_propagate_drag()
+            .finish();
+        let detail = SavePosition::new(detail, "error_message")
+            .for_single_frame()
+            .finish();
+        let scroll = ClippedScrollable::vertical(
+            self.panel.error_scroll.clone(),
+            Container::new(detail).with_padding_right(8.).finish(),
+            ScrollbarWidth::Custom(4.),
+            Fill::Solid(colors.overlay(40)),
+            Fill::Solid(colors.overlay(90)),
+            Fill::None,
+        )
+        .with_overlayed_scrollbar()
+        .finish();
+        let actions = self.dialog_actions(
+            ("Copy", "error_copy", Action::CopyText(message.to_owned())),
+            ("OK", "error_ok", Action::Dismiss),
+            colors.accent,
+        );
+        let body = Flex::column()
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+            .with_spacing(14.)
+            .with_child(
+                Text::new_inline("Error", self.ui, 17.)
+                    .with_color(colors.fg)
+                    .copyable(),
+            )
+            .with_child(
+                Shrinkable::new(
+                    1.,
+                    ConstrainedBox::new(scroll).with_max_height(220.).finish(),
+                )
+                .finish(),
+            )
+            .with_child(actions)
+            .finish();
+        EventHandler::new(self.dialog_frame(body))
+            .on_left_mouse_down(|_, _, _| DispatchEventResult::StopPropagation)
+            .finish()
+    }
+
     fn dialog_actions(
         &self,
-        cancel: (&'static str, &str),
-        submit: (&'static str, &str),
-        action: Action,
+        secondary: (&'static str, &str, Action),
+        primary: (&'static str, &str, Action),
         accent: ColorU,
     ) -> Box<dyn Element> {
         let colors = self.colors;
@@ -1979,7 +2113,7 @@ impl Workspace {
         let mut actions = Flex::row()
             .with_main_axis_alignment(MainAxisAlignment::End)
             .with_spacing(8.);
-        for (index, (label, key), action) in [(0, cancel, Action::Dismiss), (1, submit, action)] {
+        for (index, (label, key, action)) in [secondary, primary].into_iter().enumerate() {
             let item = Hoverable::new(self.panel.menu_items[index].clone(), move |state| {
                 let hovered = state.is_hovered();
                 let (background, border) = if index == 1 {
@@ -1999,7 +2133,7 @@ impl Workspace {
                 Container::new(
                     Text::new_inline(label, ui, 13.)
                         .with_color(colors.fg)
-                        .finish(),
+                        .copyable(),
                 )
                 .with_horizontal_padding(14.)
                 .with_vertical_padding(8.)
@@ -2037,7 +2171,7 @@ impl Workspace {
             Container::new(
                 Text::new_inline(label.to_owned(), self.ui, 12.)
                     .with_color(colors.muted)
-                    .finish(),
+                    .copyable(),
             )
             .with_vertical_padding(6.)
             .finish()
@@ -2167,7 +2301,7 @@ impl Workspace {
             );
             let label = Text::new_inline(text, self.ui, 12.)
                 .with_color(colors.fg)
-                .finish();
+                .copy_value(find.query.clone());
             stack = stack.with_positioned_overlay_child(
                 SavePosition::new(
                     Container::new(label)
@@ -2186,7 +2320,12 @@ impl Workspace {
                 ),
             );
         }
-        let Some(menu) = self.panel.menu else {
+        let Some(menu) = self
+            .panel
+            .current_error()
+            .map(|_| Menu::Error)
+            .or(self.panel.menu)
+        else {
             return stack.finish();
         };
         let at = |pos| {
@@ -2214,8 +2353,12 @@ impl Workspace {
                     ChildAnchor::Center,
                 ),
             ),
-            Menu::Confirm(target, count, busy) => (
-                self.close_dialog(target, count, busy),
+            Menu::Confirm(..) | Menu::Error => (
+                if let Menu::Confirm(target, count, busy) = menu {
+                    self.close_dialog(target, count, busy)
+                } else {
+                    self.error_dialog()
+                },
                 OffsetPositioning::offset_from_parent(
                     vec2f(0., 0.),
                     ParentOffsetBounds::WindowByPosition,
@@ -2249,7 +2392,9 @@ impl Workspace {
             ),
             Menu::Terminal(pos, selected) => (self.terminal_menu(selected), at(pos)),
         };
-        let popup = if self.panel.naming() || matches!(menu, Menu::Settings | Menu::Confirm(..)) {
+        let popup = if self.panel.naming()
+            || matches!(menu, Menu::Settings | Menu::Confirm(..) | Menu::Error)
+        {
             body
         } else {
             layout::popup(
@@ -2453,7 +2598,7 @@ impl Workspace {
                         Text::new_inline(format!("{}  {}", i + 1, child.title), self.ui, 12.)
                             .with_color(if active { colors.fg } else { colors.muted })
                             .with_clip(ClipConfig::ellipsis())
-                            .finish();
+                            .copyable();
                     let focus = if foreground {
                         Action::Focus(id)
                     } else {
@@ -2541,15 +2686,6 @@ impl Workspace {
                 .with_spacing(3.)
                 .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
                 .with_child(self.folder_header(folder, collapsed));
-            if folder.workspace.ssh.is_some()
-                && let Some(err) = &folder.error
-            {
-                list.add_child(
-                    Text::new_inline(err.clone(), self.ui, 12.)
-                        .with_color(self.colors.fg)
-                        .finish(),
-                );
-            }
             if local_matches {
                 list.add_child(self.tab_list(crate::Source::local(id), tabs, groups));
             }
@@ -2572,7 +2708,7 @@ impl Workspace {
                     let label = Text::new_inline(name.clone(), self.ui, 12.)
                         .with_color(colors.fg)
                         .with_clip(ClipConfig::ellipsis())
-                        .finish();
+                        .copyable();
                     let content =
                         layout::compact_content(icon(colors, "tmux.svg", 16.), label, None);
                     let session = *session;
@@ -2590,6 +2726,7 @@ impl Workspace {
                     .on_click(move |ctx, _, _| {
                         ctx.dispatch_typed_action(Action::OpenTmux(id, session))
                     })
+                    .with_defer_events_to_children()
                     .on_right_click(move |ctx, _, pos| {
                         ctx.dispatch_typed_action(Action::Menu(Menu::Session(id, session, pos)))
                     })

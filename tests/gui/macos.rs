@@ -1344,6 +1344,10 @@ pub fn run() -> anyhow::Result<()> {
                         assert_eq!(ctx.window_ids().count(), 1);
                         assert!(ctx.element_position_by_id_at_last_frame(fallback, "pane_1").is_none());
                         assert!(ctx.element_position_by_id_at_last_frame(fallback, "pane_7").is_none());
+                        choose(ctx, fallback, "error_ok");
+                    });
+                    wait().await;
+                    app.update(|ctx| {
                         ctx.simulate_window_event(key("cmd-t"), fallback, ctx.presenter(fallback).unwrap());
                     });
                     wait().await;

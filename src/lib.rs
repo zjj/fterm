@@ -37,7 +37,7 @@ use warpui::{
     clipboard::ClipboardContent,
     elements::{
         Container, CrossAxisAlignment, DispatchEventResult, DraggableState, EventHandler, Expanded,
-        Flex, MouseStateHandle, ParentElement, Text,
+        Flex, MouseStateHandle, ParentElement,
     },
     fonts::{Cache, FamilyId},
     keymap::Keystroke,
@@ -95,6 +95,8 @@ enum Target {
 
 #[derive(Clone, Debug)]
 enum Action {
+    CopyText(String),
+    SelectErrorText(Option<String>),
     WorkspaceType(bool),
     WorkspaceField(usize),
     ToggleWorkspace(WorkspaceId),
@@ -279,7 +281,6 @@ struct Workspace {
     prefs: Preferences,
     settings: SettingsPanel,
     colors: Colors,
-    settings_warning: Option<String>,
     tabs: Vec<Tab>,
     groups: Vec<Group>,
     next: u64,
@@ -293,7 +294,6 @@ struct Workspace {
     marked: String,
     marked_caret: usize,
     cursor: Rc<Cell<RectF>>,
-    error: Option<String>,
     hold: bool,
 }
 
@@ -323,7 +323,6 @@ struct TerminalView {
     tabs: Vec<Tab>,
     groups: Vec<Group>,
     active: u64,
-    error: Option<String>,
 }
 
 pub fn open(ctx: &mut AppContext, shell: Option<tty::Shell>, hold: bool) {
@@ -370,7 +369,7 @@ fn open_window(
         ctx.spawn_stream_local(
             render_errors,
             |view: &mut Workspace, message, ctx| {
-                view.error = Some(message);
+                view.panel.report_error(message);
                 ctx.notify();
             },
             |_, _| {},
@@ -415,7 +414,6 @@ fn open_window(
                 }
                 workspace.prefs = prefs.clone();
                 workspace.colors = prefs.theme.colors();
-                workspace.settings_warning = None;
                 ctx.notify();
             },
         );
@@ -431,7 +429,6 @@ fn open_window(
             colors: prefs.theme.colors(),
             prefs,
             settings: SettingsPanel::default(),
-            settings_warning,
             tabs: vec![],
             groups: vec![],
             active: 0,
@@ -448,10 +445,12 @@ fn open_window(
             cursor: Rc::new(Cell::new(RectF::new(vec2f(0., 0.), vec2f(8., 18.)))),
             marked: String::new(),
             marked_caret: 0,
-            error: None,
             hold,
         };
         workspace.panel.hidden = hidden;
+        if let Some(warning) = settings_warning {
+            workspace.panel.report_error(warning);
+        }
         match catalog {
             Ok(items) => {
                 let initial = target
@@ -474,7 +473,9 @@ fn open_window(
                 }
             }
             Err(err) => {
-                workspace.settings_warning = Some(format!("Cannot load workspaces: {err}"));
+                workspace
+                    .panel
+                    .report_error(format!("Cannot load workspaces: {err}"));
             }
         }
         ctx.focus_self();
@@ -520,7 +521,6 @@ impl Workspace {
         std::mem::swap(&mut self.tabs, &mut state.tabs);
         std::mem::swap(&mut self.groups, &mut state.groups);
         std::mem::swap(&mut self.active, &mut state.active);
-        std::mem::swap(&mut self.error, &mut state.error);
     }
 
     fn in_source(&mut self, source: Source, update: impl FnOnce(&mut Self, bool)) {
@@ -606,7 +606,7 @@ impl Workspace {
         let remote = match self.panel.transport(workspace) {
             Ok(remote) => remote,
             Err(err) => {
-                self.error = Some(err.into());
+                self.panel.report_error(err.into());
                 return;
             }
         };
@@ -666,12 +666,10 @@ impl Workspace {
     fn tmux_command(&mut self, command: String) -> bool {
         let Some(tmux) = &self.tmux else { return false };
         match tmux.client.commands().send(command) {
-            Ok(()) => {
-                self.error = None;
-                true
-            }
+            Ok(()) => true,
             Err(err) => {
-                self.error = Some(format!("Cannot control tmux: {err}"));
+                self.panel
+                    .report_error(format!("Cannot control tmux: {err}"));
                 false
             }
         }
@@ -679,29 +677,24 @@ impl Workspace {
 
     fn on_tmux(&mut self, source: Source, update: tmux::Update, ctx: &mut ViewContext<Self>) {
         if matches!(update, tmux::Update::Ended | tmux::Update::Disconnected(_)) {
+            if let tmux::Update::Disconnected(error) = update {
+                self.panel.report_workspace_error(source.workspace, error);
+            }
             if self.source == Some(source) {
                 self.switch_local();
-                if let tmux::Update::Disconnected(error) = update {
-                    self.error = Some(error);
-                }
-                ctx.notify();
             } else {
                 let runtime = self.workspaces.get_mut(&source.workspace).unwrap();
                 if runtime.selected == source {
                     runtime.selected = Source::local(source.workspace);
                 }
-                if let tmux::Update::Disconnected(error) = update {
-                    let selected = runtime.selected;
-                    self.in_source(selected, |view, foreground| {
-                        view.error = Some(error);
-                        if foreground {
-                            ctx.notify();
-                        }
-                    });
-                }
             }
             self.parked.remove(&source);
             self.refresh_sessions(source.workspace, ctx);
+            ctx.notify();
+            return;
+        }
+        if let tmux::Update::Error(error) = update {
+            self.panel.report_workspace_error(source.workspace, error);
             ctx.notify();
             return;
         }
@@ -737,10 +730,9 @@ impl Workspace {
                 }
                 return;
             }
-            tmux::Update::Error(error) => {
-                self.error = Some(error);
+            tmux::Update::Ended | tmux::Update::Disconnected(_) | tmux::Update::Error(_) => {
+                unreachable!()
             }
-            tmux::Update::Ended | tmux::Update::Disconnected(_) => unreachable!(),
         }
         if foreground {
             ctx.notify();
@@ -907,7 +899,8 @@ impl Workspace {
                     .commands()
                     .resize_layout(tab.id, encoded, &layout)
             {
-                self.error = Some(format!("Cannot resize tmux panes: {err}"));
+                self.panel
+                    .report_error(format!("Cannot resize tmux panes: {err}"));
             }
         }
     }
@@ -951,7 +944,8 @@ impl Workspace {
                     || g.chars().any(char::is_control)
             })
         {
-            self.error = Some("Use a single-line name without ' :: ' in the group name.".into());
+            self.panel
+                .report_error("Use a single-line name without ' :: ' in the group name.".into());
             return false;
         }
         let name = match group {
@@ -970,7 +964,8 @@ impl Workspace {
                 && tab.is_none_or(|id| t.id == id)
                 && tmux::split_title(t.title()).0.is_some()
         }) {
-            self.error = Some("Remove ' :: ' from the tab title before ungrouping.".into());
+            self.panel
+                .report_error("Remove ' :: ' from the tab title before ungrouping.".into());
             return false;
         }
         true
@@ -1028,7 +1023,7 @@ impl Workspace {
         let remote = match self.panel.transport(self.workspace_id()?) {
             Ok(remote) => remote,
             Err(err) => {
-                self.error = Some(err.into());
+                self.panel.report_error(err.into());
                 return None;
             }
         };
@@ -1065,8 +1060,8 @@ impl Workspace {
         if let Some(transport) = &remote {
             options.shell = Some(tty::Shell::new("/usr/bin/ssh".into(), transport.args(true)));
         } else if let Err(err) = self.prefs.apply_shell(&mut options) {
-            self.settings_warning =
-                Some(format!("{err}. Using system shell. Open Settings to fix."));
+            self.panel
+                .report_error(format!("{err}. Using system shell. Open Settings to fix."));
         }
         let tx = self.workspaces[&self.workspace_id()?].tx.clone();
         let session = match Session::start(id, tx, size, options) {
@@ -1075,11 +1070,11 @@ impl Workspace {
                 Rc::new(session)
             }
             Err(err) => {
-                self.error = Some(format!("Cannot open terminal: {err}"));
+                self.panel
+                    .report_error(format!("Cannot open terminal: {err}"));
                 return None;
             }
         };
-        self.error = None;
         self.next += 1;
         Some(Pane {
             zoom: None,
@@ -1316,6 +1311,19 @@ impl Workspace {
         let tmux_prefix = std::mem::take(&mut self.tmux_prefix);
         let shortcut = is_app_shortcut(k);
         let key = k.key.to_ascii_lowercase();
+        if shortcut && key == "c" {
+            let input = if self.panel.naming() {
+                Some(self.panel.name_field().as_str())
+            } else if matches!(self.panel.menu, Some(Menu::Settings)) {
+                self.settings.edit.as_ref().map(|(_, value)| value.as_str())
+            } else {
+                self.panel.edit.as_ref().map(|(_, value)| value.as_str())
+            };
+            if let Some(input) = input {
+                copy_text(ctx, input);
+                return;
+            }
+        }
         let secondary = if cfg!(target_os = "macos") {
             k.shift
         } else {
@@ -1567,13 +1575,6 @@ impl View for Workspace {
         let mut row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Stretch);
         row.add_child(self.sidebar());
         let mut right = Flex::column().with_cross_axis_alignment(CrossAxisAlignment::Stretch);
-        for err in self.settings_warning.iter().chain(&self.error) {
-            right.add_child(
-                Text::new_inline(err.clone(), self.ui, 13.)
-                    .with_color(self.colors.fg)
-                    .finish(),
-            );
-        }
         if let Some(t) = self.current() {
             let root = t.root.render(t, self);
             let root = if let Some(tmux) = &self.tmux {
@@ -1631,6 +1632,33 @@ impl View for Workspace {
 impl TypedActionView for Workspace {
     type Action = Action;
     fn handle_action(&mut self, action: &Action, ctx: &mut ViewContext<Self>) {
+        if let Some(message) = self.panel.current_error() {
+            match action {
+                Action::Key(key, _)
+                    if is_app_shortcut(key) && key.key.eq_ignore_ascii_case("c") =>
+                {
+                    copy_text(
+                        ctx,
+                        self.panel.selected_error_text.as_deref().unwrap_or(message),
+                    );
+                    return;
+                }
+                Action::Key(key, _)
+                    if !matches!(key.key.as_str(), "escape" | "enter" | "numpadenter") =>
+                {
+                    return;
+                }
+                Action::Dismiss | Action::Key(..) => {
+                    self.panel.dismiss_error();
+                    ctx.notify();
+                    return;
+                }
+                Action::Text(_) | Action::Marked(..) | Action::Mouse(..) | Action::ZoomPane(..) => {
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.await_ssh(action, ctx) {
             ctx.notify();
             return;
@@ -1642,6 +1670,10 @@ impl TypedActionView for Workspace {
             self.tmux_prefix = false;
         }
         match *action {
+            Action::CopyText(ref text) => copy_text(ctx, text),
+            Action::SelectErrorText(ref selection) => {
+                self.panel.selected_error_text = selection.clone().filter(|s| !s.is_empty());
+            }
             Action::WorkspaceType(remote) => self.panel.set_remote(remote),
             Action::WorkspaceField(index) => self.panel.select_field(index),
             Action::ToggleWorkspace(id) => self.toggle_workspace(id, ctx),
@@ -1837,7 +1869,9 @@ impl TypedActionView for Workspace {
                 match pane.zoom_by(&self.prefs, delta, precise) {
                     Ok(false) => return,
                     Ok(true) => (),
-                    Err(err) => self.error = Some(format!("Cannot resize terminal font: {err}")),
+                    Err(err) => self
+                        .panel
+                        .report_error(format!("Cannot resize terminal font: {err}")),
                 }
             }
             Action::Mouse(id, x, y, event, shift) => {
@@ -1945,6 +1979,13 @@ pub fn app_builder() -> platform::AppBuilder {
         builder
     };
     builder
+}
+
+fn copy_text(ctx: &mut ViewContext<Workspace>, text: &str) {
+    ctx.clipboard().write(ClipboardContent {
+        plain_text: text.to_owned(),
+        ..Default::default()
+    });
 }
 
 fn is_app_shortcut(key: &Keystroke) -> bool {

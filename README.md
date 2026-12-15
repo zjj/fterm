@@ -105,6 +105,8 @@ By default, the app is packaged with ad hoc signing. To distribute it publicly o
 | Open Settings | `⌘,` | `Ctrl+Shift+,` |
 | Copy / paste | `⌘C` / `⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 
+Runtime errors such as SSH disconnections appear in a dialog. Drag to select text and use the copy shortcut to copy the selection, or the full message if nothing is selected. **Copy** always copies the full message. Press Esc to dismiss it. `Shift` + right-click text in the sidebar, menus, settings, or dialogs to copy it.
+
 Drag to select text, double-click to select a word, or double-click and drag to select whole words. Releasing the left mouse button copies the selected text to the clipboard. Middle-click to paste. If a program such as Vim has captured the mouse, hold `Shift` to select or paste in fterm.
 
 On both platforms, press `Ctrl+B` followed by an arrow key to switch tmux panes, or press `Ctrl+B` followed by `%` or `"` to split right or down, respectively.

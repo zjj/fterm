@@ -1,7 +1,10 @@
 #[path = "../vendor/warp/app/src/themes/ansi_palettes.rs"]
 mod ansi;
 
-use crate::{Action, Workspace, sidebar::Menu};
+use crate::{
+    Action, Workspace,
+    sidebar::{CopyableText, Menu},
+};
 use alacritty_terminal::tty;
 use anyhow::{Context, Result, ensure};
 #[cfg(target_os = "macos")]
@@ -632,7 +635,8 @@ impl Workspace {
             match font_families() {
                 Ok(fonts) => self.settings.fonts = fonts,
                 Err(err) => {
-                    self.settings.error = Some(err.to_string());
+                    self.panel
+                        .report_error(format!("Cannot list fonts: {err:#}"));
                     return;
                 }
             }
@@ -695,7 +699,10 @@ impl Workspace {
                 self.settings.error = None;
                 self.settings.edit = None;
             }
-            Err(e) => self.settings.error = Some(format!("Not saved: {e:#}")),
+            Err(e) if self.settings.edit.is_some() => {
+                self.settings.error = Some(format!("Not saved: {e:#}"));
+            }
+            Err(e) => self.panel.report_error(format!("Not saved: {e:#}")),
         }
     }
     pub fn preferences_panel(&self) -> Box<dyn Element> {
@@ -705,7 +712,7 @@ impl Workspace {
             Text::new_inline(label.to_owned(), self.ui, size)
                 .with_clip(ClipConfig::ellipsis())
                 .with_color(color)
-                .finish()
+                .copyable()
         };
         let item = |mouse: &MouseStateHandle,
                     id: &str,
@@ -957,7 +964,7 @@ impl Workspace {
                             Text::new_inline(format!("{input}{}│", self.marked), self.ui, 13.)
                                 .with_color(c.fg)
                                 .with_clip(ClipConfig::start())
-                                .finish(),
+                                .copy_value(input.clone()),
                         )
                         .left()
                         .finish(),
@@ -1128,7 +1135,7 @@ impl Workspace {
                             Text::new_inline(format!("{input}{}│", self.marked), self.mono, 12.)
                                 .with_color(c.fg)
                                 .with_clip(ClipConfig::start())
-                                .finish(),
+                                .copy_value(input.clone()),
                         )
                         .left()
                         .finish(),
