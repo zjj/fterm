@@ -731,6 +731,9 @@ pub fn run() -> anyhow::Result<()> {
                 let icon=ctx.element_position_by_id_at_last_frame(size_window,"about_icon").unwrap();
                 assert!(icon.origin_x()+icon.width()<title.origin_x());
                 assert!(ctx.element_position_by_id_at_last_frame(size_window,"reset_settings").is_none());
+                for link in ["about_github", "about_issue"] {
+                    assert!(ctx.element_position_by_id_at_last_frame(size_window,link).is_some());
+                }
                 let platform=ctx.windows().platform_window(size_window).unwrap();
                 let native=platform.as_ctx();
                 native.request_frame_capture(Box::new(move |frame|tx.try_send(frame).unwrap()));

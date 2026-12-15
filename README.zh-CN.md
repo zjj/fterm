@@ -122,7 +122,7 @@ SSH 断线等运行错误会弹窗提示。拖选文字后使用复制快捷键�
 
 两个平台都可用 `Ctrl+B` 再按方向键切换 tmux 窗格，或再按 `%` / `"` 向右 / 向下分屏。
 
-从 **Settings → About** 或 macOS 菜单栏的 **fterm → About fterm** 可查看版本和许可证。更多交互与实现细节见 [SPEC.md](SPEC.md)。
+从 **Settings → About** 或 macOS 菜单栏的 **fterm → About fterm** 可查看版本和许可证，也可打开 GitHub 仓库或通过 **Report an issue** 提交问题。更多交互与实现细节见 [SPEC.md](SPEC.md)。
 
 ## 许可证
 

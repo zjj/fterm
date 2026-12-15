@@ -122,7 +122,7 @@ Drag to select text, double-click to select a word, or double-click and drag to 
 
 On both platforms, press `Ctrl+B` followed by an arrow key to switch tmux panes, or press `Ctrl+B` followed by `%` or `"` to split right or down, respectively.
 
-See **Settings → About**, or **fterm → About fterm** in the macOS menu bar, for the version and license. For more details on behavior and implementation, see the [specification (in Chinese)](SPEC.md).
+See **Settings → About**, or **fterm → About fterm** in the macOS menu bar, for the version, license, GitHub repository, and **Report an issue** link. For more details on behavior and implementation, see the [specification (in Chinese)](SPEC.md).
 
 ## License
 

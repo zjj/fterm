@@ -269,6 +269,14 @@ pub fn run() -> anyhow::Result<()> {
                 .await;
                 app.update(|ctx| click(ctx, window_id, "preferences"));
                 wait_for(|| app.update(|ctx| visible(ctx, window_id, "settings_done"))).await;
+                app.update(|ctx| click(ctx, window_id, "nav_about"));
+                wait_for(|| {
+                    app.update(|ctx| {
+                        visible(ctx, window_id, "about_github")
+                            && visible(ctx, window_id, "about_issue")
+                    })
+                })
+                .await;
                 app.update(|ctx| click(ctx, window_id, "nav_shortcuts"));
                 wait_for(|| app.update(|ctx| visible(ctx, window_id, "hint_shortcut"))).await;
                 app.update(|ctx| click(ctx, window_id, "hint_shortcut"));

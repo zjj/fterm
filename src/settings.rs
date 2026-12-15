@@ -617,6 +617,7 @@ pub enum Page {
 pub struct SettingsPanel {
     page: Page,
     navigation: [MouseStateHandle; 6],
+    about_links: [MouseStateHandle; crate::about::LINKS.len()],
     hint_shortcut: MouseStateHandle,
     default_hint_shortcut: MouseStateHandle,
     fonts: Vec<(String, MouseStateHandle)>,
@@ -1203,6 +1204,19 @@ impl Workspace {
                 for line in crate::about::DETAILS {
                     col.add_child(text(line, 13., c.muted));
                 }
+                let mut links = Flex::row().with_spacing(8.);
+                for (mouse, (id, label, url)) in
+                    self.settings.about_links.iter().zip(crate::about::LINKS)
+                {
+                    links.add_child(item(
+                        mouse,
+                        id,
+                        false,
+                        text(label, 13., c.accent),
+                        Action::OpenAboutLink(url),
+                    ));
+                }
+                col.add_child(links.finish());
             }
             Page::Shell => {
                 col.add_child(text("Startup shell", 17., c.fg));

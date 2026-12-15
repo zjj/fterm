@@ -113,6 +113,7 @@ enum Action {
     EditSetting(settings::Field),
     ToggleFonts,
     SettingsPage(settings::Page),
+    OpenAboutLink(&'static str),
     Add,
     Split(Direction),
     Focus(u64),
@@ -1827,6 +1828,11 @@ impl TypedActionView for Workspace {
             Action::Apply(ref prefs) => self.save_preferences(prefs.clone(), ctx),
             Action::ToggleFonts => self.toggle_fonts(),
             Action::SettingsPage(page) => self.select_settings_page(page),
+            Action::OpenAboutLink(url) => {
+                if !about::open_link(url) {
+                    self.panel.report_error(format!("Cannot open {url}"));
+                }
+            }
             Action::EditSetting(field) => {
                 self.marked.clear();
                 self.settings.edit = Some((field, String::new()));

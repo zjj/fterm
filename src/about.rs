@@ -10,6 +10,25 @@ pub const DETAILS: &[&str] = &[
     concat!("License: ", env!("CARGO_PKG_LICENSE")),
     "Works offline. No accounts, cloud services, or telemetry.",
 ];
+pub const LINKS: [(&str, &str, &str); 2] = [
+    (
+        "about_github",
+        "github.com/zjj/fterm",
+        "https://github.com/zjj/fterm",
+    ),
+    (
+        "about_issue",
+        "Report an issue",
+        "https://github.com/zjj/fterm/issues/new",
+    ),
+];
+
+pub fn open_link(url: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    return warpui::platform::mac::Window::open_url(url);
+    #[cfg(target_os = "linux")]
+    return warpui::windowing::winit::delegate::open_url_in_system(url);
+}
 
 #[cfg(target_os = "macos")]
 pub fn install_menu(builder: &mut warpui::platform::AppBuilder) {
@@ -50,17 +69,35 @@ fn show_panel() {
     use objc2_app_kit::{
         NSAboutPanelOptionApplicationIcon, NSAboutPanelOptionApplicationName,
         NSAboutPanelOptionApplicationVersion, NSAboutPanelOptionCredits, NSAboutPanelOptionVersion,
-        NSApplication, NSImage,
+        NSApplication, NSImage, NSLinkAttributeName,
     };
-    use objc2_foundation::{NSAttributedString, NSData, NSDictionary, NSString};
+    use objc2_foundation::{NSData, NSDictionary, NSMutableAttributedString, NSRange, NSString};
 
     let mtm = MainThreadMarker::new().expect("About menu runs on the AppKit main thread");
     let app = NSApplication::sharedApplication(mtm);
     let name = NSString::from_str(env!("CARGO_PKG_NAME"));
     let version = NSString::from_str(env!("CARGO_PKG_VERSION"));
     let build_number = NSString::from_str("");
-    let contents = NSString::from_str(&format!("{DESCRIPTION}\n{}", DETAILS.join("\n")));
-    let credits = NSAttributedString::initWithString(NSAttributedString::alloc(), &contents);
+    let mut contents = format!("{DESCRIPTION}\n{}", DETAILS.join("\n"));
+    let ranges = LINKS.map(|(_, label, url)| {
+        contents.push('\n');
+        let range = NSRange::new(
+            contents.encode_utf16().count(),
+            label.encode_utf16().count(),
+        );
+        contents.push_str(label);
+        (range, url)
+    });
+    let credits = NSMutableAttributedString::initWithString(
+        NSMutableAttributedString::alloc(),
+        &NSString::from_str(&contents),
+    );
+    for (range, url) in ranges {
+        // AppKit accepts an NSString URL for a link; the range spans its label in UTF-16.
+        unsafe {
+            credits.addAttribute_value_range(NSLinkAttributeName, &NSString::from_str(url), range);
+        }
+    }
     let data = NSData::with_bytes(ICON_BYTES);
     let icon = NSImage::initWithData(NSImage::alloc(), &data).expect("valid embedded app icon");
 
