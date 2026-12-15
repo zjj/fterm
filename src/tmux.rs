@@ -53,6 +53,18 @@ pub(super) fn window_name_arg(name: &str) -> String {
     arg
 }
 
+pub(super) fn new_window(after: Option<u64>, name: Option<&str>) -> String {
+    let mut command = match after {
+        Some(id) => format!("new-window -a -t @{id} -c '#{{pane_current_path}}'"),
+        None => "new-window".to_owned(),
+    };
+    if let Some(name) = name {
+        command.push_str(" -n ");
+        command.push_str(&window_name_arg(name));
+    }
+    command
+}
+
 fn session_record(record: &str) -> Result<(u64, String)> {
     let (id, name) = record
         .split_once(' ')
@@ -113,10 +125,10 @@ const PANES: &str = concat!(
     "#{automatic-rename}|#{window_name}\"",
 );
 const SCREEN: &str = concat!(
-    "#{cursor_x} #{cursor_y} #{alternate_on} #{cursor_flag} #{bracket_paste_flag} ",
-    "#{keypad_cursor_flag} #{keypad_flag} #{insert_flag} #{wrap_flag} ",
-    "#{mouse_standard_flag} #{mouse_button_flag} #{mouse_all_flag} ",
-    "#{mouse_sgr_flag} #{mouse_utf8_flag}",
+    "#{cursor_x}|#{cursor_y}|#{alternate_on}|#{cursor_flag}|#{bracket_paste_flag}|",
+    "#{keypad_cursor_flag}|#{keypad_flag}|#{insert_flag}|#{wrap_flag}|",
+    "#{mouse_standard_flag}|#{mouse_button_flag}|#{mouse_all_flag}|",
+    "#{mouse_sgr_flag}|#{mouse_utf8_flag}",
 );
 
 #[derive(Debug)]
@@ -130,7 +142,7 @@ pub(super) struct Pane {
 #[derive(Debug)]
 struct Screen {
     cursor: [usize; 2],
-    modes: [bool; 12],
+    modes: [Option<bool>; 12],
 }
 
 impl Screen {
@@ -138,23 +150,30 @@ impl Screen {
         let [line] = data else {
             bail!("Invalid tmux screen record")
         };
-        let fields: Vec<_> = std::str::from_utf8(line)?
-            .split_ascii_whitespace()
-            .collect();
+        // Older tmux versions expand unsupported mode formats to empty fields.
+        let fields: Vec<_> = std::str::from_utf8(line)?.split('|').collect();
         ensure!(fields.len() == 14, "Incomplete tmux screen record");
-        let mut modes = [false; 12];
+        let mut modes = [None; 12];
         for (mode, flag) in modes.iter_mut().zip(&fields[2..]) {
-            *mode = *flag == "1";
+            *mode = match *flag {
+                "" => None,
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => bail!("Invalid tmux screen mode: {flag}"),
+            };
         }
         Ok(Self {
-            cursor: [fields[0].parse()?, fields[1].parse()?],
+            cursor: [
+                fields[0].parse().context("Invalid tmux cursor column")?,
+                fields[1].parse().context("Invalid tmux cursor row")?,
+            ],
             modes,
         })
     }
 
     fn restore(&self, lines: Vec<Vec<u8>>) -> Result<Vec<u8>> {
         let mut screen = Vec::new();
-        if self.modes[0] {
+        if self.modes[0] == Some(true) {
             screen.extend_from_slice(b"\x1b[?1049h");
         }
         // Without -J, capture-pane returns one line per physical row, including blanks.
@@ -164,13 +183,14 @@ impl Screen {
         }
         let [x, y] = self.cursor;
         write!(screen, "\x1b[{};{}H", y + 1, x + 1)?;
-        for (enabled, mode) in self.modes[1..].iter().zip([
+        for (&enabled, mode) in self.modes[1..].iter().zip([
             "?25", "?2004", "?1", "", "4", "?7", "?1000", "?1002", "?1003", "?1006", "?1005",
         ]) {
+            let Some(enabled) = enabled else { continue };
             if mode.is_empty() {
-                screen.extend_from_slice(if *enabled { b"\x1b=" } else { b"\x1b>" });
+                screen.extend_from_slice(if enabled { b"\x1b=" } else { b"\x1b>" });
             } else {
-                write!(screen, "\x1b[{mode}{}", if *enabled { 'h' } else { 'l' })?;
+                write!(screen, "\x1b[{mode}{}", if enabled { 'h' } else { 'l' })?;
             }
         }
         Ok(screen)
@@ -292,7 +312,8 @@ impl Client {
         let shell = shell.map(str::to_owned);
         thread::spawn(move || {
             let result = (|| -> Result<()> {
-                let mut child = spawn(&socket, target, shell.as_deref(), remote.as_ref())?;
+                let mut stderr = tempfile::tempfile().context("Cannot record tmux stderr")?;
+                let mut child = spawn(&socket, target, shell.as_deref(), remote.as_ref(), &stderr)?;
                 let stdout = child.stdout.take().context("Missing tmux stdout")?;
                 let mut stdin = child.stdin.take().context("Missing tmux stdin")?;
                 let (credit, slots) = mpsc::sync_channel(128);
@@ -327,7 +348,24 @@ impl Client {
                     let _ = child.kill();
                 }
                 child.wait().context("Cannot reap tmux control client")?;
-                match result? {
+                let exit = result.map_err(|err| {
+                    use std::io::{Read, Seek};
+                    let mut bytes = Vec::new();
+                    match stderr
+                        .rewind()
+                        .and_then(|_| stderr.take(4096).read_to_end(&mut bytes))
+                    {
+                        Ok(0) => err,
+                        Ok(_) => err.context(format!(
+                            "tmux client stderr: {}",
+                            String::from_utf8_lossy(&bytes).trim()
+                        )),
+                        Err(read_err) => {
+                            err.context(format!("Cannot read tmux stderr: {read_err}"))
+                        }
+                    }
+                })?;
+                match exit {
                     Exit::Detached => (),
                     Exit::Closed(id) => {
                         if list_sessions(&socket, remote.as_ref())?
@@ -384,6 +422,7 @@ fn spawn(
     mut target: Target,
     shell: Option<&str>,
     remote: Option<&Transport>,
+    stderr: &std::fs::File,
 ) -> Result<Child> {
     if let Target::Open(name) | Target::Create(name) = &mut target {
         validate_name(name)?;
@@ -413,7 +452,13 @@ fn spawn(
                 command.arg(shell);
             }
         },
-        |mut command| command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn(),
+        |mut command| {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(stderr.try_clone()?)
+                .spawn()
+        },
     )
 }
 
@@ -673,7 +718,56 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn unnumbered_capture_preserves_rows_and_does_not_replay_the_prompt() {
+    fn connection_failure_reports_tmux_stderr() {
+        if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
+            eprintln!("Skipping real control-mode test: tmux not installed");
+            return;
+        }
+        let (_client, updates) =
+            Client::start(&"a".repeat(512), Target::Create("dev".into()), None);
+        let message = eventually(|| match updates.try_recv().ok()? {
+            Update::Disconnected(message) => Some(message),
+            _ => None,
+        });
+        assert!(message.contains("tmux client stderr:"), "{message}");
+        assert!(message.contains("too long"), "{message}");
+    }
+
+    #[test]
+    fn new_window_before_first_layout_targets_the_attached_session() {
+        if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
+            eprintln!("Skipping real control-mode test: tmux not installed");
+            return;
+        }
+        let socket = Socket::new();
+        socket.run(&["new-session", "-d", "-s", "other"]);
+        socket.run(&["new-session", "-d", "-s", "dev"]);
+        let (client, updates) = Client::start(&socket.0, Target::Restore("dev".into()), None);
+        client
+            .commands()
+            .send(new_window(None, Some("early window")))
+            .unwrap();
+        let windows = layout_when(&updates, |windows| windows.len() == 2);
+        assert_eq!(
+            windows
+                .iter()
+                .find(|window| window.active)
+                .unwrap()
+                .title
+                .text,
+            "early window"
+        );
+        assert_eq!(
+            socket
+                .run(&["list-windows", "-t", "=other", "-F", "#{window_id}"])
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn legacy_capture_preserves_rows_and_known_modes_without_replaying_the_prompt() {
         let (tx, rx) = mpsc::channel();
         for line in [
             "%begin 1",
@@ -683,7 +777,7 @@ mod tests {
             "%end 2",
             r"%output %0 \033]0;pi@host:~\007[pi@host ~]$ ",
             "%begin 3",
-            "13 2 0 1 0 0 0 0 1 0 0 0 0 0",
+            "13|2|0||1|0||0|1|0|0|0|1|",
             "%end 3",
             "%begin 4",
             "0 jobs",
@@ -715,6 +809,10 @@ mod tests {
         assert!(text.contains("\x1b[3;1H\x1b[0m[pi@host ~]$"));
         assert_eq!(text.matches("pi@host").count(), 1);
         assert!(text.contains("\x1b[3;14H"));
+        assert!(text.contains("\x1b[?2004h"));
+        assert!(text.contains("\x1b[?1006h"));
+        assert!(!text.contains("\x1b[?25"));
+        assert!(!text.contains("\x1b[?1005"));
         assert!(text.ends_with("pwd"));
     }
 

@@ -1082,24 +1082,16 @@ impl Workspace {
         };
         self.panel.reveal_workspace(workspace);
         if self.tmux.is_some() {
-            if let Some(tab) = self.current() {
-                let mut command =
-                    format!("new-window -a -t @{} -c '#{{pane_current_path}}'", tab.id);
-                if let Some(name) = name {
-                    command.push_str(" -n ");
-                    let grouped;
-                    let name = if let Some(group) = self.group_name(tab.group)
-                        && tmux::split_title(name).0.is_none()
-                    {
-                        grouped = format!("{group}{}{name}", tmux::GROUP_SEPARATOR);
-                        &grouped
-                    } else {
-                        name
-                    };
-                    command.push_str(&tmux::window_name_arg(name));
+            let tab = self.current();
+            let grouped;
+            let name = match (name, tab.and_then(|tab| self.group_name(tab.group))) {
+                (Some(name), Some(group)) if tmux::split_title(name).0.is_none() => {
+                    grouped = format!("{group}{}{name}", tmux::GROUP_SEPARATOR);
+                    Some(grouped.as_str())
                 }
-                self.tmux_command(command);
-            }
+                _ => name,
+            };
+            self.tmux_command(tmux::new_window(tab.map(|tab| tab.id), name));
             return;
         }
         let Some(pane) = self.start_pane(shell) else {
