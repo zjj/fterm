@@ -20,10 +20,8 @@
 //!   cargo test --release -p warpui \
 //!       pasteboard_type_for_image_mime_type_memory_behavior -- --nocapture --ignored
 //! and measure peak RSS with `/usr/bin/time -l`.
-use cocoa::base::nil;
-use cocoa::foundation::NSAutoreleasePool;
-
 use super::pasteboard_type_for_image_mime_type;
+use crate::platform::mac::AutoreleasePoolGuard;
 
 /// Number of outer pool cycles. Each cycle creates an `NSAutoreleasePool`,
 /// runs the inner loop, then drains. On master the retained NSStrings survive
@@ -46,16 +44,13 @@ const MIME_TYPES: &[&str] = &[
 #[test]
 #[ignore = "memory repro; run with --ignored --nocapture in release mode"]
 fn pasteboard_type_for_image_mime_type_memory_behavior() {
-    unsafe {
-        for _ in 0..OUTER {
-            let pool = NSAutoreleasePool::new(nil);
-            for _ in 0..INNER {
-                for mime in MIME_TYPES {
-                    let ns = pasteboard_type_for_image_mime_type(mime);
-                    assert!(ns.is_some(), "mime {mime} should be mapped");
-                }
+    for _ in 0..OUTER {
+        let _pool = AutoreleasePoolGuard::new();
+        for _ in 0..INNER {
+            for mime in MIME_TYPES {
+                let ns = pasteboard_type_for_image_mime_type(mime);
+                assert!(ns.is_some(), "mime {mime} should be mapped");
             }
-            pool.drain();
         }
     }
 }

@@ -1,6 +1,6 @@
 use std::ffi::CStr;
 
-use cocoa::base::id;
+use super::id;
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_foundation::NSUInteger;
 use pathfinder_geometry::vector::vec2f;

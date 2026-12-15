@@ -3,7 +3,7 @@ use std::ffi::CStr;
 use std::os::raw::c_void;
 use std::path::PathBuf;
 
-use cocoa::base::id;
+use super::id;
 use futures_util::future::LocalBoxFuture;
 use objc::runtime::{BOOL, NO, Object, Sel, YES};
 use objc2::rc::{Retained, autoreleasepool};

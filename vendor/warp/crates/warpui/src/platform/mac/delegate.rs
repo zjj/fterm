@@ -3,7 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use cocoa::base::{BOOL, NO, YES, id, nil};
+use super::id;
+use objc::runtime::{BOOL, NO, YES};
 use objc2::{MainThreadMarker, msg_send};
 use objc2_app_kit::{NSApplication, NSCursor, NSRequestUserAttentionType};
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
@@ -253,7 +254,7 @@ impl platform::Delegate for AppDelegate {
             let nsstring =
                 absolutePathForApplicationBundleWithIdentifier(make_nsstring(bundle_identifier));
 
-            if nsstring == nil {
+            if nsstring.is_null() {
                 return None;
             }
 
@@ -263,7 +264,7 @@ impl platform::Delegate for AppDelegate {
         let executable_path = unsafe {
             let nsstring = executableInApplicationBundleWithIdentifier(make_nsstring(bundle_path));
 
-            if nsstring == nil {
+            if nsstring.is_null() {
                 None
             } else {
                 nsstring_as_str(nsstring).map(Path::new).ok()

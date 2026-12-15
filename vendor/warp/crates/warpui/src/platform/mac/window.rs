@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use cocoa::base::id;
+use super::id;
 use instant::Instant;
 use num_traits::FromPrimitive;
 use objc::runtime::Object;

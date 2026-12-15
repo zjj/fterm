@@ -16,16 +16,14 @@
 //!    [`apply_changes_local_pool_memory_behavior`], which deliberately runs
 //!    WITHOUT any outer `NSAutoreleasePool` so the local-pool drain is the
 //!    only thing that can release the temporaries.
-use cocoa::appkit::NSMenuItem;
-use cocoa::base::nil;
-use cocoa::foundation::NSAutoreleasePool;
 use objc::runtime::Object;
-use objc::{msg_send, sel, sel_impl};
+use objc::{class, msg_send, sel, sel_impl};
 use warpui_core::actions::StandardAction;
 use warpui_core::keymap::Keystroke;
 use warpui_core::platform::menu::{MenuItem, MenuItemPropertyChanges};
 
 use super::{apply_changes, make_menu_item};
+use crate::platform::mac::AutoreleasePoolGuard;
 
 /// How many outer pool cycles for the retain → autorelease test.
 const MENU_ITEM_OUTER: usize = 40;
@@ -46,14 +44,13 @@ const APPLY_CHANGES_ITERS: usize = 200_000;
 fn make_menu_item_standard_action_memory_behavior() {
     unsafe {
         for _ in 0..MENU_ITEM_OUTER {
-            let pool = NSAutoreleasePool::new(nil);
+            let _pool = AutoreleasePoolGuard::new();
             for _ in 0..MENU_ITEM_INNER {
                 // `Quit` has a non-empty key equivalent ("q"); `Close Window`
                 // has an empty one. Mix the two so we cover both branches.
                 let _ = make_menu_item(MenuItem::Standard(StandardAction::Quit));
                 let _ = make_menu_item(MenuItem::Standard(StandardAction::Close));
             }
-            pool.drain();
         }
     }
 }
@@ -67,11 +64,9 @@ fn apply_changes_local_pool_memory_behavior() {
         // Hold a single menu item for the entire loop so that the only growth
         // we measure is the NSString temporaries inside `apply_changes`, not
         // the menu item objects themselves.
-        let outer_pool = NSAutoreleasePool::new(nil);
-        let item: *mut Object = msg_send![NSMenuItem::alloc(nil), init];
-        // Retain so we can freely drain the outer pool after constructing it.
-        let _: *mut Object = msg_send![item, retain];
-        outer_pool.drain();
+        let outer_pool = AutoreleasePoolGuard::new();
+        let item: *mut Object = msg_send![class!(NSMenuItem), new];
+        drop(outer_pool);
 
         for _ in 0..APPLY_CHANGES_ITERS {
             let changes = MenuItemPropertyChanges {

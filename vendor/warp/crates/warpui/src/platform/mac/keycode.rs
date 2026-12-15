@@ -1,9 +1,9 @@
 use std::slice;
 
-use cocoa::base::{BOOL, id};
-use cocoa::foundation::NSUInteger;
+use super::id;
+use objc::runtime::BOOL;
 use objc2::rc::Retained;
-use objc2_foundation::{NSArray, NSNumber, NSString};
+use objc2_foundation::{NSArray, NSNumber, NSString, NSUInteger};
 use warpui_core::keymap::Keystroke;
 use warpui_core::platform::keyboard::{KeyCode, NativeKeyCode, PhysicalKey};
 
@@ -27,7 +27,7 @@ impl Keycode {
             // in aarch machines but as i8 in intel machines so we need to call .into here.
             // But clippy isn't smart enough to know that so we silence it here for now.
             #[allow(clippy::useless_conversion)]
-            let key = keyCodeToChar(self.0 as u64, shift_key_pressed.into());
+            let key = keyCodeToChar(usize::from(self.0), shift_key_pressed.into());
 
             if key.is_null() {
                 return None;

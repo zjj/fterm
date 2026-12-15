@@ -222,4 +222,6 @@ make dmg        # 生成 target/fterm.dmg
 
 也可以直接运行 `cargo build --locked`。WarpUI 在 macOS 通过 `xcrun` 获取 SDK 和 Clang 头文件，不从 `PATH` 上的其他 Clang 安装搜索头文件；Linux 的构建和运行依赖见 [README.zh-CN.md](./README.zh-CN.md#从源码运行)。
 
+macOS 上 WarpUI 的 Core Text 回调使用 `block2`，不依赖旧版 `cocoa` 或 `block`。
+
 GUI 测试需要 macOS 图形会话或原生 Wayland 会话，会打开真实窗口和本地 shell。macOS 打包脚本从 [1024×1024 图标](./assets/fterm.png) 生成标准和 Retina 图标，输出临时目录中的签名包 `fterm.app`，不覆盖现有版本。

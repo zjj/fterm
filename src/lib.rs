@@ -16,10 +16,6 @@ mod tab_group;
 mod terminal;
 mod tmux;
 
-mod tab {
-    pub type SelectedTabColor = Option<warpui::color::ColorU>;
-}
-
 use alacritty_terminal::{event::Event, tty};
 use panes::{Direction, PaneNode};
 use pathfinder_geometry::{

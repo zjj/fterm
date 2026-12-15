@@ -72,9 +72,8 @@ warpui = { workspace = true, features = ["test-util"] }
 warpui_core = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-block.workspace = true
+block2.workspace = true
 chrono.workspace = true
-cocoa.workspace = true
 core-foundation.workspace = true
 core-graphics = "0.25.0"
 core-text = "21.0.0"

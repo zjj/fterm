@@ -2,7 +2,9 @@ use pathfinder_geometry::rect::RectF;
 use pathfinder_geometry::vector::Vector2F;
 
 use super::util::{scroll_clipped_scrollable_handle_with_delta, scroll_delta_for_axis};
-use super::{NewScrollableElement, ScrollableAxis};
+use super::NewScrollableElement;
+#[cfg(debug_assertions)]
+use super::ScrollableAxis;
 use crate::elements::new_scrollable::util::child_constraint_for_axis;
 use crate::elements::{
     Axis, ClippedScrollStateHandle, F32Ext, ScrollData, ScrollStateHandle, ScrollTarget,
@@ -39,11 +41,11 @@ pub enum SingleAxisConfig {
 
 impl SingleAxisConfig {
     /// At run-time, validate if the passed-in axis config is valid.
-    pub(super) fn validate(&self, axis: Axis) {
+    pub(super) fn validate(&self, _axis: Axis) {
         #[cfg(debug_assertions)]
         {
             if let SingleAxisConfig::Manual { child, .. } = self {
-                if matches!(axis, Axis::Horizontal)
+                if matches!(_axis, Axis::Horizontal)
                     && matches!(child.axis(), ScrollableAxis::Vertical)
                 {
                     panic!(
@@ -51,7 +53,7 @@ impl SingleAxisConfig {
                     );
                 }
 
-                if matches!(axis, Axis::Vertical)
+                if matches!(_axis, Axis::Vertical)
                     && matches!(child.axis(), ScrollableAxis::Horizontal)
                 {
                     panic!(

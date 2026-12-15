@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use chrono::DateTime;
-use cocoa::base::id;
+use super::id;
 use objc2_foundation::NSUInteger;
 use warpui_core::notification::{
     NotificationResponse, NotificationSendError, RequestPermissionsOutcome,

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
 
-use cocoa::base::{id, nil};
+use super::id;
 use lazy_static::lazy_static;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::Sel;
@@ -312,7 +312,7 @@ unsafe fn apply_changes(changes: MenuItemPropertyChanges, item: id) {
         if let Some(submenu) = changes.submenu {
             let nsmenu = match submenu {
                 Some(menu_items) => make_submenu(menu_items),
-                None => nil,
+                None => std::ptr::null_mut(),
             };
             set_menu_item_submenu(item, nsmenu);
         }

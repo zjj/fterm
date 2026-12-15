@@ -17,16 +17,17 @@ mod window;
 
 pub use app::{App, AppExt};
 use clipboard::*;
-use cocoa::base::{id, nil};
-use cocoa::foundation::NSAutoreleasePool;
 pub use delegate::{AppDelegate, IntegrationTestDelegate};
 pub use fonts::FontDB;
 use geometry::*;
-use objc::{msg_send, sel, sel_impl};
+use objc::{class, msg_send, sel, sel_impl};
 use objc2::rc::Retained;
 use objc2_foundation::NSString;
 pub use rendering::is_low_power_gpu_available;
 pub use window::{Window, WindowExt};
+
+#[allow(non_camel_case_types)]
+type id = *mut objc::runtime::Object;
 
 /// Create an autoreleased NSString from a string reference.
 pub fn make_nsstring<S>(s: S) -> id
@@ -61,7 +62,7 @@ impl AutoreleasePoolGuard {
         // SAFETY: `NSAutoreleasePool::new` is infallible and produces a pool
         // that is valid for the current thread until the guard drains it on
         // `Drop`.
-        Self(unsafe { NSAutoreleasePool::new(nil) })
+        Self(unsafe { msg_send![class!(NSAutoreleasePool), new] })
     }
 }
 

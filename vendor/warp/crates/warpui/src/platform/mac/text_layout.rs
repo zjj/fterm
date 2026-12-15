@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::slice;
 
-use block::{Block, ConcreteBlock};
+use block2::{Block, RcBlock};
 use core_foundation::array::CFArray;
 use core_foundation::attributed_string::{CFMutableAttributedString, CFMutableAttributedStringRef};
 use core_foundation::base::{CFRange, CFType, CFTypeID, TCFType};
@@ -171,11 +171,11 @@ unsafe extern "C" {
     /// Enumerates caret offsets for characters in a line.
     /// See [CTLineEnumerateCaretOffsets](https://developer.apple.com/documentation/coretext/1508685-ctlineenumeratecaretoffsets?language=objc).
     #[allow(improper_ctypes)]
-    // Rust doesn't consider &Block a valid FFI type, but it is the correct thing
-    // as long as the block crate invariants are upheld.
+    // Core Text uses C bool, not Objective-C BOOL. block2 takes the byte ABI
+    // for the flag; the stop pointer is never dereferenced.
     fn CTLineEnumerateCaretOffsets(
         line: CTLineRef,
-        block: &Block<(f64, CFIndex, bool, *mut bool), ()>,
+        block: &Block<dyn Fn(f64, CFIndex, u8, *mut u8)>,
     );
 
     fn CTLineGetTrailingWhitespaceWidth(line: CTLineRef) -> f64;
@@ -937,18 +937,15 @@ fn caret_positions_for_line(
     // each caret.
     let block = {
         let positions = positions.clone();
-        ConcreteBlock::new(move |offset, char_index: isize, leading_edge, _stop| {
+        RcBlock::new(move |offset, char_index: CFIndex, leading_edge: u8, _stop: *mut u8| {
             positions.borrow_mut().push(CaretEdge {
                 utf16_index: char_index.try_into().expect("Negative UTF-16 offset"),
-                leading_edge,
+                leading_edge: leading_edge != 0,
                 pixel_offset: offset,
             });
         })
     };
 
-    // We have to use RcBlock to avoid a double-free, but that takes ownership
-    // of utf16_offset_to_char_idx
-    let block = block.copy();
     unsafe {
         CTLineEnumerateCaretOffsets(line.as_concrete_TypeRef(), &block);
     }

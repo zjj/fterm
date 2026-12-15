@@ -3,7 +3,7 @@ use std::os::raw::c_uchar;
 use std::slice;
 
 use anyhow::Result;
-use cocoa::base::id;
+use super::id;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeString};
 use objc2_foundation::{NSArray, NSData, NSString, ns_string};
