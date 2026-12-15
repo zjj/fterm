@@ -1287,13 +1287,23 @@ impl Workspace {
         Container::new(row.finish()).with_padding_top(32.).finish()
     }
 
+    pub(super) fn workspace_title_action(&self, id: WorkspaceId) -> Action {
+        let folder = self.panel.folder(id);
+        if self.workspace_id() == Some(id)
+            && (folder.workspace.ssh.is_none() || folder.connection.is_some())
+            && !self.restore_pending(id)
+        {
+            Action::ToggleWorkspace(id)
+        } else {
+            Action::SelectWorkspace(id)
+        }
+    }
+
     fn folder_header(&self, folder: &Folder, collapsed: bool) -> Box<dyn Element> {
         let colors = self.colors;
         let id = folder.workspace.id;
         let active = self.workspace_id() == Some(id);
-        let toggle = active
-            && (folder.workspace.ssh.is_none() || folder.connection.is_some())
-            && !self.restore_pending(id);
+        let action = self.workspace_title_action(id);
         let (title, connected) = if folder.workspace.ssh.is_some() {
             let (state, connected) = match &folder.connection {
                 Some(c) if c.transport.is_some() => ("● SSH", true),
@@ -1333,14 +1343,9 @@ impl Workspace {
                 ))
                 .finish()
         })
-        .on_click(move |ctx, _, _| {
-            ctx.dispatch_typed_action(if toggle {
-                Action::ToggleWorkspace(id)
-            } else {
-                Action::SelectWorkspace(id)
-            })
-        })
+        .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
         .finish();
+        let title = crate::hints::anchor(self, title, crate::hints::Target::Workspace(id));
         let add = Hoverable::new(folder.add.clone(), move |state| {
             Container::new(icon(colors, "plus.svg", 14.))
                 .with_uniform_padding(5.)
@@ -1722,6 +1727,7 @@ impl Workspace {
         let details = if let Some(tab) = tab
             && self.panel.hover_details
             && self.panel.menu.is_none()
+            && self.hints.is_none()
         {
             let pane = tab.focused();
             let mut col = Flex::column().with_main_axis_size(MainAxisSize::Min);
@@ -1852,6 +1858,7 @@ impl Workspace {
         })
         .with_propagate_drag()
         .finish();
+        let row = crate::hints::anchor(self, row, crate::hints::Target::Row(source, target));
         if !foreground {
             return if let Some(tab) = tab {
                 let key = if source.connection == 0 {
@@ -2727,7 +2734,7 @@ impl Workspace {
                     let content =
                         layout::compact_content(icon(colors, "tmux.svg", 16.), label, None);
                     let session = *session;
-                    Hoverable::new(mouse.clone(), move |state| {
+                    let row = Hoverable::new(mouse.clone(), move |state| {
                         layout::pane_row(
                             content,
                             Padding::uniform(8.),
@@ -2745,7 +2752,8 @@ impl Workspace {
                     .on_right_click(move |ctx, _, pos| {
                         ctx.dispatch_typed_action(Action::Menu(Menu::Session(id, session, pos)))
                     })
-                    .finish()
+                    .finish();
+                    crate::hints::anchor(self, row, crate::hints::Target::TmuxSession(id, session))
                 };
                 let key = format!("{}_session_{session}", id.socket());
                 let mut session_row =

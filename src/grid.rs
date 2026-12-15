@@ -124,25 +124,30 @@ fn split_images_match_physical_pixels_without_resampling() {
     }
 }
 
-// Empty workspaces still need shortcuts and text input for creation dialogs.
-pub(super) struct EmptyWorkspace(pub Box<dyn Element>);
+pub(super) struct WorkspaceInput {
+    pub child: Box<dyn Element>,
+    pub empty: bool,
+    pub hinting: bool,
+    pub hint_targets: crate::hints::Visible,
+}
 
-impl Element for EmptyWorkspace {
+impl Element for WorkspaceInput {
     fn layout(
         &mut self,
         constraint: SizeConstraint,
         ctx: &mut LayoutContext,
         app: &AppContext,
     ) -> Vector2F {
-        self.0.layout(constraint, ctx, app)
+        self.child.layout(constraint, ctx, app)
     }
 
     fn after_layout(&mut self, ctx: &mut AfterLayoutContext, app: &AppContext) {
-        self.0.after_layout(ctx, app);
+        self.child.after_layout(ctx, app);
     }
 
     fn paint(&mut self, origin: Vector2F, ctx: &mut PaintContext, app: &AppContext) {
-        self.0.paint(origin, ctx, app);
+        self.hint_targets.borrow_mut().clear();
+        self.child.paint(origin, ctx, app);
     }
 
     fn dispatch_event(
@@ -151,15 +156,29 @@ impl Element for EmptyWorkspace {
         ctx: &mut EventContext,
         app: &AppContext,
     ) -> bool {
-        self.0.dispatch_event(event, ctx, app) || dispatch_keyboard(event.raw_event(), ctx, None)
+        let raw = event.raw_event();
+        if self.hinting {
+            if dispatch_keyboard(raw, ctx, None, true) {
+                return true;
+            }
+            if raw.mouse_down_position().is_some() || matches!(raw, Event::ScrollWheel { .. }) {
+                ctx.dispatch_typed_action(Action::CancelHints);
+            }
+        }
+        self.child.dispatch_event(event, ctx, app)
+            || (self.empty && dispatch_keyboard(raw, ctx, None, false))
     }
 
     fn size(&self) -> Option<Vector2F> {
-        self.0.size()
+        self.child.size()
     }
 
     fn origin(&self) -> Option<Point> {
-        self.0.origin()
+        self.child.origin()
+    }
+
+    fn as_selectable_element(&self) -> Option<&dyn SelectableElement> {
+        self.child.as_selectable_element()
     }
 }
 
@@ -480,6 +499,7 @@ impl Element for Grid {
                 event.raw_event(),
                 ctx,
                 self.terminal_input.then_some(self.session.as_ref()),
+                false,
             )
         {
             return true;
@@ -488,7 +508,12 @@ impl Element for Grid {
     }
 }
 
-fn dispatch_keyboard(event: &Event, ctx: &mut EventContext, session: Option<&Session>) -> bool {
+fn dispatch_keyboard(
+    event: &Event,
+    ctx: &mut EventContext,
+    session: Option<&Session>,
+    hinting: bool,
+) -> bool {
     let action = match event {
         Event::KeyDown {
             keystroke,
@@ -509,6 +534,18 @@ fn dispatch_keyboard(event: &Event, ctx: &mut EventContext, session: Option<&Ses
             #[cfg(target_os = "macos")]
             let shortcut_key = keystroke.clone();
             let shortcut = is_app_shortcut(&shortcut_key);
+            if hinting {
+                ctx.dispatch_typed_action(Action::Key(
+                    if shortcut {
+                        shortcut_key
+                    } else {
+                        keystroke.clone()
+                    },
+                    None,
+                ));
+                // A handled KeyDown also suppresses the platform's TypedCharacters fallback.
+                return true;
+            }
             let mode = if let Some(session) = session
                 && !shortcut
                 && !keystroke.cmd
@@ -531,6 +568,14 @@ fn dispatch_keyboard(event: &Event, ctx: &mut EventContext, session: Option<&Ses
             } else {
                 Action::Key(keystroke.clone(), sequence)
             }
+        }
+        Event::KeyDown { .. }
+        | Event::TypedCharacters { .. }
+        | Event::SetMarkedText { .. }
+        | Event::ClearMarkedText
+            if hinting =>
+        {
+            return true;
         }
         Event::TypedCharacters { chars } => Action::Text(chars.clone()),
         Event::SetMarkedText {

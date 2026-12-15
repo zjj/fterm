@@ -102,6 +102,7 @@ By default, the app is packaged with ad hoc signing. To distribute it publicly o
 | Split right / down | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+Alt+D` |
 | Close the active pane | `⌘W` | `Ctrl+Shift+W` |
 | Search the active pane | `⌘F` | `Ctrl+Shift+F` |
+| Show keyboard hints for workspaces, tabs, groups, tmux sessions, and split panes | `⌘⇧J` | `Ctrl+Shift+J` |
 | Open Settings | `⌘,` | `Ctrl+Shift+,` |
 | Copy / paste | `⌘C` / `⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 

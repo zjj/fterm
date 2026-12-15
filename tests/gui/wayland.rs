@@ -278,12 +278,48 @@ pub fn run() -> anyhow::Result<()> {
                     wait_for(|| app.update(|ctx| visible(ctx, window_id, "local_clock") == shown && visible(ctx, window_id, "preferences") == shown)).await;
                 }
                 app.update(|ctx| {
+                    assert!(ctx.simulate_window_event(
+                        key("ctrl-shift-T", Some("t")),
+                        window_id,
+                        ctx.presenter(window_id).unwrap(),
+                    ));
+                });
+                wait_for(|| app.update(|ctx| visible(ctx, window_id, "tab_2"))).await;
+                let capture_hints = |ctx: &mut warpui::AppContext| {
+                    capture(ctx, window_id);
+                    ctx.invalidate_all_views();
+                };
+                app.update(|ctx| {
+                    assert!(ctx.simulate_window_event(
+                        key("ctrl-shift-J", Some("j")),
+                        window_id,
+                        ctx.presenter(window_id).unwrap(),
+                    ));
+                    capture_hints(ctx);
+                });
+                let has_badges = |mut frame: CapturedFrame| {
+                    frame.ensure_rgba();
+                    frame.data.chunks_exact(4).any(|p| {
+                        p[0] > 245 && (205..=225).contains(&p[1]) && (95..=115).contains(&p[2])
+                    })
+                };
+                wait_for(|| rx.try_recv().is_ok_and(has_badges)).await;
+                app.update(|ctx| {
+                    for event in [
+                        Event::TypedCharacters { chars: "discarded".into() },
+                        key("b", Some("b")),
+                    ] {
+                        assert!(ctx.simulate_window_event(event, window_id, ctx.presenter(window_id).unwrap()));
+                    }
+                    capture_hints(ctx);
+                });
+                wait_for(|| rx.try_recv().is_ok_and(|frame| !has_badges(frame))).await;
+                app.update(|ctx| {
                     for event in [
                         Event::TypedCharacters {
                             chars: "wayland-input".into(),
                         },
                         key("enter", None),
-                        key("ctrl-shift-T", Some("t")),
                     ] {
                         assert!(ctx.simulate_window_event(
                             event,
@@ -302,6 +338,7 @@ pub fn run() -> anyhow::Result<()> {
                 })
                 .await;
                 assert_eq!(std::fs::read_to_string(input).unwrap(), "wayland-input");
+                app.update(|ctx| click(ctx, window_id, "tab_2"));
                 app.update(|ctx| right_click(ctx, window_id, "tab_2", false));
                 let move_up = "tab_menu_Move Terminal Up";
                 wait_for(|| app.update(|ctx| visible(ctx, window_id, move_up))).await;
@@ -379,7 +416,20 @@ pub fn run() -> anyhow::Result<()> {
                 });
                 let region = "workspace_region_fterm-ws-000000000000002a";
                 wait_for(|| app.update(|ctx| visible(ctx, remote, region))).await;
-                app.update(|ctx| click(ctx, remote, "workspace_fterm-ws-000000000000002a"));
+                app.update(|ctx| {
+                    assert!(!visible(ctx, remote, "pane_1"));
+                    assert!(ctx.simulate_window_event(
+                        key("ctrl-shift-J", Some("j")), remote, ctx.presenter(remote).unwrap(),
+                    ));
+                    capture(ctx, remote);
+                    ctx.invalidate_all_views();
+                });
+                wait_for(|| rx.try_recv().is_ok_and(has_badges)).await;
+                app.update(|ctx| {
+                    assert!(ctx.simulate_window_event(
+                        key("a", Some("a")), remote, ctx.presenter(remote).unwrap(),
+                    ));
+                });
                 wait_for(|| app.update(|ctx| visible(ctx, remote, "error_ok"))).await;
                 app.update(|ctx| {
                     ctx.simulate_window_event(key("ctrl-shift-C", Some("c")), remote, ctx.presenter(remote).unwrap());
@@ -513,8 +563,29 @@ pub fn run() -> anyhow::Result<()> {
                     let alpha = format!("{}_session_0", server.0);
                     let beta = format!("{}_session_1", server.0);
                     let toggle = format!("toggle_{alpha}");
-                    wait_for(|| app.update(|ctx| visible(ctx, tree, &alpha))).await;
-                    app.update(|ctx| click(ctx, tree, &alpha));
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, &alpha) && visible(ctx, tree, &beta))).await;
+                    let alpha_hint = app.update(|ctx| {
+                        assert!(!visible(ctx, tree, &toggle));
+                        let bounds = |name: &str| ctx.element_position_by_id_at_last_frame(tree, name);
+                        let alpha_y = bounds(&alpha).unwrap().origin_y();
+                        let header = format!("workspace_{}", server.0);
+                        let index = [header.as_str(), "tab_1", beta.as_str()].into_iter().filter(|name| {
+                            bounds(name).is_some_and(|row| row.origin_y() < alpha_y)
+                        }).count();
+                        let alpha_hint = ["a", "b", "c", "d"][index];
+                        assert!(ctx.simulate_window_event(
+                            key("ctrl-shift-J", Some("j")), tree, ctx.presenter(tree).unwrap(),
+                        ));
+                        capture(ctx, tree);
+                        ctx.invalidate_all_views();
+                        alpha_hint
+                    });
+                    wait_for(|| rx.try_recv().is_ok_and(has_badges)).await;
+                    app.update(|ctx| {
+                        assert!(ctx.simulate_window_event(
+                            key(alpha_hint, Some(alpha_hint)), tree, ctx.presenter(tree).unwrap(),
+                        ));
+                    });
                     wait_for(|| app.update(|ctx| visible(ctx, tree, &toggle))).await;
                     app.update(|ctx| click(ctx, tree, &beta));
                     let editor = "parked_1_tab_0";

@@ -1,5 +1,6 @@
 mod about;
 mod grid;
+mod hints;
 mod native;
 mod panes;
 mod settings;
@@ -140,6 +141,7 @@ enum Action {
     Reset(u64),
     Move(u64, Target),
     Search,
+    CancelHints,
     Key(Keystroke, Option<String>),
     Text(String),
     Marked(String, usize),
@@ -278,6 +280,8 @@ struct Workspace {
     workspaces: HashMap<WorkspaceId, LocalRuntime>,
     tmux_prefix: bool,
     find: Option<terminal::Find>,
+    hints: Option<hints::Mode>,
+    hint_targets: hints::Visible,
     prefs: Preferences,
     settings: SettingsPanel,
     colors: Colors,
@@ -426,6 +430,8 @@ fn open_window(
             parked: HashMap::new(),
             workspaces: HashMap::new(),
             find: None,
+            hints: None,
+            hint_targets: Default::default(),
             colors: prefs.theme.colors(),
             prefs,
             settings: SettingsPanel::default(),
@@ -1307,8 +1313,34 @@ impl Workspace {
             find.search(&session, advance, forward);
         }
     }
+    fn can_hint(&self) -> bool {
+        self.panel.menu.is_none()
+            && self.panel.current_error().is_none()
+            && self.panel.edit.is_none()
+            && self.find.is_none()
+            && self.marked.is_empty()
+    }
+
     fn key(&mut self, k: &Keystroke, sequence: Option<&String>, ctx: &mut ViewContext<Self>) {
         let tmux_prefix = std::mem::take(&mut self.tmux_prefix);
+        if hints::is_shortcut(k) {
+            if self.hints.take().is_none() && self.can_hint() {
+                self.hints = hints::Mode::new(&self.hint_targets.borrow());
+            }
+            return;
+        }
+        if let Some(mode) = &mut self.hints {
+            if k.key == "escape" {
+                self.hints = None;
+            } else {
+                let target = mode.key(k, &self.hint_targets.borrow());
+                if let Some(target) = target {
+                    self.hints = None;
+                    self.handle_action(&target.action(self), ctx);
+                }
+            }
+            return;
+        }
         let shortcut = is_app_shortcut(k);
         let key = k.key.to_ascii_lowercase();
         if shortcut && key == "c" {
@@ -1621,17 +1653,22 @@ impl View for Workspace {
             })
             .finish();
         let content = self.with_menu(content);
-        if self.current().is_none() {
-            grid::EmptyWorkspace(content).finish()
-        } else {
-            content
+        grid::WorkspaceInput {
+            child: content,
+            empty: self.current().is_none(),
+            hinting: self.hints.is_some() && self.can_hint(),
+            hint_targets: self.hint_targets.clone(),
         }
+        .finish()
     }
 }
 
 impl TypedActionView for Workspace {
     type Action = Action;
     fn handle_action(&mut self, action: &Action, ctx: &mut ViewContext<Self>) {
+        if self.hints.is_some() && !self.can_hint() {
+            self.hints = None;
+        }
         if let Some(message) = self.panel.current_error() {
             match action {
                 Action::Key(key, _)
@@ -1774,6 +1811,7 @@ impl TypedActionView for Workspace {
                 self.settings.edit = Some((field, String::new()));
                 self.settings.error = None;
             }
+            Action::CancelHints => self.hints = None,
             Action::Key(ref key, ref sequence) => self.key(key, sequence.as_ref(), ctx),
             Action::Marked(ref text, _) if matches!(self.panel.menu, Some(Menu::Settings)) => {
                 if self.settings.edit.is_some() {
@@ -1989,6 +2027,9 @@ fn copy_text(ctx: &mut ViewContext<Workspace>, text: &str) {
 }
 
 fn is_app_shortcut(key: &Keystroke) -> bool {
+    if hints::is_shortcut(key) {
+        return true;
+    }
     #[cfg(target_os = "macos")]
     {
         key.cmd

@@ -162,7 +162,7 @@ impl PaneNode {
                 .with_cursor(Cursor::IBeam)
                 .with_propagate_drag()
                 .finish();
-                if workspace.tmux.is_some() || tab.panes.len() == 1 {
+                let pane = if workspace.tmux.is_some() || tab.panes.len() == 1 {
                     grid
                 } else {
                     let border = if focused {
@@ -174,6 +174,15 @@ impl PaneNode {
                         .with_uniform_padding(5.)
                         .with_border(Border::all(1.).with_border_fill(border))
                         .finish()
+                };
+                if tab.panes.len() > 1 {
+                    crate::hints::anchor(
+                        workspace,
+                        pane,
+                        crate::hints::Target::Pane(workspace.source, tab.id, *id),
+                    )
+                } else {
+                    pane
                 }
             }
             Self::Branch(branch) => {
