@@ -546,6 +546,25 @@ enum Exit {
     Detached,
 }
 
+#[derive(Default)]
+struct PaneOutput {
+    escape: bool,
+}
+
+impl PaneOutput {
+    fn publish(&mut self, updates: &async_channel::Sender<Update>, id: u64, mut bytes: Vec<u8>) {
+        for byte in &mut bytes {
+            if self.escape && *byte == b'k' {
+                // tmux owns window names. Map the legacy Screen title to an ignored APC string,
+                // so Alacritty consumes the payload through ST instead of printing it.
+                *byte = b'_';
+            }
+            self.escape = *byte == b'\x1b';
+        }
+        publish(updates, Update::Output(id, bytes));
+    }
+}
+
 fn drive(
     rx: mpsc::Receiver<Incoming>,
     credit: mpsc::SyncSender<()>,
@@ -556,7 +575,7 @@ fn drive(
     let mut pending = VecDeque::from([Request::Attach]);
     let mut queued = VecDeque::new();
     let mut frame: Option<(Vec<u8>, Vec<Vec<u8>>)> = None;
-    let mut live = HashSet::new();
+    let mut live = HashMap::<u64, PaneOutput>::new();
     let mut known = HashSet::new();
     let mut capturing = HashSet::new();
     let mut attached = false;
@@ -611,10 +630,10 @@ fn drive(
                                             "Cannot restore tmux pane %{id}: {reason}"
                                         )),
                                     );
+                                    let output = live.entry(id).or_default();
                                     if let Request::PendingEscape(_, snapshot) = request {
-                                        publish(updates, Update::Output(id, snapshot));
+                                        output.publish(updates, id, snapshot);
                                     }
-                                    live.insert(id);
                                 }
                             }
                             request => {
@@ -637,9 +656,9 @@ fn drive(
                                     .iter()
                                     .flat_map(|w| w.panes.iter().map(|p| p.id))
                                     .collect();
-                                live.retain(|pane| known.contains(pane));
+                                live.retain(|pane, _| known.contains(pane));
                                 for pane in windows.iter().flat_map(|w| &w.panes) {
-                                    if !live.contains(&pane.id) && capturing.insert(pane.id) {
+                                    if !live.contains_key(&pane.id) && capturing.insert(pane.id) {
                                         queued.push_back((
                                             format!(
                                                 "display-message -p -t %{0} \"{SCREEN}\" ; capture-pane -p -e -C -t %{0} ; capture-pane -p -P -C -t %{0}",
@@ -675,8 +694,7 @@ fn drive(
                                             )),
                                         ),
                                     }
-                                    publish(updates, Update::Output(id, snapshot));
-                                    live.insert(id);
+                                    live.entry(id).or_default().publish(updates, id, snapshot);
                                 }
                             }
                             Request::Guard => pending.push_front(Request::Layout),
@@ -701,8 +719,8 @@ fn drive(
                         )
                         .context("Malformed tmux output")?;
                     let id = prefixed(std::str::from_utf8(id)?, '%')?;
-                    if live.contains(&id) {
-                        publish(updates, Update::Output(id, unescape(&bytes[1..])?));
+                    if let Some(output) = live.get_mut(&id) {
+                        output.publish(updates, id, unescape(&bytes[1..])?);
                     }
                 } else if let Some(record) = line
                     .strip_prefix(b"%session-changed ")
@@ -809,6 +827,16 @@ mod tests {
 
     #[test]
     fn reconnect_mid_title_sequence_does_not_print_the_title_as_prompt_text() {
+        reconnect_mid_title_sequence(r"\033]0;", r"user@short:~\007", Some("user@short:~"));
+    }
+
+    #[test]
+    fn reconnect_mid_screen_title_does_not_print_the_title_as_prompt_text() {
+        reconnect_mid_title_sequence(r"\033k", r"user@short:~\033\\", None);
+        reconnect_mid_title_sequence(r"\033", r"kuser@short:~\033\\", None);
+    }
+
+    fn reconnect_mid_title_sequence(start: &str, rest: &str, expected_title: Option<&str>) {
         use alacritty_terminal::vte::ansi::{Handler, Processor};
 
         #[derive(Default)]
@@ -831,16 +859,12 @@ mod tests {
             return;
         }
         let socket = Socket::new();
-        socket.run(&[
-            "new-session",
-            "-d",
-            "-s",
-            "dev",
-            r"stty -echo; printf '\033]0;'; read answer; printf 'user@short:~\007[user@host ~]$ '; exec sleep 120",
-        ]);
-        eventually(|| {
-            (socket.run(&["capture-pane", "-pPC", "-t", "%0"]) == "\\033]0;\n").then_some(())
-        });
+        let shell = format!(
+            "stty -echo; printf '{start}'; read answer; printf '{rest}[user@host ~]$ '; exec sleep 120"
+        );
+        socket.run(&["new-session", "-d", "-s", "dev", &shell]);
+        let pending = format!("{start}\n");
+        eventually(|| (socket.run(&["capture-pane", "-pPC", "-t", "%0"]) == pending).then_some(()));
         let (client, updates) = Client::start(&socket.0, Target::Restore("dev".into()), None);
         let first = until(&updates, |update| match update {
             Update::Output(0, data) => Some(data),
@@ -858,7 +882,7 @@ mod tests {
             _ => None,
         });
         assert_eq!(display.text, "[user@host ~]$ ");
-        assert_eq!(display.title.as_deref(), Some("user@short:~"));
+        assert_eq!(display.title.as_deref(), expected_title);
     }
 
     #[test]
