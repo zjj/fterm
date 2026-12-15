@@ -901,6 +901,7 @@ impl Workspace {
         };
         let mouse = &self.panel.menu_items;
         if self.panel.naming() {
+            col = col.with_spacing(6.);
             let tmux = matches!(menu, Menu::NewTmux(_));
             let rename = matches!(menu, Menu::RenameWorkspace(_));
             if matches!(menu, Menu::NewWorkspace) {
@@ -955,15 +956,29 @@ impl Workspace {
                 } else {
                     format!("{value} ")
                 };
-                let field = Container::new(
-                    Text::new_inline(text, self.ui, 13.)
-                        .with_color(self.colors.fg)
-                        .with_clip(ClipConfig::start())
-                        .finish(),
-                )
-                .with_uniform_padding(6.)
-                .with_background_color(self.colors.overlay(if active { 30 } else { 15 }))
-                .finish();
+                let input = Text::new_inline(text, self.ui, 13.)
+                    .with_color(self.colors.fg)
+                    .with_clip(ClipConfig::start())
+                    .finish();
+                let input = if active {
+                    SavePosition::new(input, "active_name_input")
+                        .for_single_frame()
+                        .finish()
+                } else {
+                    input
+                };
+                let border = if active {
+                    self.colors.accent
+                } else {
+                    self.colors.overlay(40)
+                };
+                let field = Container::new(Align::new(input).left().finish())
+                    .with_horizontal_padding(9.)
+                    .with_vertical_padding(7.)
+                    .with_background_color(self.colors.bg)
+                    .with_border(Border::all(1.).with_border_fill(Fill::Solid(border)))
+                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+                    .finish();
                 col.add_child(
                     Hoverable::new(mouse[4 + i].clone(), move |_| field)
                         .on_click(move |ctx, _, _| {
@@ -972,33 +987,33 @@ impl Workspace {
                         .finish(),
                 );
             }
-            col.add_child(item(
-                &mouse[0],
-                if rename {
-                    "Rename    ↩"
-                } else {
-                    "Create    ↩"
-                }
-                .into(),
+            if let Some(error) = &self.panel.session_error {
+                col.add_child(
+                    Text::new(error.clone(), self.ui, 12.)
+                        .with_color(ColorU::from_u32(self.colors.ansi[0][1]))
+                        .finish(),
+                );
+            }
+            let submit = if rename {
+                "workspace_rename_submit"
+            } else if tmux {
+                "tmux_create"
+            } else {
+                "named_tab_create"
+            };
+            let cancel = if tmux {
+                "tmux_cancel"
+            } else {
+                "named_tab_cancel"
+            };
+            let actions = self.dialog_actions(
+                ("Cancel  Esc", cancel),
+                (if rename { "Rename  ↩" } else { "Create  ↩" }, submit),
                 Action::SubmitName,
-                if rename {
-                    "workspace_rename_submit"
-                } else if tmux {
-                    "tmux_create"
-                } else {
-                    "named_tab_create"
-                },
-            ));
-            col.add_child(item(
-                &mouse[1],
-                "Cancel    Esc".into(),
-                Action::Dismiss,
-                if tmux {
-                    "tmux_cancel"
-                } else {
-                    "named_tab_cancel"
-                },
-            ));
+                self.colors.accent,
+            );
+            col.add_child(Container::new(actions).with_padding_top(8.).finish());
+            return self.dialog_frame(col.finish());
         } else if let Menu::Workspace(id, _) = menu {
             let folder = self
                 .panel
@@ -1067,7 +1082,7 @@ impl Workspace {
                 "new_tab_with_name",
             ));
         }
-        if (self.panel.naming() || matches!(menu, Menu::Workspace(..)))
+        if matches!(menu, Menu::Workspace(..))
             && let Some(error) = &self.panel.session_error
         {
             col.add_child(
@@ -1800,7 +1815,6 @@ impl Workspace {
 
     fn close_dialog(&self, target: Close, count: usize, busy: usize) -> Box<dyn Element> {
         let colors = self.colors;
-        let ui = self.ui;
         let title = match target {
             Close::Pane(_) => "Close pane?",
             Close::Tab(_) if count > 1 => "Close all panes in this tab?",
@@ -1826,23 +1840,53 @@ impl Workspace {
                 _ => format!("This closes all {count} panes and may stop running jobs."),
             },
         };
+        let actions = self.dialog_actions(
+            ("Cancel", "close_cancel"),
+            ("Close Anyway", "close_anyway"),
+            Action::ConfirmClose,
+            ColorU::from_u32(colors.ansi[0][1]),
+        );
+        let mut body = Flex::column()
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+            .with_spacing(8.);
+        body.add_child(
+            Text::new_inline(title, self.ui, 17.)
+                .with_color(colors.fg)
+                .finish(),
+        );
+        body.add_child(
+            Text::new(detail, self.ui, 13.)
+                .soft_wrap(cfg!(target_os = "linux"))
+                .with_color(colors.muted)
+                .finish(),
+        );
+        body.add_child(Container::new(actions).with_padding_top(10.).finish());
+        self.dialog_frame(body.finish())
+    }
+
+    fn dialog_actions(
+        &self,
+        cancel: (&'static str, &str),
+        submit: (&'static str, &str),
+        action: Action,
+        accent: ColorU,
+    ) -> Box<dyn Element> {
+        let colors = self.colors;
+        let ui = self.ui;
         let mut actions = Flex::row()
             .with_main_axis_alignment(MainAxisAlignment::End)
             .with_spacing(8.);
-        let warning = ColorU::from_u32(colors.ansi[0][1]);
-        for (index, label, action) in [
-            (0, "Cancel", Action::Dismiss),
-            (1, "Close Anyway", Action::ConfirmClose),
-        ] {
+        for (index, (label, key), action) in [(0, cancel, Action::Dismiss), (1, submit, action)] {
             let item = Hoverable::new(self.panel.menu_items[index].clone(), move |state| {
                 let hovered = state.is_hovered();
                 let (background, border) = if index == 1 {
                     (
                         ColorU {
                             a: if hovered { 76 } else { 48 },
-                            ..warning
+                            ..accent
                         },
-                        ColorU { a: 168, ..warning },
+                        ColorU { a: 168, ..accent },
                     )
                 } else {
                     (
@@ -1864,41 +1908,15 @@ impl Workspace {
             })
             .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
             .finish();
-            actions.add_child(
-                SavePosition::new(
-                    item,
-                    if index == 0 {
-                        "close_cancel"
-                    } else {
-                        "close_anyway"
-                    },
-                )
-                .for_single_frame()
-                .finish(),
-            );
+            actions.add_child(SavePosition::new(item, key).for_single_frame().finish());
         }
-        let mut body = Flex::column()
-            .with_main_axis_size(MainAxisSize::Min)
-            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
-            .with_spacing(8.);
-        body.add_child(
-            Text::new_inline(title, self.ui, 17.)
-                .with_color(colors.fg)
-                .finish(),
-        );
-        body.add_child(
-            Text::new(detail, self.ui, 13.)
-                .soft_wrap(cfg!(target_os = "linux"))
-                .with_color(colors.muted)
-                .finish(),
-        );
-        body.add_child(
-            Container::new(actions.finish())
-                .with_padding_top(10.)
-                .finish(),
-        );
+        actions.finish()
+    }
+
+    fn dialog_frame(&self, body: Box<dyn Element>) -> Box<dyn Element> {
+        let colors = self.colors;
         ConstrainedBox::new(
-            Container::new(body.finish())
+            Container::new(body)
                 .with_uniform_padding(18.)
                 .with_background_color(colors.surface())
                 .with_border(Border::all(1.).with_border_fill(Fill::Solid(colors.overlay(50))))
@@ -2127,7 +2145,7 @@ impl Workspace {
             ),
             Menu::Terminal(pos, selected) => (self.terminal_menu(selected), at(pos)),
         };
-        let popup = if matches!(menu, Menu::Settings | Menu::Confirm(..)) {
+        let popup = if self.panel.naming() || matches!(menu, Menu::Settings | Menu::Confirm(..)) {
             body
         } else {
             layout::popup(

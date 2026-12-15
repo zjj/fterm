@@ -276,6 +276,14 @@ pub fn run() -> anyhow::Result<()> {
                 app.update(|ctx| click(ctx, remote, "rename_workspace"));
                 wait_for(|| app.update(|ctx| visible(ctx, remote, "workspace_rename_submit"))).await;
                 app.update(|ctx| {
+                    let bounds = |name| ctx.element_position_by_id_at_last_frame(remote, name).unwrap();
+                    let dialog = bounds("popup");
+                    let cursor = bounds("active_name_input");
+                    assert!(cursor.center().x() < dialog.origin().x() + dialog.width() / 4.);
+                    let cancel = bounds("named_tab_cancel");
+                    let submit = bounds("workspace_rename_submit");
+                    assert_eq!(cancel.center().y(), submit.center().y());
+                    assert!(cancel.origin().x() + cancel.width() < submit.origin().x());
                     for event in [
                         Event::TypedCharacters {
                             chars: "项目 A".into(),

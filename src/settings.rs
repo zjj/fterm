@@ -952,7 +952,16 @@ impl Workspace {
                         .finish(),
                 );
                 if let Some((Field::Size, input)) = &self.settings.edit {
-                    col.add_child(text(&format!("{input}{}│", self.marked), 13., c.fg));
+                    col.add_child(
+                        Align::new(
+                            Text::new_inline(format!("{input}{}│", self.marked), self.ui, 13.)
+                                .with_color(c.fg)
+                                .with_clip(ClipConfig::start())
+                                .finish(),
+                        )
+                        .left()
+                        .finish(),
+                    );
                     col.add_child(text(
                         "Type 1200x720 (width x height). Return to save, Esc to cancel.",
                         12.,
@@ -1115,10 +1124,14 @@ impl Workspace {
                 col.add_child(shell_row.finish());
                 if let Some((Field::Shell, input)) = &self.settings.edit {
                     col.add_child(
-                        Text::new_inline(format!("{input}{}│", self.marked), self.mono, 12.)
-                            .with_color(c.fg)
-                            .with_clip(ClipConfig::start())
-                            .finish(),
+                        Align::new(
+                            Text::new_inline(format!("{input}{}│", self.marked), self.mono, 12.)
+                                .with_color(c.fg)
+                                .with_clip(ClipConfig::start())
+                                .finish(),
+                        )
+                        .left()
+                        .finish(),
                     );
                     col.add_child(text(
                         "Enter an absolute executable path. Return to save, Esc to cancel.",
