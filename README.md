@@ -28,7 +28,7 @@ To remove a workspace, choose **Delete Workspace** from the same menu once it ha
 
 Right-click a workspace, terminal, or tmux session to move it up or down among its peers. A tmux session carries its own order while it exists, without changing its name; ordinary terminal order lasts for the current window.
 
-Click `+` next to a folder to create a terminal or tmux session. Terminals (prompt icon) and tmux sessions (split rectangle icon) share one list. Click an entry to switch directly, or use the folder arrow to collapse it without stopping any jobs. Right-click a tab to create a group.
+Click `+` next to a folder to create a terminal or tmux session. Terminals (window with a `>_` prompt) and tmux sessions (split rectangle icon) share one list. Click an entry to switch directly, or use the folder arrow to collapse it without stopping any jobs. Right-click a tab to create a group.
 
 Switching keeps background terminals running. Each workspace has its own tmux socket, so session names can repeat even on the same host.
 

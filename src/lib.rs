@@ -63,6 +63,9 @@ impl AssetProvider for Assets {
         if path == "window.svg" {
             return Ok(Cow::Borrowed(include_bytes!("../assets/window.svg")));
         }
+        if path == "terminal.svg" {
+            return Ok(Cow::Borrowed(include_bytes!("../assets/terminal.svg")));
+        }
         macro_rules! icons {
             ($($name:literal),*)=>{match path {
                 $($name=>include_bytes!(concat!("../vendor/warp/app/assets/bundled/svg/",$name)) as &[u8],)*
@@ -70,7 +73,6 @@ impl AssetProvider for Assets {
             }};
         }
         Ok(Cow::Borrowed(icons!(
-            "terminal.svg",
             "plus.svg",
             "folder.svg",
             "settings.svg",
