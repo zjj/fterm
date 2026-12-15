@@ -6,6 +6,8 @@ English | [简体中文](README.zh-CN.md)
 
 fterm is a terminal for macOS and Linux (native Wayland). It uses WarpUI for the interface and Alacritty for the terminal core. Organize shells and tmux sessions in local or SSH workspaces. No app sign-in, AI agents, cloud services, or telemetry.
 
+![fterm on macOS with vertical tabs and three terminal panes for a dev server, tests, and logs](assets/app.png)
+
 ## Why fterm?
 
 The `f` comes from Mary Shelley's *Frankenstein*, and `term` is short for *terminal*. The name is a nod to the novel: fterm stitches WarpUI's interface together with Alacritty's terminal core.
@@ -17,6 +19,14 @@ The `f` comes from Mary Shelley's *Frankenstein*, and `term` is short for *termi
 - **Terminal search**: Search the active pane's screen contents and scrollback.
 - **Experimental tmux mode**: Switch between sessions in the same window using fterm's own sidebar, tabs, and splits, without a nested tmux interface.
 - **Local settings**: Click the gear at the bottom of the sidebar to choose a theme, monospace font, font size, line spacing, and startup shell. The clock beside it shows the local date and time (`YYYY-MM-DD HH:MM`). The app itself works offline.
+
+## Keyboard hints: jump without the mouse
+
+Press **`⌘⇧J`** on macOS or **`Ctrl+Shift+J`** on Linux to label visible workspaces, tabs, groups, tmux sessions, and split panes. Type the full label to activate its target without pressing Enter. In the example below, **`E`** focuses the test runner while **`B`** switches to the other terminal tab.
+
+![The same fterm window with yellow keyboard hints A–C on sidebar rows and D–F on split panes](assets/keyboard-hints.png)
+
+Use **Backspace** to undo the last letter, or press **Esc** or the shortcut again to exit. Hint keystrokes never reach the shell. To change the binding, open **Settings → Shortcuts → Show keyboard hints**.
 
 ## Workspaces
 

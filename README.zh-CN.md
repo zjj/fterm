@@ -6,6 +6,8 @@
 
 fterm 是一款面向 macOS 和 Linux（原生 Wayland）的终端，使用 WarpUI 构建界面，以 Alacritty 作为终端核心。可在本地或 SSH 工作区中管理普通终端和 tmux 会话。无需应用登录，没有 AI Agent、云服务或遥测。
 
+![macOS 上的 fterm：左侧是纵向标签，右侧三个窗格分别显示开发服务、测试和日志](assets/app.png)
+
 ## 为什么叫 fterm？
 
 `f` 取自玛丽·雪莱的《科学怪人》（*Frankenstein*），`term` 是 *terminal*（终端）的缩写。这个名字是对小说的致敬：fterm 把 WarpUI 的界面和 Alacritty 的终端核心「缝合」在一起。
@@ -17,6 +19,14 @@ fterm 是一款面向 macOS 和 Linux（原生 Wayland）的终端，使用 Warp
 - **终端查找**：在当前窗格的屏幕内容和滚动历史中搜索。
 - **实验性 tmux 模式**：在同一窗口中切换多个会话，使用 fterm 的原生侧栏、标签和分屏，不显示嵌套的 tmux 界面。
 - **本地设置**：点击侧栏底部的齿轮配置主题、等宽字体、字号、行距和启动 Shell。旁边的时钟显示本机日期和时间（`YYYY-MM-DD HH:MM`）。应用自身无需联网运行。
+
+## 键盘提示：不用鼠标，直接跳转
+
+macOS 按 **`⌘⇧J`**，Linux 按 **`Ctrl+Shift+J`**，可见的工作区、标签、分组、tmux 会话和分屏窗格就会显示字母提示。输入目标的完整提示即可跳转，不用按回车。以下图为例，按 **`E`** 聚焦测试窗格，按 **`B`** 切换到另一个终端标签。
+
+![同一个 fterm 窗口开启键盘提示后，黄色 A–C 标出侧栏条目，D–F 标出分屏窗格](assets/keyboard-hints.png)
+
+按 **Backspace** 撤回上一个字母，按 **Esc** 或再次按快捷键退出。提示模式下的按键不会发送给 Shell。可在 **Settings → Shortcuts → Show keyboard hints** 修改快捷键。
 
 ## 工作区
 
