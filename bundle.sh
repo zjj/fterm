@@ -36,8 +36,8 @@ plutil -insert CFBundleDisplayName -string fterm "$plist"
 plutil -insert CFBundleIconFile -string fterm.icns "$plist"
 plutil -insert CFBundleIdentifier -string local.fterm.terminal "$plist"
 plutil -insert CFBundlePackageType -string APPL "$plist"
-plutil -insert CFBundleShortVersionString -string 0.4.0 "$plist"
-plutil -insert CFBundleVersion -string 4 "$plist"
+plutil -insert CFBundleShortVersionString -string 0.5.0 "$plist"
+plutil -insert CFBundleVersion -string 5 "$plist"
 plutil -insert NSHighResolutionCapable -bool YES "$plist"
 identity=${SIGN_IDENTITY:--}
 if [ "$identity" = - ]; then
