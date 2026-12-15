@@ -36,6 +36,7 @@ impl DropTargetData for TreeRows {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Menu {
     Workspace(WorkspaceId, Vector2F),
+    Session(WorkspaceId, u64, Vector2F),
     NewWorkspace,
     RenameWorkspace(WorkspaceId),
     NewTmux(WorkspaceId),
@@ -135,6 +136,7 @@ struct Folder {
     connection: Option<ssh::Connection>,
     pending_ssh: Option<(Option<WorkspaceId>, Action)>,
     collapsed: bool,
+    region: MouseStateHandle,
     toggle: MouseStateHandle,
     label: MouseStateHandle,
     add: MouseStateHandle,
@@ -150,6 +152,7 @@ impl Folder {
             connection: None,
             pending_ssh: None,
             collapsed,
+            region: Default::default(),
             toggle: Default::default(),
             label: Default::default(),
             add: Default::default(),
@@ -158,6 +161,18 @@ impl Folder {
             error: None,
         }
     }
+}
+
+fn move_options<T: Copy>(
+    items: &[T],
+    index: usize,
+    labels: [&'static str; 2],
+    action: impl Fn(T) -> Action,
+) -> impl Iterator<Item = (&'static str, Action)> {
+    [index.checked_sub(1), index.checked_add(1)]
+        .into_iter()
+        .zip(labels)
+        .filter_map(move |(neighbor, label)| Some((label, action(*items.get(neighbor?)?))))
 }
 
 pub struct Panel {
@@ -529,7 +544,7 @@ impl Workspace {
                         folder.sessions = sessions
                             .into_iter()
                             .map(|(id, name)| (id, name, Default::default()))
-                            .collect()
+                            .collect();
                     }
                     Err(err) => folder.error = Some(err.to_string()),
                 }
@@ -616,11 +631,121 @@ impl Workspace {
                     | Menu::RenameWorkspace(target)
                     | Menu::NewTmux(target)
                     | Menu::NameTab(Some(target))
+                    | Menu::Session(target, ..)
             ) if target == id
         ) {
             self.panel.cancel();
             self.marked.clear();
         }
+    }
+
+    fn update_workspace_order(
+        &mut self,
+        ctx: &mut warpui::ViewContext<Self>,
+        update: impl Fn(&mut Panel),
+    ) {
+        update(&mut self.panel);
+        for window in ctx
+            .window_ids()
+            .filter(|&w| w != ctx.window_id())
+            .collect::<Vec<_>>()
+        {
+            if let Some(handle) = ctx.root_view::<Workspace>(window) {
+                handle.update(ctx, |view, ctx| {
+                    if view.persistent {
+                        update(&mut view.panel);
+                        ctx.notify();
+                    }
+                });
+            }
+        }
+    }
+
+    pub(super) fn move_workspace(
+        &mut self,
+        id: WorkspaceId,
+        neighbor: WorkspaceId,
+        ctx: &mut warpui::ViewContext<Self>,
+    ) {
+        self.panel.cancel();
+        match workspace::move_workspace(ctx, id, neighbor) {
+            Ok(order) => self.update_workspace_order(ctx, |panel| {
+                panel.folders.sort_by_key(|folder| {
+                    order
+                        .iter()
+                        .position(|&id| id == folder.workspace.id)
+                        .unwrap_or(usize::MAX)
+                });
+            }),
+            Err(err) => self.error = Some(format!("Cannot reorder workspaces: {err}")),
+        }
+    }
+
+    pub(super) fn move_session(
+        &mut self,
+        id: WorkspaceId,
+        session: u64,
+        neighbor: u64,
+        ctx: &mut warpui::ViewContext<Self>,
+    ) {
+        self.panel.cancel();
+        let remote = match self.panel.transport(id) {
+            Ok(remote) => remote,
+            Err(err) => {
+                self.error = Some(err.into());
+                return;
+            }
+        };
+        let socket = id.socket();
+        ctx.spawn(
+            async move { tmux::move_session(&socket, remote.as_ref(), session, neighbor) },
+            move |view, result, ctx| {
+                if view.panel.find_folder_mut(id).is_some() {
+                    view.refresh_sessions(id, ctx);
+                }
+                for window in ctx
+                    .window_ids()
+                    .filter(|&w| w != ctx.window_id())
+                    .collect::<Vec<_>>()
+                {
+                    if let Some(handle) = ctx.root_view::<Workspace>(window) {
+                        handle.update(ctx, |view, ctx| {
+                            if view.panel.find_folder_mut(id).is_some() {
+                                view.refresh_sessions(id, ctx);
+                            }
+                        });
+                    }
+                }
+                if let Err(err) = result {
+                    view.error = Some(format!("Cannot reorder tmux sessions: {err:#}"));
+                }
+                ctx.notify();
+            },
+        );
+    }
+
+    fn session_move_options(
+        &self,
+        workspace: WorkspaceId,
+        session: u64,
+    ) -> Vec<(&'static str, Action)> {
+        let ids: Vec<_> = self
+            .panel
+            .folder(workspace)
+            .sessions
+            .iter()
+            .map(|(id, ..)| *id)
+            .collect();
+        let Some(index) = ids.iter().position(|&id| id == session) else {
+            return vec![];
+        };
+        move_options(
+            &ids,
+            index,
+            ["Move Session Up", "Move Session Down"],
+            |neighbor| Action::MoveSession(workspace, session, neighbor),
+        )
+        .collect()
     }
 
     pub(super) fn submit_name(&mut self, ctx: &mut warpui::ViewContext<Self>) {
@@ -915,6 +1040,19 @@ impl Workspace {
                         Action::DeleteWorkspace(id),
                         "delete_workspace",
                     ));
+                }
+                let ids: Vec<_> = self.panel.folders.iter().map(|f| f.workspace.id).collect();
+                if let Some(index) = ids.iter().position(|&item| item == id) {
+                    for (i, (label, action)) in move_options(
+                        &ids,
+                        index,
+                        ["Move Workspace Up", "Move Workspace Down"],
+                        |neighbor| Action::MoveWorkspace(id, neighbor),
+                    )
+                    .enumerate()
+                    {
+                        col.add_child(item(&mouse[5 + i], label.into(), action, label));
+                    }
                 }
             }
             if let Some(err) = &folder.error {
@@ -1553,20 +1691,51 @@ impl Workspace {
         };
         DropTarget::new(row, target).finish()
     }
-    fn item_menu(&self, target: Target) -> Box<dyn Element> {
+    fn item_menu(&self, target: Target, session: Option<(WorkspaceId, u64)>) -> Box<dyn Element> {
         let colors = self.colors;
         let mut col = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
-        let mut options = vec![("Rename", Action::Rename(target))];
-        match target {
-            Target::Tab(id) => options.extend([
+        let mut options = if let Some((workspace, session)) = session {
+            self.session_move_options(workspace, session)
+        } else {
+            vec![("Rename", Action::Rename(target))]
+        };
+        match (target, session) {
+            (Target::Tab(id), None) => options.extend([
                 ("Reset title", Action::Reset(id)),
                 ("New group", Action::NewGroup(id)),
                 ("Close Tab", Action::Close(id)),
             ]),
-            Target::Group(g) => options.push(("Ungroup", Action::Ungroup(g))),
-            Target::End => (),
+            (Target::Group(g), None) => options.push(("Ungroup", Action::Ungroup(g))),
+            _ => (),
+        }
+        if let (Target::Tab(id), None) = (target, session)
+            && let Some(index) = self.index(id)
+        {
+            if self.tmux.is_none() {
+                let group = self.tabs[index].group;
+                let siblings: Vec<_> = self
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.group == group)
+                    .map(|tab| tab.id)
+                    .collect();
+                if let Some(index) = siblings.iter().position(|&tab| tab == id) {
+                    options.extend(move_options(
+                        &siblings,
+                        index,
+                        ["Move Terminal Up", "Move Terminal Down"],
+                        |neighbor| Action::SwapTerminals(id, neighbor),
+                    ));
+                }
+            } else if self.persistent
+                && self.compact_session()
+                && let Some(workspace) = self.workspace_id()
+                && let Some(session) = self.tmux.as_ref().and_then(|tmux| tmux.session)
+            {
+                options.extend(self.session_move_options(workspace, session));
+            }
         }
         for (mouse, (label, action)) in self.panel.menu_items.iter().zip(options) {
             let item = button(
@@ -1951,7 +2120,11 @@ impl Workspace {
                     ChildAnchor::TopLeft,
                 ),
             ),
-            Menu::Item(target, pos) => (self.item_menu(target), at(pos)),
+            Menu::Item(target, pos) => (self.item_menu(target, None), at(pos)),
+            Menu::Session(workspace, session, pos) => (
+                self.item_menu(Target::End, Some((workspace, session))),
+                at(pos),
+            ),
             Menu::Terminal(pos, selected) => (self.terminal_menu(selected), at(pos)),
         };
         let popup = if matches!(menu, Menu::Settings | Menu::Confirm(..)) {
@@ -1995,6 +2168,15 @@ impl Workspace {
                 .tmux
                 .as_ref()
                 .is_some_and(|tmux| tmux.session == Some(session))
+    }
+
+    fn compact_session(&self) -> bool {
+        self.tabs.len() == 1
+            && self.groups.is_empty()
+            && self.tabs[0].panes.len() == 1
+            && self.tabs[0].manual_title().is_none()
+            && self.panel.query().is_empty()
+            && !self.panel.expanded
     }
 
     fn tab_list(&self, source: crate::Source, tabs: &[Tab], groups: &[Group]) -> Box<dyn Element> {
@@ -2146,23 +2328,25 @@ impl Workspace {
                 ))
                 .finish();
         }
-        let mut list = Flex::column()
+        let mut tree = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
-            .with_spacing(3.)
+            .with_spacing(6.)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
         let query = self.panel.query().to_lowercase();
         for folder in &self.panel.folders {
             let id = folder.workspace.id;
+            let collapsed = folder.collapsed && query.is_empty();
             let (tabs, groups) = self.local_view(id);
-            let local_matches = tabs.iter().any(|t| self.matches(t));
+            let local_matches = !collapsed && tabs.iter().any(|t| self.matches(t));
             let sessions = folder
                 .sessions
                 .iter()
                 .filter(|(session, name, _)| {
-                    query.is_empty()
-                        || name.to_lowercase().contains(&query)
-                        || (self.session_selected(id, *session)
-                            && self.tabs.iter().any(|t| self.matches(t)))
+                    !collapsed
+                        && (query.is_empty()
+                            || name.to_lowercase().contains(&query)
+                            || (self.session_selected(id, *session)
+                                && self.tabs.iter().any(|t| self.matches(t))))
                 })
                 .collect::<Vec<_>>();
             if !local_matches
@@ -2171,8 +2355,11 @@ impl Workspace {
             {
                 continue;
             }
-            let collapsed = folder.collapsed && query.is_empty();
-            list.add_child(self.folder_header(folder, collapsed));
+            let mut list = Flex::column()
+                .with_main_axis_size(MainAxisSize::Min)
+                .with_spacing(3.)
+                .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+                .with_child(self.folder_header(folder, collapsed));
             if folder.workspace.ssh.is_some()
                 && let Some(err) = &folder.error
             {
@@ -2182,22 +2369,13 @@ impl Workspace {
                         .finish(),
                 );
             }
-            if collapsed {
-                continue;
-            }
             if local_matches {
                 list.add_child(self.tab_list(crate::Source::local(id), tabs, groups));
             }
             for (session, name, mouse) in sessions {
                 let active = self.source.filter(|_| self.session_selected(id, *session));
                 let selected = active.is_some();
-                let single = selected
-                    && self.tabs.len() == 1
-                    && self.groups.is_empty()
-                    && self.tabs[0].panes.len() == 1
-                    && self.tabs[0].manual_title().is_none()
-                    && query.is_empty()
-                    && !self.panel.expanded;
+                let single = selected && self.compact_session();
                 let row = if let Some(source) = active.filter(|_| single) {
                     self.row(
                         source,
@@ -2216,6 +2394,7 @@ impl Workspace {
                     let content =
                         layout::compact_content(icon(colors, "tmux.svg", 16.), label, None);
                     let session = *session;
+                    let session_menu = self.persistent && folder.sessions.len() > 1;
                     Hoverable::new(mouse.clone(), move |state| {
                         layout::pane_row(
                             content,
@@ -2229,6 +2408,14 @@ impl Workspace {
                     })
                     .on_click(move |ctx, _, _| {
                         ctx.dispatch_typed_action(Action::OpenTmux(id, session))
+                    })
+                    .on_right_click(move |ctx, _, pos| {
+                        let menu = if session_menu {
+                            Menu::Session(id, session, pos)
+                        } else {
+                            Menu::Workspace(id, pos)
+                        };
+                        ctx.dispatch_typed_action(Action::Menu(menu))
                     })
                     .finish()
                 };
@@ -2275,8 +2462,25 @@ impl Workspace {
                     list.add_child(self.tab_list(source, &self.tabs, &self.groups));
                 }
             }
+            let region = Hoverable::new(folder.region.clone(), move |_| {
+                Container::new(list.finish())
+                    .with_uniform_padding(4.)
+                    .with_border(Border::all(1.).with_border_fill(Fill::Solid(colors.overlay(38))))
+                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+                    .finish()
+            })
+            .with_defer_events_to_children()
+            .on_right_click(move |ctx, _, pos| {
+                ctx.dispatch_typed_action(Action::Menu(Menu::Workspace(id, pos)))
+            })
+            .finish();
+            tree.add_child(
+                SavePosition::new(region, &format!("workspace_region_{}", id.socket()))
+                    .for_single_frame()
+                    .finish(),
+            );
         }
-        let groups = Container::new(DropTarget::new(list.finish(), TreeRows).finish())
+        let groups = Container::new(DropTarget::new(tree.finish(), TreeRows).finish())
             .with_horizontal_padding(8.)
             .with_padding_bottom(8.)
             .finish();

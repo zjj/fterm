@@ -254,6 +254,37 @@ pub(super) fn remove(ctx: &AppContext, id: WorkspaceId) -> Result<()> {
     remove_workspace(&path(ctx), id)
 }
 
+pub(super) fn move_workspace(
+    ctx: &AppContext,
+    id: WorkspaceId,
+    neighbor: WorkspaceId,
+) -> Result<Vec<WorkspaceId>> {
+    reorder_workspaces(&path(ctx), id, neighbor)
+}
+
+fn reorder_workspaces(
+    file: &Path,
+    id: WorkspaceId,
+    neighbor: WorkspaceId,
+) -> Result<Vec<WorkspaceId>> {
+    let mut snapshot = load(file)?;
+    let index = |id| {
+        snapshot
+            .workspaces
+            .iter()
+            .position(|workspace| workspace.id == id)
+            .context("Workspace no longer exists.")
+    };
+    let (from, to) = (index(id)?, index(neighbor)?);
+    snapshot.workspaces.swap(from, to);
+    settings::save_json(&snapshot, file)?;
+    Ok(snapshot
+        .workspaces
+        .iter()
+        .map(|workspace| workspace.id)
+        .collect())
+}
+
 fn remove_workspace(file: &Path, id: WorkspaceId) -> Result<()> {
     let mut snapshot = load(file)?;
     let index = snapshot
@@ -384,6 +415,7 @@ fn rename_preserves_workspace_identity_and_rejects_invalid_names() {
         assert!(rename_workspace(&file, remote.id, name).is_err());
         assert_eq!(fs::read(&file).unwrap(), before);
     }
+
     assert_eq!(
         rename_workspace(&file, remote.id, " 项目 A ").unwrap(),
         "项目 A"
@@ -393,6 +425,23 @@ fn rename_preserves_workspace_identity_and_rejects_invalid_names() {
     let after: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert_eq!(after, expected);
     assert_eq!(rename_workspace(&file, local.id, "local").unwrap(), "local");
+}
+
+#[test]
+fn workspace_order_persists_without_renaming() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("workspace.json");
+    let first = add_workspace(&file, "First", None).unwrap();
+    let second = add_workspace(&file, "Second", None).unwrap();
+    assert_eq!(
+        reorder_workspaces(&file, first.id, second.id).unwrap(),
+        [second.id, first.id]
+    );
+    let saved = load(&file).unwrap();
+    assert_eq!(saved.workspaces[0].id, second.id);
+    assert_eq!(saved.workspaces[0].name, "Second");
+    assert_eq!(saved.workspaces[1].id, first.id);
+    assert_eq!(saved.workspaces[1].name, "First");
 }
 
 #[test]

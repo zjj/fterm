@@ -1,4 +1,5 @@
 use alacritty_terminal::tty;
+use pathfinder_geometry::vector::vec2f;
 use std::time::Duration;
 use warpui::{
     Event, WindowId,
@@ -43,6 +44,25 @@ fn click(ctx: &mut warpui::AppContext, id: WindowId, name: &str) {
 
 fn visible(ctx: &warpui::AppContext, id: WindowId, name: &str) -> bool {
     ctx.element_position_by_id_at_last_frame(id, name).is_some()
+}
+
+fn right_click(ctx: &mut warpui::AppContext, id: WindowId, name: &str, gutter: bool) {
+    let bounds = ctx.element_position_by_id_at_last_frame(id, name).unwrap();
+    let position = if gutter {
+        vec2f(bounds.origin().x() + 2., bounds.center().y())
+    } else {
+        bounds.center()
+    };
+    assert!(ctx.simulate_window_event(
+        Event::RightMouseDown {
+            position,
+            shift: false,
+            cmd: false,
+            click_count: 1,
+        },
+        id,
+        ctx.presenter(id).unwrap(),
+    ));
 }
 
 #[track_caller]
@@ -223,6 +243,15 @@ pub fn run() -> anyhow::Result<()> {
                 })
                 .await;
                 assert_eq!(std::fs::read_to_string(input).unwrap(), "wayland-input");
+                app.update(|ctx| right_click(ctx, window_id, "tab_2", false));
+                let move_up = "tab_menu_Move Terminal Up";
+                wait_for(|| app.update(|ctx| visible(ctx, window_id, move_up))).await;
+                app.update(|ctx| click(ctx, window_id, move_up));
+                wait_for(|| app.update(|ctx| {
+                    let y = |name| ctx.element_position_by_id_at_last_frame(window_id, name)
+                        .unwrap().origin().y();
+                    y("tab_2") < y("tab_1")
+                })).await;
                 let catalog = dir.path().join("workspace.json");
                 let mut snapshot = serde_json::json!({
                     "version": 4,
@@ -240,9 +269,9 @@ pub fn run() -> anyhow::Result<()> {
                     fterm::open(ctx, None, false);
                     ctx.window_ids().find(|&id| id != window_id).unwrap()
                 });
-                let add = "add_fterm-ws-000000000000002a";
-                wait_for(|| app.update(|ctx| visible(ctx, remote, add))).await;
-                app.update(|ctx| click(ctx, remote, add));
+                let region = "workspace_region_fterm-ws-000000000000002a";
+                wait_for(|| app.update(|ctx| visible(ctx, remote, region))).await;
+                app.update(|ctx| right_click(ctx, remote, region, true));
                 wait_for(|| app.update(|ctx| visible(ctx, remote, "rename_workspace"))).await;
                 app.update(|ctx| click(ctx, remote, "rename_workspace"));
                 wait_for(|| app.update(|ctx| visible(ctx, remote, "workspace_rename_submit"))).await;
@@ -279,6 +308,8 @@ pub fn run() -> anyhow::Result<()> {
                     wait_for(|| app.update(|ctx| visible(ctx, peer, "new_terminal"))).await;
                     app.update(|ctx| click(ctx, peer, "new_terminal"));
                     wait_for(|| app.update(|ctx| visible(ctx, peer, "pane_1"))).await;
+                    app.update(|ctx| right_click(ctx, peer, "tab_1", false));
+                    wait_for(|| app.update(|ctx| visible(ctx, peer, "tab_menu_Close Tab"))).await;
                     app.update(|ctx| click(ctx, remote, busy));
                     wait_for(|| app.update(|ctx| visible(ctx, remote, "delete_workspace"))).await;
                     app.update(|ctx| click(ctx, remote, "delete_workspace"));
@@ -299,6 +330,22 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| click(ctx, remote, "delete_workspace"));
                     wait_for(|| app.update(|ctx| !visible(ctx, remote, empty) && !visible(ctx, peer, empty))).await;
                     snapshot["workspaces"].as_array_mut().unwrap().pop();
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&catalog).unwrap()).unwrap(),
+                        snapshot
+                    );
+                    app.update(|ctx| click(ctx, remote, busy));
+                    wait_for(|| app.update(|ctx| visible(ctx, remote, "Move Workspace Up"))).await;
+                    app.update(|ctx| click(ctx, remote, "Move Workspace Up"));
+                    wait_for(|| app.update(|ctx| {
+                        let above = |id| {
+                            let y = |name| ctx.element_position_by_id_at_last_frame(id, name)
+                                .unwrap().origin().y();
+                            y(busy) < y("add_fterm-ws-000000000000002a")
+                        };
+                        above(remote) && above(peer)
+                    })).await;
+                    snapshot["workspaces"].as_array_mut().unwrap().swap(0, 1);
                     assert_eq!(
                         serde_json::from_slice::<serde_json::Value>(&std::fs::read(&catalog).unwrap()).unwrap(),
                         snapshot

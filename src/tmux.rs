@@ -74,6 +74,8 @@ fn session_record(record: &str) -> Result<(u64, String)> {
 
 use crate::ssh::Transport;
 
+const SESSION_ORDER: &str = "@fterm-order";
+
 fn execute<T>(
     socket: &str,
     remote: Option<&Transport>,
@@ -100,7 +102,11 @@ pub(super) fn list_sessions(
         socket,
         remote,
         |cmd| {
-            cmd.args(["list-sessions", "-F", "#{session_id} #{session_name}"]);
+            cmd.args([
+                "list-sessions",
+                "-F",
+                &format!("#{{{SESSION_ORDER}}}|#{{session_id}} #{{session_name}}"),
+            ]);
         },
         |mut cmd| cmd.env("LC_ALL", "C").output(),
     )?;
@@ -114,10 +120,70 @@ pub(super) fn list_sessions(
         }
         bail!("Cannot list tmux sessions: {}", reason.trim());
     }
-    std::str::from_utf8(&output.stdout)?
-        .lines()
-        .map(session_record)
-        .collect()
+    let mut sessions = Vec::new();
+    for line in std::str::from_utf8(&output.stdout)?.lines() {
+        let (order, record) = line
+            .split_once('|')
+            .context("Missing tmux session order field")?;
+        let order = if order.is_empty() {
+            None
+        } else {
+            Some(
+                order
+                    .parse::<usize>()
+                    .context("Invalid tmux session order")?,
+            )
+        };
+        sessions.push((order, session_record(record)?));
+    }
+    sessions.sort_by_key(|(order, _)| (order.is_none(), *order));
+    Ok(sessions.into_iter().map(|(_, session)| session).collect())
+}
+
+pub(super) fn move_session(
+    socket: &str,
+    remote: Option<&Transport>,
+    session: u64,
+    neighbor: u64,
+) -> Result<()> {
+    let mut sessions = list_sessions(socket, remote)?;
+    let position = |id| {
+        sessions
+            .iter()
+            .position(|(session, _)| *session == id)
+            .context("tmux session list changed")
+    };
+    let (from, to) = (position(session)?, position(neighbor)?);
+    ensure!(
+        from.abs_diff(to) == 1,
+        "tmux session order changed; try again"
+    );
+    sessions.swap(from, to);
+    let output = execute(
+        socket,
+        remote,
+        |cmd| {
+            for (index, (id, _)) in sessions.iter().enumerate() {
+                if index > 0 {
+                    cmd.arg(";");
+                }
+                cmd.args([
+                    "set-option",
+                    "-t",
+                    &format!("${id}"),
+                    SESSION_ORDER,
+                    &index.to_string(),
+                ]);
+            }
+        },
+        |mut cmd| cmd.output(),
+    )?;
+    ensure!(
+        output.status.success(),
+        "Cannot reorder tmux sessions: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
 }
 const PANES: &str = concat!(
     "list-panes -s -F \"#{window_id} #{window_active} #{pane_id} #{pane_active} ",
@@ -469,6 +535,7 @@ enum Request {
     List,
     Screen(u64),
     Capture(u64, Screen),
+    PendingEscape(u64, Vec<u8>),
     Command,
     Guard,
     Layout,
@@ -532,7 +599,9 @@ fn drive(
                                         .push_front((client_size(columns, rows), Request::Command));
                                 }
                             }
-                            Request::Screen(id) | Request::Capture(id, _) => {
+                            request @ (Request::Screen(id)
+                            | Request::Capture(id, _)
+                            | Request::PendingEscape(id, _)) => {
                                 capturing.remove(&id);
                                 dirty = true;
                                 if known.contains(&id) {
@@ -542,6 +611,9 @@ fn drive(
                                             "Cannot restore tmux pane %{id}: {reason}"
                                         )),
                                     );
+                                    if let Request::PendingEscape(_, snapshot) = request {
+                                        publish(updates, Update::Output(id, snapshot));
+                                    }
                                     live.insert(id);
                                 }
                             }
@@ -570,7 +642,7 @@ fn drive(
                                     if !live.contains(&pane.id) && capturing.insert(pane.id) {
                                         queued.push_back((
                                             format!(
-                                                "display-message -p -t %{0} \"{SCREEN}\" ; capture-pane -p -e -C -t %{0}",
+                                                "display-message -p -t %{0} \"{SCREEN}\" ; capture-pane -p -e -C -t %{0} ; capture-pane -p -P -C -t %{0}",
                                                 pane.id,
                                             ),
                                             Request::Screen(pane.id),
@@ -583,9 +655,27 @@ fn drive(
                                 pending.push_front(Request::Capture(id, Screen::parse(&data)?))
                             }
                             Request::Capture(id, screen) => {
+                                pending
+                                    .push_front(Request::PendingEscape(id, screen.restore(data)?));
+                            }
+                            Request::PendingEscape(id, mut snapshot) => {
                                 capturing.remove(&id);
                                 if known.contains(&id) {
-                                    publish(updates, Update::Output(id, screen.restore(data)?));
+                                    // Resume the terminal parser where live output will pick up.
+                                    let prefix = match data.as_slice() {
+                                        [line] => unescape(line),
+                                        _ => Err(anyhow::anyhow!("Invalid pending escape record")),
+                                    };
+                                    match prefix {
+                                        Ok(bytes) => snapshot.extend(bytes),
+                                        Err(err) => publish(
+                                            updates,
+                                            Update::Error(format!(
+                                                "Cannot restore pending escape for tmux pane %{id}: {err}"
+                                            )),
+                                        ),
+                                    }
+                                    publish(updates, Update::Output(id, snapshot));
                                     live.insert(id);
                                 }
                             }
@@ -718,6 +808,89 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn reconnect_mid_title_sequence_does_not_print_the_title_as_prompt_text() {
+        use alacritty_terminal::vte::ansi::{Handler, Processor};
+
+        #[derive(Default)]
+        struct Display {
+            text: String,
+            title: Option<String>,
+        }
+        impl Handler for Display {
+            fn input(&mut self, c: char) {
+                self.text.push(c);
+            }
+
+            fn set_title(&mut self, title: Option<String>) {
+                self.title = title;
+            }
+        }
+
+        if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
+            eprintln!("Skipping split OSC test: tmux not installed");
+            return;
+        }
+        let socket = Socket::new();
+        socket.run(&[
+            "new-session",
+            "-d",
+            "-s",
+            "dev",
+            r"stty -echo; printf '\033]0;'; read answer; printf 'user@short:~\007[user@host ~]$ '; exec sleep 120",
+        ]);
+        eventually(|| {
+            (socket.run(&["capture-pane", "-pPC", "-t", "%0"]) == "\\033]0;\n").then_some(())
+        });
+        let (client, updates) = Client::start(&socket.0, Target::Restore("dev".into()), None);
+        let first = until(&updates, |update| match update {
+            Update::Output(0, data) => Some(data),
+            _ => None,
+        });
+        let mut parser = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+        let mut display = Display::default();
+        parser.advance(&mut display, &first);
+        client.commands().input(0, b"\r").unwrap();
+        until(&updates, |update| match update {
+            Update::Output(0, data) => {
+                parser.advance(&mut display, &data);
+                display.text.ends_with("[user@host ~]$ ").then_some(())
+            }
+            _ => None,
+        });
+        assert_eq!(display.text, "[user@host ~]$ ");
+        assert_eq!(display.title.as_deref(), Some("user@short:~"));
+    }
+
+    #[test]
+    fn session_order_is_discovered_from_tmux_without_renaming() {
+        if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
+            eprintln!("Skipping real session-order test: tmux not installed");
+            return;
+        }
+        let socket = Socket::new();
+        socket.run(&["new-session", "-d", "-s", "alpha"]);
+        socket.run(&["new-session", "-d", "-s", "beta 中文"]);
+        let initial = list_sessions(&socket.0, None).unwrap();
+        move_session(&socket.0, None, initial[1].0, initial[0].0).unwrap();
+        socket.run(&["new-session", "-d", "-s", "aardvark"]);
+        let discovered = list_sessions(&socket.0, None).unwrap();
+        assert_eq!(&discovered[..2], &[initial[1].clone(), initial[0].clone()]);
+        assert_eq!(discovered[2].1, "aardvark");
+        assert_eq!(
+            socket
+                .run(&[
+                    "show-options",
+                    "-v",
+                    "-t",
+                    &format!("${}", initial[1].0),
+                    SESSION_ORDER,
+                ])
+                .trim(),
+            "0"
+        );
+    }
+
+    #[test]
     fn connection_failure_reports_tmux_stderr() {
         if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
             eprintln!("Skipping real control-mode test: tmux not installed");
@@ -766,8 +939,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn legacy_capture_preserves_rows_and_known_modes_without_replaying_the_prompt() {
+    fn replay_capture(prefix: &[&str]) -> (String, Vec<String>) {
         let (tx, rx) = mpsc::channel();
         for line in [
             "%begin 1",
@@ -789,8 +961,12 @@ mod tests {
             "",
             "",
             "%end 4",
-            "%output %0 pwd",
-        ] {
+            "%begin 5",
+        ]
+        .into_iter()
+        .chain(prefix.iter().copied())
+        .chain(["%end 5", "%output %0 pwd"])
+        {
             tx.send(Incoming::Line(line.as_bytes().to_vec())).unwrap();
         }
         tx.send(Incoming::Detach).unwrap();
@@ -799,12 +975,33 @@ mod tests {
         drive(rx, mpsc::sync_channel(1).0, &mut input, &updates).unwrap();
         assert!(!String::from_utf8(input).unwrap().contains(" -L "));
         let mut bytes = Vec::new();
+        let mut errors = Vec::new();
         while let Ok(event) = events.try_recv() {
-            if let Update::Output(0, data) = event {
-                bytes.extend(data);
+            match event {
+                Update::Output(0, data) => bytes.extend(data),
+                Update::Error(error) => errors.push(error),
+                _ => (),
             }
         }
-        let text = String::from_utf8(bytes).unwrap();
+        (String::from_utf8(bytes).unwrap(), errors)
+    }
+
+    #[test]
+    fn malformed_pending_escape_keeps_snapshot_and_live_output() {
+        let (expected, _) = replay_capture(&[""]);
+        for prefix in [&[][..], &["a", "b"], &[r"\033]0;\12"], &[r"\999"]] {
+            let (text, errors) = replay_capture(prefix);
+            assert_eq!(text, expected);
+            assert!(text.ends_with("pwd"));
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains("pane %0"));
+        }
+    }
+
+    #[test]
+    fn legacy_capture_preserves_rows_and_known_modes_without_replaying_the_prompt() {
+        let (text, errors) = replay_capture(&[""]);
+        assert!(errors.is_empty());
         assert!(text.contains("\x1b[1;1H\x1b[0m0 jobs"));
         assert!(text.contains("\x1b[3;1H\x1b[0m[pi@host ~]$"));
         assert_eq!(text.matches("pi@host").count(), 1);

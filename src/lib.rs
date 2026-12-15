@@ -98,6 +98,9 @@ enum Action {
     ToggleWorkspace(WorkspaceId),
     SelectWorkspace(WorkspaceId),
     DeleteWorkspace(WorkspaceId),
+    MoveWorkspace(WorkspaceId, WorkspaceId),
+    MoveSession(WorkspaceId, u64, u64),
+    SwapTerminals(u64, u64),
     LocalAction(WorkspaceId, Box<Action>),
     OpenTmux(WorkspaceId, u64),
     SubmitName,
@@ -1623,6 +1626,19 @@ impl TypedActionView for Workspace {
             Action::WorkspaceField(index) => self.panel.select_field(index),
             Action::ToggleWorkspace(id) => self.toggle_workspace(id, ctx),
             Action::DeleteWorkspace(id) => self.delete_workspace(id, ctx),
+            Action::MoveWorkspace(id, neighbor) => self.move_workspace(id, neighbor, ctx),
+            Action::MoveSession(id, session, neighbor) => {
+                self.move_session(id, session, neighbor, ctx)
+            }
+            Action::SwapTerminals(tab, neighbor) => {
+                if self.tmux.is_none()
+                    && let (Some(from), Some(to)) = (self.index(tab), self.index(neighbor))
+                    && self.tabs[from].group == self.tabs[to].group
+                {
+                    self.tabs.swap(from, to);
+                }
+                self.panel.cancel();
+            }
             Action::SelectWorkspace(id) => {
                 self.select_workspace(id, ctx);
                 if self.restore_pending(id)
