@@ -18,7 +18,7 @@ use std::any::Any;
 use unicode_segmentation::UnicodeSegmentation;
 use warpui::{TypedActionView, color::ColorU, elements::*, text_layout::ClipConfig};
 
-use crate::settings::Colors;
+use crate::settings::{Colors, Preferences, SidebarSize};
 use crate::ssh;
 use crate::workspace::{self, WorkspaceConfig, WorkspaceId};
 
@@ -242,7 +242,7 @@ pub struct Panel {
     width: ResizableStateHandle,
     scroll: ClippedScrollStateHandle,
     controls: [MouseStateHandle; 5],
-    menu_items: [MouseStateHandle; 10],
+    menu_items: [MouseStateHandle; 13],
     remove_mouse: MouseStateHandle,
 }
 impl Default for Panel {
@@ -481,9 +481,10 @@ fn chevron(collapsed: bool) -> &'static str {
     }
 }
 
-fn tree_row_padding(expanded: bool) -> Padding {
+fn tree_row_padding(expanded: bool, scale: f32) -> Padding {
     // pane_row adds a one-pixel border, unlike the workspace title.
-    Padding::uniform(if expanded { 13. } else { 8. }).with_left(TREE_ICON_INSET - 1.)
+    Padding::uniform(scale * if expanded { 13. } else { 8. })
+        .with_left(TREE_ICON_INSET * scale - 1.)
 }
 
 fn button(
@@ -492,9 +493,19 @@ fn button(
     child: Box<dyn Element>,
     action: Action,
 ) -> Box<dyn Element> {
+    padded_button(colors, mouse, child, action, BUTTON_PADDING)
+}
+
+fn padded_button(
+    colors: Colors,
+    mouse: &MouseStateHandle,
+    child: Box<dyn Element>,
+    action: Action,
+    padding: f32,
+) -> Box<dyn Element> {
     Hoverable::new(mouse.clone(), move |state| {
         Container::new(child)
-            .with_uniform_padding(BUTTON_PADDING)
+            .with_uniform_padding(padding)
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
             .with_background_color(colors.overlay(if state.is_hovered() { 26 } else { 0 }))
             .finish()
@@ -1310,6 +1321,7 @@ impl Workspace {
 
     fn folder_header(&self, folder: &Folder, collapsed: bool) -> Box<dyn Element> {
         let colors = self.colors;
+        let scale = self.prefs.sidebar_size.factor();
         let id = folder.workspace.id;
         let active = self.workspace_id() == Some(id);
         let action = self.workspace_title_action(id);
@@ -1323,7 +1335,7 @@ impl Workspace {
         } else {
             (folder.workspace.name.clone(), false)
         };
-        let text = Text::new_inline(title, self.ui, 13.)
+        let text = Text::new_inline(title, self.ui, 13. * scale)
             .with_color(if active { colors.fg } else { colors.muted })
             .with_clip(ClipConfig::ellipsis());
         let text = if connected {
@@ -1336,14 +1348,14 @@ impl Workspace {
         };
         let title = Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_spacing(6.)
-            .with_child(icon(colors, "folder.svg", 16.))
+            .with_spacing(6. * scale)
+            .with_child(icon(colors, "folder.svg", 16. * scale))
             .with_child(Expanded::new(1., text.copyable()).finish())
             .finish();
         let title = Hoverable::new(folder.label.clone(), move |state| {
             Container::new(title)
-                .with_vertical_padding(6.)
-                .with_padding_left(TREE_ICON_INSET)
+                .with_vertical_padding(6. * scale)
+                .with_padding_left(TREE_ICON_INSET * scale)
                 .with_background_color(colors.overlay(
                     if state.is_hovered() || (active && collapsed) {
                         20
@@ -1357,8 +1369,8 @@ impl Workspace {
         .finish();
         let title = crate::hints::anchor(self, title, crate::hints::Target::Workspace(id));
         let add = Hoverable::new(folder.add.clone(), move |state| {
-            Container::new(icon(colors, "plus.svg", 14.))
-                .with_uniform_padding(5.)
+            Container::new(icon(colors, "plus.svg", 14. * scale))
+                .with_uniform_padding(5. * scale)
                 .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
                 .with_background_color(colors.overlay(if state.is_hovered() { 26 } else { 0 }))
                 .finish()
@@ -1372,11 +1384,12 @@ impl Workspace {
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_child(
                 SavePosition::new(
-                    button(
+                    padded_button(
                         colors,
                         &folder.toggle,
-                        icon(colors, chevron(collapsed), CHEVRON_SIZE),
+                        icon(colors, chevron(collapsed), CHEVRON_SIZE * scale),
                         Action::ToggleWorkspace(id),
+                        BUTTON_PADDING * scale,
                     ),
                     &format!("toggle_{key}"),
                 )
@@ -1724,6 +1737,7 @@ impl Workspace {
     ) -> Box<dyn Element> {
         let colors = self.colors;
         let foreground = self.source == Some(source);
+        let scale = self.prefs.sidebar_size.factor();
         let expanded = self.panel.expanded && matches!(target, Target::Tab(_));
         let tab = match target {
             Target::Tab(id) if foreground => Some(&self.tabs[self.index(id).unwrap()]),
@@ -1769,7 +1783,7 @@ impl Workspace {
             Some((_, s)) if editing => format!("{s}{}│", self.marked),
             _ => title.to_owned(),
         };
-        let title = Text::new_inline(title, self.ui, 12.)
+        let title = Text::new_inline(title, self.ui, 12. * scale)
             .with_clip(ClipConfig::ellipsis())
             .with_color(colors.fg);
         let title = match &self.panel.edit {
@@ -1780,11 +1794,11 @@ impl Workspace {
             Flex::row()
                 .with_main_axis_size(MainAxisSize::Min)
                 .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_spacing(5.)
+                .with_spacing(5. * scale)
                 .with_child(Shrinkable::new(1., title).finish())
                 .with_child(
                     SavePosition::new(
-                        Text::new_inline(format!("({count} panes)"), self.ui, 11.)
+                        Text::new_inline(format!("({count} panes)"), self.ui, 11. * scale)
                             .with_color(colors.muted)
                             .copyable(),
                         &if foreground {
@@ -1801,7 +1815,7 @@ impl Workspace {
             title
         };
         let subtitle = subtitle.map(|s| {
-            Text::new_inline(s, self.ui, if expanded { 12. } else { 10. })
+            Text::new_inline(s, self.ui, scale * if expanded { 12. } else { 10. })
                 .with_clip(ClipConfig::start())
                 .with_color(colors.muted)
                 .copyable()
@@ -1810,12 +1824,12 @@ impl Workspace {
             Flex::row()
                 .with_spacing(8.)
                 .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_child(icon(colors, image, 16.))
+                .with_child(icon(colors, image, 16. * scale))
                 .with_child(Expanded::new(1., title).finish())
                 .with_child(ConstrainedBox::new(detail).with_max_width(70.).finish())
                 .finish()
         } else {
-            layout::compact_content(icon(colors, image, 16.), title, subtitle)
+            layout::compact_content(icon(colors, image, 16. * scale), title, subtitle)
         };
         let scoped = move |action| {
             if foreground {
@@ -1834,7 +1848,7 @@ impl Workspace {
             };
             let row = layout::pane_row(
                 content,
-                tree_row_padding(expanded),
+                tree_row_padding(expanded, scale),
                 CornerRadius::default(),
                 state.is_hovered(),
                 selected,
@@ -2208,6 +2222,25 @@ impl Workspace {
             .with_vertical_padding(6.)
             .finish()
         };
+        let mut sizes = Flex::row();
+        for (i, (size, label)) in [
+            (SidebarSize::Small, "Small"),
+            (SidebarSize::Default, "Default"),
+            (SidebarSize::Large, "Large"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sizes.add_child(self.option(
+                10 + i,
+                label,
+                self.prefs.sidebar_size == size,
+                Action::Apply(Preferences {
+                    sidebar_size: size,
+                    ..self.prefs.clone()
+                }),
+            ));
+        }
         let mut col = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
@@ -2223,6 +2256,8 @@ impl Workspace {
                 self.option(1, "Expanded", p.expanded, Action::Density(true)),
                 Fill::Solid(colors.overlay(20)),
             ))
+            .with_child(header("Sidebar size"))
+            .with_child(sizes.finish())
             .with_child(header("Pane title as"));
         for (i, (field, label)) in FIELDS.into_iter().enumerate() {
             col.add_child(self.option(2 + i, label, p.primary == field, Action::Primary(field)));
@@ -2495,12 +2530,14 @@ impl Workspace {
 
     fn disclosure(&self, list: &crate::Disclosure, action: Action, key: &str) -> Box<dyn Element> {
         let collapsed = !list.expanded(&self.panel);
+        let scale = self.prefs.sidebar_size.factor();
         SavePosition::new(
-            button(
+            padded_button(
                 self.colors,
                 &list.mouse,
-                icon(self.colors, chevron(collapsed), CHEVRON_SIZE),
+                icon(self.colors, chevron(collapsed), CHEVRON_SIZE * scale),
                 action,
+                BUTTON_PADDING * scale,
             ),
             key,
         )
@@ -2510,10 +2547,11 @@ impl Workspace {
 
     fn tab_list(&self, source: crate::Source, tabs: &[Tab], groups: &[Group]) -> Box<dyn Element> {
         let colors = self.colors;
+        let scale = self.prefs.sidebar_size.factor();
         let foreground = self.source == Some(source);
         let mut list = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
-            .with_spacing(4.)
+            .with_spacing(4. * scale)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
         let mut last = None;
         for t in tabs.iter().filter(|t| self.matches(t)) {
@@ -2613,26 +2651,37 @@ impl Workspace {
             };
             list.add_child(
                 Container::new(row)
-                    .with_padding_left(group_indent + if has_panes { 0. } else { DISCLOSURE_WIDTH })
+                    .with_padding_left(
+                        scale * (group_indent + if has_panes { 0. } else { DISCLOSURE_WIDTH }),
+                    )
                     .finish(),
             );
             if has_panes && t.pane_list.expanded(&self.panel) {
                 for (i, id) in t.pane_ids().into_iter().enumerate() {
                     let child = t.pane(id);
                     let active = foreground && t.id == self.active && t.focused == id;
-                    let label =
-                        Text::new_inline(format!("{}  {}", i + 1, child.title), self.ui, 12.)
-                            .with_color(if active { colors.fg } else { colors.muted })
-                            .with_clip(ClipConfig::ellipsis())
-                            .copyable();
+                    let label = Text::new_inline(
+                        format!("{}  {}", i + 1, child.title),
+                        self.ui,
+                        12. * scale,
+                    )
+                    .with_color(if active { colors.fg } else { colors.muted })
+                    .with_clip(ClipConfig::ellipsis())
+                    .copyable();
                     let focus = if foreground {
                         Action::Focus(id)
                     } else {
                         Action::SourceAction(source, Box::new(Action::Focus(id)))
                     };
-                    let item = Container::new(button(colors, &child.mouse, label, focus))
-                        .with_background_color(colors.overlay(if active { 26 } else { 0 }))
-                        .finish();
+                    let item = Container::new(padded_button(
+                        colors,
+                        &child.mouse,
+                        label,
+                        focus,
+                        BUTTON_PADDING * scale,
+                    ))
+                    .with_background_color(colors.overlay(if active { 26 } else { 0 }))
+                    .finish();
                     list.add_child(
                         Container::new(
                             SavePosition::new(
@@ -2648,23 +2697,20 @@ impl Workspace {
                             .for_single_frame()
                             .finish(),
                         )
-                        .with_padding_left(group_indent + DISCLOSURE_WIDTH + 24.)
+                        .with_padding_left(scale * (group_indent + DISCLOSURE_WIDTH + 24.))
                         .finish(),
                     );
                 }
             }
         }
         Container::new(list.finish())
-            .with_padding_left(if source.connection == 0 {
-                TREE_INDENT
-            } else {
-                2. * TREE_INDENT
-            })
+            .with_padding_left(scale * TREE_INDENT * if source.connection == 0 { 1. } else { 2. })
             .finish()
     }
 
     pub fn sidebar(&self) -> Box<dyn Element> {
         let colors = self.colors;
+        let scale = self.prefs.sidebar_size.factor();
         if self.panel.hidden {
             return Flex::column()
                 .with_child(button(
@@ -2709,7 +2755,7 @@ impl Workspace {
             }
             let mut list = Flex::column()
                 .with_main_axis_size(MainAxisSize::Min)
-                .with_spacing(3.)
+                .with_spacing(3. * scale)
                 .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
                 .with_child(self.folder_header(folder, collapsed));
             if local_matches {
@@ -2731,17 +2777,17 @@ impl Workspace {
                         "tmux.svg",
                     )
                 } else {
-                    let label = Text::new_inline(name.clone(), self.ui, 12.)
+                    let label = Text::new_inline(name.clone(), self.ui, 12. * scale)
                         .with_color(colors.fg)
                         .with_clip(ClipConfig::ellipsis())
                         .copyable();
                     let content =
-                        layout::compact_content(icon(colors, "tmux.svg", 16.), label, None);
+                        layout::compact_content(icon(colors, "tmux.svg", 16. * scale), label, None);
                     let session = *session;
                     let row = Hoverable::new(mouse.clone(), move |state| {
                         layout::pane_row(
                             content,
-                            tree_row_padding(false),
+                            tree_row_padding(false, scale),
                             CornerRadius::default(),
                             state.is_hovered(),
                             selected,
@@ -2784,8 +2830,8 @@ impl Workspace {
                     session_row.add_child(
                         SavePosition::new(
                             Hoverable::new(view.tmux.add.clone(), move |state| {
-                                Container::new(icon(colors, "plus.svg", 14.))
-                                    .with_uniform_padding(4.)
+                                Container::new(icon(colors, "plus.svg", 14. * scale))
+                                    .with_uniform_padding(BUTTON_PADDING * scale)
                                     .with_background_color(colors.overlay(if state.is_hovered() {
                                         26
                                     } else {
@@ -2809,12 +2855,13 @@ impl Workspace {
                 list.add_child(
                     Container::new(session_row.finish())
                         .with_padding_left(
-                            TREE_INDENT
-                                + if windows.is_some() {
-                                    0.
-                                } else {
-                                    DISCLOSURE_WIDTH
-                                },
+                            scale
+                                * (TREE_INDENT
+                                    + if windows.is_some() {
+                                        0.
+                                    } else {
+                                        DISCLOSURE_WIDTH
+                                    }),
                         )
                         .finish(),
                 );

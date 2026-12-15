@@ -475,6 +475,35 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             app.update(|ctx| choose(ctx, fresh, "new_terminal"));
             wait().await;
+            let bounds = |ctx: &mut warpui::AppContext, window, name| {
+                ctx.element_position_by_id_at_last_frame(window, name).unwrap()
+            };
+            let (default_tab, default_peer, pane) = app.update(|ctx| {
+                let sizes = (bounds(ctx, id, "tab_2"), bounds(ctx, fresh, "tab_1"), bounds(ctx, fresh, "pane_1"));
+                choose(ctx, id, "view_options");
+                sizes
+            });
+            wait().await;
+            for (option, saved) in [("option_12_Large", "large"), ("option_10_Small", "small"), ("option_11_Default", "default")] {
+                app.update(|ctx| choose(ctx, id, option));
+                wait().await;
+                let prefs: serde_json::Value = serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+                assert_eq!(prefs["sidebar_size"], saved);
+                app.update(|ctx| {
+                    for (tab, baseline) in [(bounds(ctx, id, "tab_2"), default_tab), (bounds(ctx, fresh, "tab_1"), default_peer)] {
+                        match saved {
+                            "large" => assert!(tab.height() > baseline.height()),
+                            "small" => assert!(tab.height() < baseline.height()),
+                            _ => assert_eq!(tab, baseline),
+                        }
+                    }
+                    assert_eq!(bounds(ctx, fresh, "pane_1"), pane);
+                });
+            }
+            app.update(|ctx| {
+                ctx.simulate_window_event(key("escape"), id, ctx.presenter(id).unwrap());
+            });
+            wait().await;
             app.update(|ctx|{
                 assert_eq!(ctx.window_ids().count(),2);
                 let other=ctx.window_ids().find(|w|*w!=id).unwrap();

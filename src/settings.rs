@@ -352,6 +352,25 @@ impl LineSpacing {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarSize {
+    Small,
+    #[default]
+    Default,
+    Large,
+}
+
+impl SidebarSize {
+    pub(super) fn factor(self) -> f32 {
+        match self {
+            Self::Small => 0.875,
+            Self::Default => 1.,
+            Self::Large => 1.125,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
@@ -363,6 +382,7 @@ pub struct Preferences {
     pub cell: [u16; 2],
     pub window_size: [u16; 2],
     pub theme: Theme,
+    pub sidebar_size: SidebarSize,
     pub shell: Option<String>,
     pub login_shell: bool,
 }
@@ -379,6 +399,7 @@ impl Default for Preferences {
             cell: [8, 19],
             window_size: DEFAULT_SIZE,
             theme: Theme::Classic,
+            sidebar_size: SidebarSize::Default,
             shell: None,
             login_shell: true,
         }
