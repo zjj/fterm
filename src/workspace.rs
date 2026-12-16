@@ -49,6 +49,90 @@ pub(super) struct WorkspaceConfig {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh: Option<crate::ssh::Config>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<SavedCommand>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SavedCommand {
+    pub id: u64,
+    pub name: String,
+    pub script: String,
+    pub directory: String,
+    pub remote: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub embedded: bool,
+}
+
+impl SavedCommand {
+    pub fn new(name: &str, script: &str, directory: &str, remote: bool) -> Self {
+        Self {
+            id: WorkspaceId::new().0,
+            name: name.trim().into(),
+            script: script.into(),
+            directory: if directory.trim().is_empty() {
+                ""
+            } else {
+                directory
+            }
+            .into(),
+            remote,
+            embedded: false,
+        }
+    }
+
+    fn validate(&self, has_ssh: bool) -> Result<()> {
+        ensure!(
+            !self.name.is_empty() && !self.name.chars().any(char::is_control),
+            "Enter a command name."
+        );
+        ensure!(
+            !self.script.trim().is_empty()
+                && !self.script.chars().any(|ch| ch != '\t' && ch.is_control()),
+            "Enter a single-line shell command."
+        );
+        ensure!(
+            self.directory.is_empty()
+                || (self.directory.starts_with('/')
+                    && !self.directory.chars().any(char::is_control)),
+            "Enter an absolute working directory, or leave it blank for the home directory."
+        );
+        ensure!(!self.remote || has_ssh, "This workspace has no SSH target.");
+        ensure!(
+            !(self.embedded && self.remote),
+            "Embedded GUI requires a local command."
+        );
+        Ok(())
+    }
+
+    pub fn shell(
+        &self,
+        transport: Option<&crate::ssh::Transport>,
+    ) -> Result<alacritty_terminal::tty::Shell> {
+        ensure!(
+            self.remote == transport.is_some(),
+            "The command's execution target is unavailable."
+        );
+        let args = self.shell_args();
+        let (program, args) = if let Some(transport) = transport {
+            let mut ssh_args = transport.args(true);
+            ssh_args.push(crate::ssh::command_line("/bin/sh", args));
+            ("/usr/bin/ssh", ssh_args)
+        } else {
+            ("/bin/sh", args.into_iter().map(str::to_owned).collect())
+        };
+        Ok(alacritty_terminal::tty::Shell::new(program.into(), args))
+    }
+
+    fn shell_args(&self) -> [&str; 5] {
+        [
+            "-c",
+            r#"cd "${2:-${HOME:?}}" && exec /bin/sh -c "$1""#,
+            "fterm-command",
+            &self.script,
+            &self.directory,
+        ]
+    }
 }
 
 impl WorkspaceConfig {
@@ -57,6 +141,7 @@ impl WorkspaceConfig {
             id: WorkspaceId::new(),
             name: "Command".into(),
             ssh: None,
+            commands: vec![],
         }
     }
 }
@@ -175,6 +260,7 @@ impl Snapshot {
             id: WorkspaceId::LEGACY_TMUX,
             ssh: None,
             name,
+            commands: vec![],
         });
     }
 }
@@ -223,6 +309,7 @@ fn add_workspace(
         ssh,
         id: WorkspaceId::new(),
         name: name.trim().to_owned(),
+        commands: vec![],
     };
     snapshot.workspaces.push(workspace.clone());
     validate(&snapshot)?;
@@ -252,6 +339,48 @@ fn rename_workspace(file: &Path, id: WorkspaceId, name: &str) -> Result<String> 
 
 pub(super) fn remove(ctx: &AppContext, id: WorkspaceId) -> Result<()> {
     remove_workspace(&path(ctx), id)
+}
+
+pub(super) fn change_command(
+    ctx: &AppContext,
+    workspace: WorkspaceId,
+    existing: Option<u64>,
+    replacement: Option<SavedCommand>,
+) -> Result<Vec<SavedCommand>> {
+    change_saved_command(&path(ctx), workspace, existing, replacement)
+}
+
+fn change_saved_command(
+    file: &Path,
+    workspace: WorkspaceId,
+    existing: Option<u64>,
+    replacement: Option<SavedCommand>,
+) -> Result<Vec<SavedCommand>> {
+    let mut snapshot = load(file)?;
+    let commands = &mut snapshot
+        .workspaces
+        .iter_mut()
+        .find(|item| item.id == workspace)
+        .context("Workspace no longer exists.")?
+        .commands;
+    if let Some(id) = existing {
+        let index = commands
+            .iter()
+            .position(|command| command.id == id)
+            .context("Command no longer exists.")?;
+        if let Some(mut command) = replacement {
+            command.id = id;
+            commands[index] = command;
+        } else {
+            commands.remove(index);
+        }
+    } else {
+        commands.push(replacement.context("Missing command.")?);
+    }
+    let commands = commands.clone();
+    validate(&snapshot)?;
+    settings::save_json(&snapshot, file)?;
+    Ok(commands)
 }
 
 pub(super) fn move_workspace(
@@ -322,6 +451,16 @@ fn validate(snapshot: &Snapshot) -> Result<()> {
             "Enter a single-line workspace name."
         );
         ensure!(names.insert(&workspace.name), "Workspace already exists.");
+        let mut command_ids = HashSet::new();
+        let mut command_names = HashSet::new();
+        for command in &workspace.commands {
+            command.validate(workspace.ssh.is_some())?;
+            ensure!(command_ids.insert(command.id), "Duplicate command ID.");
+            ensure!(
+                command_names.insert(&command.name),
+                "Command name already exists."
+            );
+        }
     }
     for window in &snapshot.windows {
         if let Some(session) = &window.tmux_session {
@@ -354,6 +493,74 @@ fn old_snapshots_restore_only_active_tmux_sessions() {
         restored_windows(&load(&file).unwrap()),
         vec![(WorkspaceId::LEGACY_TMUX, "项目 A".into(), true)]
     );
+}
+
+#[test]
+fn saved_commands_persist_by_workspace_and_reject_invalid_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("workspace.json");
+    let first = add_workspace(&file, "First", None).unwrap().id;
+    let second = add_workspace(&file, "Second", None).unwrap().id;
+    let command = SavedCommand::new("Build", "printf 'a b' | wc -c", "/tmp", false);
+    change_saved_command(&file, first, None, Some(command.clone())).unwrap();
+    change_saved_command(&file, second, None, Some(command.clone())).unwrap();
+    rename_workspace(&file, first, "Renamed").unwrap();
+
+    let before = fs::read(&file).unwrap();
+    for invalid in [
+        SavedCommand::new("Other", "true", "", true),
+        SavedCommand::new("Other", "true", "relative", false),
+        SavedCommand::new("Build", "true", "", false),
+    ] {
+        assert!(change_saved_command(&file, first, None, Some(invalid)).is_err());
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+
+    let edited = SavedCommand::new("Test", "make test", "", false);
+    change_saved_command(&file, first, Some(command.id), Some(edited)).unwrap();
+    let saved = load(&file).unwrap();
+    assert_eq!(saved.workspaces[0].commands[0].id, command.id);
+    assert_eq!(saved.workspaces[0].commands[0].script, "make test");
+    change_saved_command(&file, first, Some(command.id), None).unwrap();
+    let saved = load(&file).unwrap();
+    assert!(saved.workspaces[0].commands.is_empty());
+    assert_eq!(saved.workspaces[1].commands, [command]);
+}
+
+#[test]
+fn embedded_commands_cannot_run_on_a_remote_target() {
+    let mut command = SavedCommand::new("Editor", "editor", "", true);
+    assert!(command.validate(true).is_ok());
+    command.embedded = true;
+    assert!(command.validate(true).is_err());
+    command.remote = false;
+    assert!(command.validate(true).is_ok());
+}
+
+#[test]
+fn saved_command_preserves_shell_text_in_remote_quoting_and_requires_its_target() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("a space ' and \\");
+    fs::create_dir(&cwd).unwrap();
+    let command = SavedCommand::new(
+        "Check",
+        r#"printf '%s\n' 'a\b' | wc -l; printf '%s\n' "${PWD##*/}"; exit 7"#,
+        cwd.to_str().unwrap(),
+        true,
+    );
+    assert!(command.shell(None).is_err());
+    let line = crate::ssh::command_line("/bin/sh", command.shell_args());
+    let output = Command::new("/bin/sh")
+        .args(["-c", &line])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    let text = String::from_utf8(output.stdout).unwrap();
+    let (count, name) = text.split_once('\n').unwrap();
+    assert_eq!(count.trim(), "1");
+    assert_eq!(name.strip_suffix('\n').unwrap(), cwd.file_name().unwrap());
 }
 
 #[test]

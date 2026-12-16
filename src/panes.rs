@@ -162,6 +162,12 @@ impl PaneNode {
                 .with_cursor(Cursor::IBeam)
                 .with_propagate_drag()
                 .finish();
+                #[cfg(target_os = "linux")]
+                let grid = if let Some(gui) = &pane.gui {
+                    gui.view(grid, *id, focused, terminal_input)
+                } else {
+                    grid
+                };
                 let pane = if workspace.tmux.is_some() || tab.panes.len() == 1 {
                     grid
                 } else {

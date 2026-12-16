@@ -751,6 +751,200 @@ pub fn run() -> anyhow::Result<()> {
                     ctx.windows()
                         .close_window(remote, TerminationMode::ForceTerminate);
                 });
+                let command_dir = dir.path().join("command cwd");
+                std::fs::create_dir(&command_dir).unwrap();
+                let result = command_dir.join("result");
+                let catalog_with_ssh = serde_json::json!({
+                    "version": 4,
+                    "windows": [],
+                    "workspaces": [{"id": 42, "name": "Tools", "ssh": {
+                        "host": "unavailable.invalid", "user": "", "port": null
+                    }}]
+                });
+                std::fs::write(&catalog, catalog_with_ssh.to_string()).unwrap();
+                wait_for(|| app.update(|ctx| !ctx.window_ids().any(|id| id == remote))).await;
+                let tools = app.update(|ctx| {
+                    fterm::open(ctx, None, false);
+                    ctx.window_ids().find(|&id| id != window_id).unwrap()
+                });
+                let add = "add_fterm-ws-000000000000002a";
+                wait_for(|| app.update(|ctx| visible(ctx, tools, add))).await;
+                app.update(|ctx| click(ctx, tools, add));
+                wait_for(|| app.update(|ctx| visible(ctx, tools, "new_command"))).await;
+                app.update(|ctx| click(ctx, tools, "new_command"));
+                wait_for(|| app.update(|ctx| visible(ctx, tools, "local_workspace"))).await;
+                app.update(|ctx| {
+                    click(ctx, tools, "local_workspace");
+                    for event in [
+                        Event::TypedCharacters { chars: "Build".into() },
+                        key("tab", None),
+                        Event::TypedCharacters { chars: "pwd > result; printf 'build failed\\n'; exit 7".into() },
+                        key("tab", None),
+                        Event::TypedCharacters { chars: command_dir.to_str().unwrap().into() },
+                        key("enter", None),
+                    ] {
+                        assert!(ctx.simulate_window_event(event, tools, ctx.presenter(tools).unwrap()));
+                    }
+                });
+                wait_for(|| app.update(|ctx| !visible(ctx, tools, "popup"))).await;
+                let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
+                let command = &saved["workspaces"][0]["commands"][0];
+                assert_eq!(command["remote"], false);
+                let row = format!("command_fterm-ws-000000000000002a_{}", command["id"]);
+                let peer = app.update(|ctx| {
+                    fterm::open(ctx, None, false);
+                    ctx.window_ids().find(|&id| id != window_id && id != tools).unwrap()
+                });
+                let toggle = "toggle_fterm-ws-000000000000002a";
+                wait_for(|| app.update(|ctx| visible(ctx, peer, toggle))).await;
+                app.update(|ctx| click(ctx, peer, toggle));
+                wait_for(|| app.update(|ctx| visible(ctx, peer, &row))).await;
+                assert!(!result.exists(), "saving and reopening must not run a command");
+                app.update(|ctx| click(ctx, peer, &row));
+                wait_for(|| app.update(|ctx| visible(ctx, peer, "command_exited"))).await;
+                assert_eq!(std::fs::read_to_string(&result).unwrap().trim(), command_dir.canonicalize().unwrap().to_str().unwrap());
+                app.update(|ctx| {
+                    assert!(visible(ctx, peer, "pane_1"));
+                    assert!(!visible(ctx, peer, "error_ok"));
+                    right_click(ctx, peer, &row, false);
+                });
+                wait_for(|| app.update(|ctx| visible(ctx, peer, "edit_command"))).await;
+                app.update(|ctx| click(ctx, peer, "edit_command"));
+                wait_for(|| app.update(|ctx| visible(ctx, peer, "remote_workspace"))).await;
+                app.update(|ctx| {
+                    click(ctx, peer, "remote_workspace");
+                    assert!(ctx.simulate_window_event(key("enter", None), peer, ctx.presenter(peer).unwrap()));
+                });
+                wait_for(|| app.update(|ctx| !visible(ctx, peer, "popup"))).await;
+                std::fs::remove_file(&result).unwrap();
+                app.update(|ctx| click(ctx, peer, &row));
+                wait_for(|| app.update(|ctx| visible(ctx, peer, "error_ok"))).await;
+                assert!(!result.exists(), "failed SSH must not run the command locally");
+                app.update(|ctx| click(ctx, peer, "error_ok"));
+                wait_for(|| app.update(|ctx| !visible(ctx, peer, "popup"))).await;
+                app.update(|ctx| right_click(ctx, peer, &row, false));
+                wait_for(|| app.update(|ctx| visible(ctx, peer, "delete_command"))).await;
+                app.update(|ctx| click(ctx, peer, "delete_command"));
+                wait_for(|| app.update(|ctx| !visible(ctx, peer, &row) && !visible(ctx, tools, &row))).await;
+                if std::process::Command::new("python3")
+                    .args(["-c", "import gi; gi.require_version('Gtk', '4.0'); from gi.repository import Gtk"])
+                    .output().is_ok_and(|output| output.status.success())
+                {
+                    std::fs::write(command_dir.join("demo.py"), r#"
+import gi
+gi.require_version('Gtk', '4.0')
+from gi.repository import Gtk, Gdk, GLib
+from pathlib import Path
+import os
+Path('display').write_text(os.environ['WAYLAND_DISPLAY'])
+loop = GLib.MainLoop()
+window = Gtk.Window()
+style = Gtk.CssProvider()
+style.load_from_data(b'button { background: #f4019f; }')
+Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), style, 800)
+button = Gtk.Button()
+button.connect('clicked', lambda *_: Path('clicked').touch())
+keys = Gtk.EventControllerKey()
+def pressed(controller, sym, code, state):
+    Path('key').write_text(Gdk.keyval_name(sym))
+    loop.quit()
+    return True
+keys.connect('key-pressed', pressed)
+window.add_controller(keys)
+window.set_child(button)
+window.present()
+def measure():
+    Path('width').write_text(str(window.get_width()))
+    return True
+GLib.timeout_add(50, measure)
+loop.run()
+window.destroy()
+"#).unwrap();
+                    app.update(|ctx| click(ctx, peer, add));
+                    wait_for(|| app.update(|ctx| visible(ctx, peer, "new_command"))).await;
+                    app.update(|ctx| click(ctx, peer, "new_command"));
+                    wait_for(|| app.update(|ctx| visible(ctx, peer, "local_workspace"))).await;
+                    app.update(|ctx| click(ctx, peer, "local_workspace"));
+                    wait_for(|| app.update(|ctx| visible(ctx, peer, "command_gui"))).await;
+                    app.update(|ctx| {
+                        click(ctx, peer, "command_gui");
+                        for event in [
+                            Event::TypedCharacters { chars: "GTK".into() },
+                            key("tab", None),
+                            Event::TypedCharacters { chars: "python3 demo.py 2>gtk.log".into() },
+                            key("tab", None),
+                            Event::TypedCharacters { chars: command_dir.to_str().unwrap().into() },
+                            key("enter", None),
+                        ] {
+                            assert!(ctx.simulate_window_event(event, peer, ctx.presenter(peer).unwrap()));
+                        }
+                    });
+                    wait_for(|| app.update(|ctx| !visible(ctx, peer, "popup"))).await;
+                    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
+                    let command = &saved["workspaces"][0]["commands"][0];
+                    assert_eq!(command["embedded"], true);
+                    let gui = format!("command_fterm-ws-000000000000002a_{}", command["id"]);
+                    app.update(|ctx| click(ctx, peer, &gui));
+                    let surface = "embedded_2";
+                    wait_for(|| app.update(|ctx| {
+                        assert!(!visible(ctx, peer, "error_ok"), "embedded display failed");
+                        if visible(ctx, peer, "tab_2") && visible(ctx, peer, "command_exited") {
+                            panic!("GTK exited early: {:?}", std::fs::read_to_string(command_dir.join("gtk.log")));
+                        }
+                        visible(ctx, peer, surface)
+                    })).await;
+                    let display = std::fs::read_to_string(command_dir.join("display")).unwrap();
+                    assert!(display.starts_with("fterm-"));
+                    let socket = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join(display);
+                    assert!(socket.exists());
+                    while rx.try_recv().is_ok() {}
+                    wait_for(|| {
+                        if let Ok(mut frame) = rx.try_recv() {
+                            frame.ensure_rgba();
+                            let pixel = |x: usize| {
+                                let start = (frame.height as usize / 2 * frame.width as usize + x) * 4;
+                                &frame.data[start..start + 3]
+                            };
+                            if pixel(frame.width as usize * 2 / 3) == [244, 1, 159] {
+                                assert_ne!(pixel(12), [244, 1, 159]);
+                                return true;
+                            }
+                        }
+                        app.update(|ctx| { capture(ctx, peer); ctx.invalidate_all_views(); });
+                        false
+                    }).await;
+                    let gtk_width = || std::fs::read_to_string(command_dir.join("width")).ok()?.parse::<i32>().ok();
+                    let pane_width = app.update(|ctx| ctx.element_position_by_id_at_last_frame(peer, surface).unwrap().width() as i32);
+                    wait_for(|| gtk_width().is_some_and(|w| (w - pane_width).abs() < 10)).await;
+                    let toggle_sidebar = |ctx: &mut warpui::AppContext| {
+                        ctx.simulate_window_event(key("ctrl-shift-B", Some("b")), peer, ctx.presenter(peer).unwrap());
+                    };
+                    app.update(toggle_sidebar);
+                    wait_for(|| gtk_width().is_some_and(|w| w > pane_width + 100)).await;
+                    app.update(toggle_sidebar);
+                    wait_for(|| gtk_width().is_some_and(|w| (w - pane_width).abs() < 10)).await;
+                    app.update(|ctx| click(ctx, peer, "tab_1"));
+                    wait_for(|| app.update(|ctx| !visible(ctx, peer, surface))).await;
+                    app.update(|ctx| click(ctx, peer, "tab_2"));
+                    wait_for(|| app.update(|ctx| visible(ctx, peer, surface))).await;
+                    app.update(|ctx| click(ctx, peer, surface));
+                    wait_for(|| command_dir.join("clicked").exists()).await;
+                    app.update(|ctx| {
+                        ctx.simulate_window_event(key("q", Some("q")), peer, ctx.presenter(peer).unwrap());
+                    });
+                    wait_for(|| app.update(|ctx| visible(ctx, peer, "command_exited") && !visible(ctx, peer, surface))).await;
+                    assert_eq!(std::fs::read_to_string(command_dir.join("key")).unwrap(), "q");
+                    app.update(|ctx| {
+                        ctx.simulate_window_event(key("ctrl-shift-W", Some("w")), peer, ctx.presenter(peer).unwrap());
+                    });
+                    wait_for(|| !socket.exists()).await;
+                    println!("Embedded GTK pixels, resize, tab switching, pointer, keyboard and cleanup passed");
+                }
+                app.update(|ctx| {
+                    assert!(visible(ctx, peer, "command_exited"));
+                    ctx.windows().close_window(peer, TerminationMode::ForceTerminate);
+                    ctx.windows().close_window(tools, TerminationMode::ForceTerminate);
+                });
                 app.update(|ctx| {
                     let pane = ctx
                         .element_position_by_id_at_last_frame(window_id, "pane_2")

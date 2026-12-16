@@ -132,17 +132,33 @@ impl Transport {
     }
 
     pub fn tmux(&self, local: &Command) -> Command {
-        // OpenSSH sends a single command string to the remote login shell.
-        let mut line = String::from("tmux");
-        for arg in local.get_args() {
-            line.push_str(" '");
-            line.push_str(&arg.to_string_lossy().replace('\'', "'\\''"));
-            line.push('\'');
-        }
         let mut cmd = Command::new("/usr/bin/ssh");
-        cmd.args(self.args(false)).arg(line);
+        cmd.args(self.args(false)).arg(command_line(
+            "tmux",
+            local.get_args().map(|arg| arg.to_string_lossy()),
+        ));
         cmd
     }
+}
+
+pub(super) fn command_line(
+    program: &str,
+    args: impl IntoIterator<Item = impl AsRef<str>>,
+) -> String {
+    // OpenSSH passes a single command string to the remote login shell.
+    let mut line = program.to_owned();
+    for arg in args {
+        line.push_str(" '");
+        for ch in arg.as_ref().chars() {
+            match ch {
+                '\'' => line.push_str("'\\''"),
+                '\\' => line.push_str("'\\\\'"),
+                _ => line.push(ch),
+            }
+        }
+        line.push('\'');
+    }
+    line
 }
 
 pub(super) struct Connection {

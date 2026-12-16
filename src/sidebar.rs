@@ -15,12 +15,12 @@ use crate::{
     workspace::Close,
 };
 use pathfinder_geometry::vector::{Vector2F, vec2f};
-use std::any::Any;
+use std::{any::Any, collections::HashMap};
 use warpui::{TypedActionView, color::ColorU, elements::*, text_layout::ClipConfig};
 
 use crate::settings::{Colors, Preferences, SidebarSize};
 use crate::ssh;
-use crate::workspace::{self, WorkspaceConfig, WorkspaceId};
+use crate::workspace::{self, SavedCommand, WorkspaceConfig, WorkspaceId};
 
 pub(super) trait CopyableText {
     fn copyable(self) -> Box<dyn Element>;
@@ -70,6 +70,8 @@ pub(super) enum Menu {
     Session(WorkspaceId, u64, Vector2F),
     NewWorkspace,
     RenameWorkspace(WorkspaceId),
+    EditCommand(WorkspaceId, Option<u64>),
+    Command(WorkspaceId, u64, Vector2F),
     NewTmux(WorkspaceId),
     NewTab(Vector2F),
     NameTab(Option<WorkspaceId>),
@@ -180,6 +182,7 @@ struct Folder {
     label: MouseStateHandle,
     add: MouseStateHandle,
     sessions: Vec<(u64, String, MouseStateHandle)>,
+    command_mouse: HashMap<u64, MouseStateHandle>,
     request: u64,
     error: Option<String>,
 }
@@ -190,6 +193,11 @@ impl Folder {
     }
 
     fn new(workspace: WorkspaceConfig, collapsed: bool) -> Self {
+        let command_mouse = workspace
+            .commands
+            .iter()
+            .map(|command| (command.id, Default::default()))
+            .collect();
         Self {
             workspace,
             connection: None,
@@ -200,9 +208,19 @@ impl Folder {
             label: Default::default(),
             add: Default::default(),
             sessions: Vec::new(),
+            command_mouse,
             request: 0,
             error: None,
         }
+    }
+
+    fn set_commands(&mut self, commands: &[SavedCommand]) {
+        self.command_mouse
+            .retain(|id, _| commands.iter().any(|command| command.id == *id));
+        for command in commands {
+            self.command_mouse.entry(command.id).or_default();
+        }
+        self.workspace.commands = commands.to_vec();
     }
 }
 
@@ -225,7 +243,8 @@ pub struct Panel {
     error_selection: SelectionHandle,
     pub(super) selected_error_text: Option<String>,
     remote: bool,
-    ssh_fields: [Input; 3],
+    embedded: bool,
+    form_fields: [Input; 3],
     field: usize,
     pub name_input: Input,
     pub session_error: Option<String>,
@@ -256,7 +275,8 @@ impl Default for Panel {
             selected_error_text: None,
             name_input: Input::default(),
             remote: false,
-            ssh_fields: Default::default(),
+            embedded: false,
+            form_fields: Default::default(),
             field: 0,
             session_error: None,
             folders: Vec::new(),
@@ -324,7 +344,7 @@ impl Panel {
     pub(super) fn new_workspace(&mut self) {
         self.cancel();
         self.remote = false;
-        self.ssh_fields = Default::default();
+        self.form_fields = Default::default();
         self.name_input = Input::default();
         self.session_error = None;
         self.menu = Some(Menu::NewWorkspace);
@@ -339,6 +359,55 @@ impl Panel {
         });
     }
 
+    pub(super) fn saved_command(&self, workspace: WorkspaceId, id: u64) -> Option<&SavedCommand> {
+        self.folders
+            .iter()
+            .find(|folder| folder.workspace.id == workspace)?
+            .workspace
+            .commands
+            .iter()
+            .find(|command| command.id == id)
+    }
+
+    pub(super) fn edit_command(&mut self, workspace: WorkspaceId, id: Option<u64>) {
+        let command = id.and_then(|id| self.saved_command(workspace, id)).cloned();
+        self.cancel();
+        if id.is_some() && command.is_none() {
+            self.report_error("Command no longer exists.".into());
+            return;
+        }
+        self.name_input = Input::default();
+        self.form_fields = Default::default();
+        self.remote = self.is_remote(workspace);
+        self.embedded = false;
+        if let Some(command) = command {
+            self.name_input = Input::from(command.name.as_str());
+            self.form_fields[0] = Input::from(command.script.as_str());
+            self.form_fields[1] = Input::from(command.directory.as_str());
+            self.remote = command.remote;
+            self.embedded = command.embedded;
+        }
+        self.session_error = None;
+        self.menu = Some(Menu::EditCommand(workspace, id));
+    }
+
+    pub(super) fn set_command_target(&mut self, remote: bool) {
+        if let Some(Menu::EditCommand(workspace, _)) = self.menu {
+            self.remote = remote && self.is_remote(workspace);
+            if self.remote {
+                self.embedded = false;
+            }
+            self.session_error = None;
+        }
+    }
+
+    pub(super) fn set_embedded(&mut self, embedded: bool) {
+        if matches!(self.menu, Some(Menu::EditCommand(..))) && !self.remote {
+            self.embedded = embedded;
+            self.session_error = None;
+        }
+    }
+
     pub(super) fn select_field(&mut self, index: usize) {
         if index != self.field {
             self.name_field().cancel_drag();
@@ -351,13 +420,22 @@ impl Panel {
         if self.field == 0 {
             &mut self.name_input
         } else {
-            &mut self.ssh_fields[self.field - 1]
+            &mut self.form_fields[self.field - 1]
         }
     }
 
     pub(super) fn next_field(&mut self, backwards: bool) {
-        if self.remote && matches!(self.menu, Some(Menu::NewWorkspace)) {
-            self.select_field((self.field + if backwards { 3 } else { 1 }) % 4);
+        let count = self.form_field_count();
+        if count > 1 {
+            self.select_field((self.field + if backwards { count - 1 } else { 1 }) % count);
+        }
+    }
+
+    fn form_field_count(&self) -> usize {
+        match self.menu {
+            Some(Menu::NewWorkspace) if self.remote => 4,
+            Some(Menu::EditCommand(..)) => 3,
+            _ => 1,
         }
     }
 
@@ -447,6 +525,7 @@ impl Panel {
             Some(
                 Menu::NewWorkspace
                     | Menu::RenameWorkspace(_)
+                    | Menu::EditCommand(..)
                     | Menu::NewTmux(_)
                     | Menu::NameTab(_)
                     | Menu::NameGroup(_)
@@ -535,16 +614,26 @@ impl Workspace {
     ) -> bool {
         let id = match *action {
             Action::SelectWorkspace(id)
-            | Action::SourceAction(
+            | Action::OpenTmux(id, _)
+            | Action::Menu(Menu::NameTab(Some(id)) | Menu::NewTmux(id)) => id,
+            Action::SourceAction(
                 Source {
                     workspace: id,
                     connection: 0,
                 },
-                _,
-            )
-            | Action::OpenTmux(id, _)
-            | Action::Menu(Menu::NameTab(Some(id)) | Menu::NewTmux(id)) => id,
-            Action::ToggleWorkspace(id) if self.panel.folder(id).collapsed => id,
+                ref action,
+            ) if matches!(**action, Action::Add) => id,
+            Action::RunCommand(id, ref command)
+                if command.remote && self.panel.saved_command(id, command.id) == Some(command) =>
+            {
+                id
+            }
+            Action::ToggleWorkspace(id)
+                if self.panel.folder(id).collapsed
+                    && self.panel.folder(id).workspace.commands.is_empty() =>
+            {
+                id
+            }
             Action::Add => match self.workspace_id() {
                 Some(id) => id,
                 None => return false,
@@ -567,11 +656,19 @@ impl Workspace {
             return false;
         }
         // A selection made during authentication supersedes the initial folder expansion.
-        folder.pending_ssh = Some((previous, action.clone()));
-        if folder.connection.is_some() {
+        let superseded = folder.pending_ssh.replace((previous, action.clone()));
+        let connecting = folder.connection.is_some();
+        if let Some((_, Action::RunCommand(_, old))) = superseded
+            && !matches!(action, Action::RunCommand(_, command) if *command == old)
+        {
+            self.panel
+                .report_workspace_error(id, format!("Command was not started: {}", old.name));
+        }
+        if connecting {
             return true;
         }
         let (connection, events) = ssh::Connection::start(config);
+        let folder = self.panel.folder_mut(id);
         folder.connection = Some(connection);
         folder.error = None;
         ctx.spawn_stream_local(
@@ -586,7 +683,9 @@ impl Workspace {
                         folder.connection = None;
                         folder.request += 1;
                         folder.sessions.clear();
-                        folder.collapsed = true;
+                        if folder.workspace.commands.is_empty() {
+                            folder.collapsed = true;
+                        }
                         folder.error = None;
                         view.panel.report_workspace_error(id, format!("{err:#}"));
                     }
@@ -596,10 +695,15 @@ impl Workspace {
                         if !folder.collapsed {
                             view.refresh_sessions(id, ctx);
                         }
-                        if let Some((previous, action)) = pending
-                            && view.workspace_id() == previous
-                        {
-                            view.handle_action(&action, ctx);
+                        if let Some((previous, action)) = pending {
+                            if view.workspace_id() == previous {
+                                view.handle_action(&action, ctx);
+                            } else if let Action::RunCommand(_, command) = action {
+                                view.panel.report_workspace_error(id, format!(
+                                    "Command was not started because the active workspace changed: {}",
+                                    command.name
+                                ));
+                            }
                         }
                     }
                 }
@@ -786,6 +890,8 @@ impl Workspace {
                 Menu::Workspace(target, _)
                     | Menu::WorkspaceAdd(target, _)
                     | Menu::RenameWorkspace(target)
+                    | Menu::EditCommand(target, _)
+                    | Menu::Command(target, ..)
                     | Menu::NewTmux(target)
                     | Menu::NameTab(Some(target))
                     | Menu::Session(target, ..)
@@ -796,7 +902,7 @@ impl Workspace {
         }
     }
 
-    fn update_workspace_order(
+    fn update_workspace_panels(
         &mut self,
         ctx: &mut warpui::ViewContext<Self>,
         update: impl Fn(&mut Panel),
@@ -826,7 +932,7 @@ impl Workspace {
     ) {
         self.panel.cancel();
         match workspace::move_workspace(ctx, id, neighbor) {
-            Ok(order) => self.update_workspace_order(ctx, |panel| {
+            Ok(order) => self.update_workspace_panels(ctx, |panel| {
                 panel.folders.sort_by_key(|folder| {
                     order
                         .iter()
@@ -908,8 +1014,52 @@ impl Workspace {
         .collect()
     }
 
+    pub(super) fn remove_command(
+        &mut self,
+        workspace: WorkspaceId,
+        id: u64,
+        ctx: &mut warpui::ViewContext<Self>,
+    ) {
+        self.panel.cancel();
+        match workspace::change_command(ctx, workspace, Some(id), None) {
+            Ok(commands) => self.sync_commands(workspace, &commands, ctx),
+            Err(error) => self
+                .panel
+                .report_error(format!("Cannot delete command: {error:#}")),
+        }
+    }
+
+    fn sync_commands(
+        &mut self,
+        workspace: WorkspaceId,
+        commands: &[SavedCommand],
+        ctx: &mut warpui::ViewContext<Self>,
+    ) {
+        self.update_workspace_panels(ctx, |panel| {
+            if let Some(folder) = panel.find_folder_mut(workspace) {
+                folder.set_commands(commands);
+            }
+        });
+    }
+
     pub(super) fn submit_name(&mut self, ctx: &mut warpui::ViewContext<Self>) {
         let name = self.panel.name_input.as_str().trim();
+        if let Some(Menu::EditCommand(id, existing)) = self.panel.menu {
+            let [script, directory, _] = &self.panel.form_fields;
+            let mut command =
+                SavedCommand::new(name, script.as_str(), directory.as_str(), self.panel.remote);
+            command.embedded = self.panel.embedded;
+            match workspace::change_command(ctx, id, existing, Some(command)) {
+                Ok(commands) => {
+                    self.sync_commands(id, &commands, ctx);
+                    self.panel.reveal_workspace(id);
+                    self.panel.cancel();
+                    self.marked.clear();
+                }
+                Err(error) => self.panel.session_error = Some(format!("{error:#}")),
+            }
+            return;
+        }
         if let Some(Menu::RenameWorkspace(id)) = self.panel.menu {
             match workspace::rename(ctx, id, name) {
                 Ok(name) => {
@@ -938,7 +1088,7 @@ impl Workspace {
         }
         if matches!(self.panel.menu, Some(Menu::NewWorkspace)) {
             let ssh = if self.panel.remote {
-                let [host, user, port] = &self.panel.ssh_fields;
+                let [host, user, port] = &self.panel.form_fields;
                 let port = match port.as_str().trim() {
                     "" => None,
                     value => match value.parse() {
@@ -1064,14 +1214,21 @@ impl Workspace {
             col = col.with_spacing(6.);
             let tmux = matches!(menu, Menu::NewTmux(_));
             let rename = matches!(menu, Menu::RenameWorkspace(_));
-            if matches!(menu, Menu::NewWorkspace) {
+            let command = matches!(menu, Menu::EditCommand(..));
+            let command_target =
+                matches!(menu, Menu::EditCommand(id, _) if self.panel.is_remote(id));
+            if matches!(menu, Menu::NewWorkspace) || command_target {
                 let mut types = Flex::row().with_spacing(8.);
                 for (i, title) in ["Local", "Remote (SSH)"].into_iter().enumerate() {
                     let active = self.panel.remote == (i == 1);
                     types.add_child(item(
                         &mouse[2 + i],
                         format!("{} {title}", if active { "●" } else { "○" }),
-                        Action::WorkspaceType(i == 1),
+                        if command_target {
+                            Action::CommandTarget(i == 1)
+                        } else {
+                            Action::WorkspaceType(i == 1)
+                        },
                         if i == 1 {
                             "remote_workspace"
                         } else {
@@ -1081,9 +1238,28 @@ impl Workspace {
                 }
                 col.add_child(types.finish());
             }
+            if command && !self.panel.remote && (cfg!(target_os = "linux") || self.panel.embedded) {
+                let mut modes = Flex::row().with_spacing(8.);
+                for (i, title) in ["Terminal", "Embedded GUI"].into_iter().enumerate() {
+                    let active = self.panel.embedded == (i == 1);
+                    modes.add_child(item(
+                        &mouse[4 + i],
+                        format!("{} {title}", if active { "●" } else { "○" }),
+                        Action::CommandEmbedded(i == 1),
+                        if i == 1 {
+                            "command_gui"
+                        } else {
+                            "command_terminal"
+                        },
+                    ));
+                }
+                col.add_child(modes.finish());
+            }
             col.add_child(label(
                 if matches!(menu, Menu::NewWorkspace) {
                     "Workspace name"
+                } else if command {
+                    "Command name"
                 } else if rename {
                     "New workspace name"
                 } else if tmux {
@@ -1095,20 +1271,23 @@ impl Workspace {
                 }
                 .into(),
             ));
-            let remote = self.panel.remote && matches!(menu, Menu::NewWorkspace);
-            for i in 0..if remote { 4 } else { 1 } {
+            for i in 0..self.panel.form_field_count() {
                 let value = if i == 0 {
                     &self.panel.name_input
                 } else {
                     col.add_child(label(
-                        [
-                            "SSH host or config alias",
-                            "User (optional)",
-                            "Port (optional)",
-                        ][i - 1]
-                            .into(),
+                        if command {
+                            ["Shell command (/bin/sh)", "Absolute directory (optional)"][i - 1]
+                        } else {
+                            [
+                                "SSH host or config alias",
+                                "User (optional)",
+                                "Port (optional)",
+                            ][i - 1]
+                        }
+                        .into(),
                     ));
-                    &self.panel.ssh_fields[i - 1]
+                    &self.panel.form_fields[i - 1]
                 };
                 let active = i == self.panel.field;
                 let input = value.view(
@@ -1155,7 +1334,13 @@ impl Workspace {
             let actions = self.dialog_actions(
                 ("Cancel  Esc", cancel, Action::Dismiss),
                 (
-                    if rename { "Rename  ↩" } else { "Create  ↩" },
+                    if command {
+                        "Save  ↩"
+                    } else if rename {
+                        "Rename  ↩"
+                    } else {
+                        "Create  ↩"
+                    },
                     submit,
                     Action::SubmitName,
                 ),
@@ -1186,6 +1371,14 @@ impl Workspace {
                     Action::Menu(Menu::NewTmux(id)),
                     "new_tmux",
                 ));
+                if self.persistent {
+                    col.add_child(item(
+                        &mouse[3],
+                        "New Command…".into(),
+                        Action::Menu(Menu::EditCommand(id, None)),
+                        "new_command",
+                    ));
+                }
             } else {
                 let summary = if self.panel.transport(id).is_err() {
                     if folder.connection.is_some() {
@@ -1238,6 +1431,19 @@ impl Workspace {
                     }
                 }
             }
+        } else if let Menu::Command(workspace, command, _) = menu {
+            col.add_child(item(
+                &mouse[0],
+                "Edit Command…".into(),
+                Action::Menu(Menu::EditCommand(workspace, Some(command))),
+                "edit_command",
+            ));
+            col.add_child(item(
+                &mouse[1],
+                "Delete Command".into(),
+                Action::RemoveCommand(workspace, command),
+                "delete_command",
+            ));
         } else if let Menu::NewTab(_) = menu {
             col.add_child(item(&mouse[0], "New Tab".into(), Action::Add, "new_tab"));
             col.add_child(item(
@@ -2426,11 +2632,13 @@ impl Workspace {
             )
         };
         let (body, position) = match menu {
-            Menu::Workspace(_, pos) | Menu::WorkspaceAdd(_, pos) | Menu::NewTab(pos) => {
-                (self.creation_menu(menu), at(pos))
-            }
+            Menu::Workspace(_, pos)
+            | Menu::WorkspaceAdd(_, pos)
+            | Menu::Command(_, _, pos)
+            | Menu::NewTab(pos) => (self.creation_menu(menu), at(pos)),
             Menu::NewWorkspace
             | Menu::RenameWorkspace(_)
+            | Menu::EditCommand(..)
             | Menu::NewTmux(_)
             | Menu::NameTab(_)
             | Menu::NameGroup(_) => (
@@ -2798,6 +3006,68 @@ impl Workspace {
                 .with_spacing(3. * scale)
                 .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
                 .with_child(self.folder_header(folder, collapsed));
+            if !collapsed && query.is_empty() && !folder.workspace.commands.is_empty() {
+                let mut commands =
+                    Flex::column().with_cross_axis_alignment(CrossAxisAlignment::Stretch);
+                commands.add_child(
+                    Text::new_inline("Commands", self.ui, 11. * scale)
+                        .with_color(colors.muted)
+                        .finish(),
+                );
+                for command in &folder.workspace.commands {
+                    let target = if command.embedded {
+                        "GUI"
+                    } else if command.remote {
+                        "SSH"
+                    } else {
+                        "Local"
+                    };
+                    let label = Text::new_inline(
+                        format!("{target} · {}", command.name),
+                        self.ui,
+                        12. * scale,
+                    )
+                    .with_color(colors.fg)
+                    .with_clip(ClipConfig::ellipsis())
+                    .copyable();
+                    let content = layout::compact_content(
+                        icon(colors, "terminal.svg", 16. * scale),
+                        label,
+                        None,
+                    );
+                    let command = command.clone();
+                    let key = command.id;
+                    let row = Hoverable::new(folder.command_mouse[&key].clone(), move |state| {
+                        layout::pane_row(
+                            content,
+                            tree_row_padding(false, scale),
+                            CornerRadius::default(),
+                            state.is_hovered(),
+                            false,
+                            state.is_hovered().then(|| Fill::Solid(colors.overlay(13))),
+                            Fill::Solid(colors.overlay(38)),
+                        )
+                    })
+                    .on_click(move |ctx, _, _| {
+                        ctx.dispatch_typed_action(Action::RunCommand(id, command.clone()))
+                    })
+                    .with_defer_events_to_children()
+                    .on_right_click(move |ctx, _, pos| {
+                        ctx.dispatch_typed_action(Action::Menu(Menu::Command(id, key, pos)))
+                    })
+                    .finish();
+                    commands.add_child(
+                        SavePosition::new(row, &format!("command_{}_{key}", id.socket()))
+                            .for_single_frame()
+                            .finish(),
+                    );
+                }
+                list.add_child(
+                    Container::new(commands.finish())
+                        .with_padding_left(TREE_INDENT * scale)
+                        .finish(),
+                );
+            }
             if local_matches {
                 list.add_child(self.tab_list(crate::Source::local(id), tabs, groups));
             }

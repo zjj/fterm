@@ -106,6 +106,7 @@ impl EventListener for Proxy {
 
 pub struct Session {
     pub(super) remote: bool,
+    pub(super) exited: Cell<bool>,
     pub grid: Arc<FairMutex<Term<Proxy>>>,
     pub size: Cell<GridSize>,
     backend: Backend,
@@ -153,6 +154,7 @@ impl Session {
         io.spawn();
         Ok(Self {
             remote: false,
+            exited: Cell::new(false),
             grid,
             size: Cell::new(size),
             backend: Backend::Local {
@@ -174,6 +176,7 @@ impl Session {
         let size = GridSize(pane.width, pane.height, cell);
         Self {
             remote,
+            exited: Cell::new(false),
             grid: Self::new_grid(proxy, size),
             size: Cell::new(size),
             backend: Backend::Tmux {
@@ -203,7 +206,7 @@ impl Session {
     }
 
     pub fn directory(&self) -> Option<PathBuf> {
-        if self.remote {
+        if self.remote || self.exited.get() {
             return None;
         }
         // The login wrapper may be the child while the shell owns the terminal.
@@ -233,6 +236,9 @@ impl Session {
     }
 
     fn write_bytes(&self, bytes: Vec<u8>) {
+        if self.exited.get() {
+            return;
+        }
         match &self.backend {
             Backend::Local { sender, pid, .. } => {
                 if let Err(err) = sender.send(Msg::Input(bytes.into())) {
@@ -295,7 +301,9 @@ impl Session {
             Backend::Local { sender, pid, .. } => {
                 if self.size.replace(size) != size {
                     self.grid.lock().resize(size);
-                    if let Err(err) = sender.send(Msg::Resize(size.window())) {
+                    if !self.exited.get()
+                        && let Err(err) = sender.send(Msg::Resize(size.window()))
+                    {
                         eprintln!("PTY {pid}: {err:?}");
                     }
                 }

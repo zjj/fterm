@@ -42,6 +42,12 @@ macOS 按 **`⌘⇧J`**，Linux 按 **`Ctrl+Shift+J`**，可见的工作区、�
 
 切换时后台终端继续运行。每个工作区有独立的 tmux socket，即使连接同一台服务器也可使用同名会话。
 
+### 工作区命令与内嵌应用
+
+工作区 `+` → **New Command…** 保存单行 `/bin/sh` 命令。点击 **Commands** 下的条目才执行，右键可编辑或删除。目录留空使用目标主机的用户主目录。命令以明文保存，请勿填写密码或令牌。
+
+Linux 上选择 **Local → Embedded GUI**（实验性），兼容的 Wayland 程序会显示在右侧窗格内。例如安装了 GTK 4 示例程序时可运行 `gtk4-demo`。可在标签间切换，关闭图形窗口后查看命令输出。程序需要在新的 Wayland 显示中启动独立实例并支持软件绘制；不能接管已有的外部窗口。仅支持基本键鼠操作，不提供系统剪贴板同步、完整输入法、X11、macOS 或 SSH 图形转发。默认 **Terminal** 模式不变。
+
 ### 远程工作区（SSH）
 
 创建或打开远程工作区时，系统 OpenSSH 使用已有 SSH 配置、密钥和 Agent，需交互时才弹出认证框。macOS 提供内置备用对话框；Linux 请安装 SSH askpass 助手，必要时设置 `SSH_ASKPASS`。fterm 不保存密码或密钥口令。取消后可点击文件夹重试。
@@ -79,7 +85,7 @@ tmux -L fterm attach -t '=Project A'
 
   ```sh
   sudo apt install build-essential cmake pkg-config libclang-dev libfontconfig1-dev \
-    libfreetype-dev libwayland-dev libxkbcommon-dev libegl1 libgl1 \
+    libfreetype-dev libwayland-dev libxkbcommon-dev libpixman-1-dev libegl1 libgl1 \
     libgles2 libvulkan1 mesa-vulkan-drivers
   ```
 

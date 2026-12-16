@@ -1,4 +1,6 @@
 mod about;
+#[cfg(target_os = "linux")]
+mod embedded;
 mod grid;
 mod hints;
 mod input;
@@ -91,6 +93,10 @@ enum Action {
     CopyText(String),
     SelectErrorText(Option<String>),
     WorkspaceType(bool),
+    CommandTarget(bool),
+    CommandEmbedded(bool),
+    RunCommand(WorkspaceId, workspace::SavedCommand),
+    RemoveCommand(WorkspaceId, u64),
     InputPointer(Option<usize>, input::Pointer),
     ToggleWorkspace(WorkspaceId),
     ToggleWindows(Source),
@@ -143,9 +149,13 @@ enum Action {
 }
 
 struct Pane {
+    #[cfg(target_os = "linux")]
+    gui: Option<Rc<embedded::Gui>>,
     zoom: Option<(u8, [u16; 2])>,
     zoom_remainder: f32,
     explicit_command: bool,
+    saved_command: bool,
+    command_exit: Option<String>,
     id: u64,
     session: Rc<Session>,
     title: String,
@@ -186,7 +196,11 @@ impl Pane {
     }
 
     fn busy(&self) -> bool {
-        self.explicit_command || self.session.busy()
+        #[cfg(target_os = "linux")]
+        if self.gui.as_ref().is_some_and(|gui| gui.mapped()) {
+            return true;
+        }
+        !self.session.exited.get() && (self.explicit_command || self.session.busy())
     }
 }
 
@@ -796,9 +810,13 @@ impl Workspace {
                             tmux.remote,
                         );
                         Pane {
+                            #[cfg(target_os = "linux")]
+                            gui: None,
                             zoom: None,
                             zoom_remainder: 0.,
                             explicit_command: false,
+                            saved_command: false,
+                            command_exit: None,
                             id: info.id,
                             title: "Terminal".into(),
                             directory: session.directory(),
@@ -1033,8 +1051,29 @@ impl Workspace {
                 .and_then(|t| t.session.directory().or_else(|| t.directory.clone()))
                 .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         };
-        let id = self.next;
         let explicit_command = shell.is_some();
+        let mut options = tty::Options {
+            working_directory,
+            shell,
+            ..Default::default()
+        };
+        if let Some(transport) = &remote {
+            options.shell = Some(tty::Shell::new("/usr/bin/ssh".into(), transport.args(true)));
+        } else if let Err(err) = self.prefs.apply_shell(&mut options) {
+            self.panel
+                .report_error(format!("{err}. Using system shell. Open Settings to fix."));
+        }
+        self.start_pane_with_options(options, remote.is_some(), explicit_command, false)
+    }
+
+    fn start_pane_with_options(
+        &mut self,
+        options: tty::Options,
+        remote: bool,
+        explicit_command: bool,
+        saved_command: bool,
+    ) -> Option<Pane> {
+        let id = self.next;
         let size = self.current_pane().map_or_else(
             || {
                 let [w, h] = self.prefs.window_size;
@@ -1051,21 +1090,11 @@ impl Workspace {
             },
             |t| t.session.size.get(),
         );
-        let mut options = tty::Options {
-            working_directory: working_directory.clone(),
-            shell,
-            ..Default::default()
-        };
-        if let Some(transport) = &remote {
-            options.shell = Some(tty::Shell::new("/usr/bin/ssh".into(), transport.args(true)));
-        } else if let Err(err) = self.prefs.apply_shell(&mut options) {
-            self.panel
-                .report_error(format!("{err}. Using system shell. Open Settings to fix."));
-        }
+        let directory = options.working_directory.clone();
         let tx = self.workspaces[&self.workspace_id()?].tx.clone();
         let session = match Session::start(id, tx, size, options) {
             Ok(mut session) => {
-                session.remote = remote.is_some();
+                session.remote = remote;
                 Rc::new(session)
             }
             Err(err) => {
@@ -1076,13 +1105,17 @@ impl Workspace {
         };
         self.next += 1;
         Some(Pane {
+            #[cfg(target_os = "linux")]
+            gui: None,
             zoom: None,
             zoom_remainder: 0.,
             explicit_command,
+            saved_command,
+            command_exit: None,
             id,
             session,
             title: "Terminal".into(),
-            directory: working_directory,
+            directory,
             branch: None,
             branch_check: None,
             mouse: Default::default(),
@@ -1115,6 +1148,76 @@ impl Workspace {
         let Some(pane) = self.start_pane(shell) else {
             return;
         };
+        self.insert_terminal_tab(pane, name);
+    }
+
+    fn run_saved_command(
+        &mut self,
+        workspace: WorkspaceId,
+        command: &workspace::SavedCommand,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        if self.panel.saved_command(workspace, command.id) != Some(command) {
+            self.panel
+                .report_error("Command changed or no longer exists.".into());
+            return;
+        }
+        let shell = (|| {
+            let transport = if command.remote {
+                self.panel
+                    .transport(workspace)
+                    .map_err(anyhow::Error::msg)?
+            } else {
+                None
+            };
+            command.shell(transport.as_ref())
+        })();
+        let shell = match shell {
+            Ok(shell) => shell,
+            Err(error) => {
+                self.panel
+                    .report_workspace_error(workspace, error.to_string());
+                return;
+            }
+        };
+        let options = tty::Options {
+            shell: Some(shell),
+            ..Default::default()
+        };
+        #[cfg(target_os = "linux")]
+        let mut options = options;
+        #[cfg(target_os = "linux")]
+        let gui = if command.embedded {
+            match embedded::Gui::start(&mut options, ctx) {
+                Ok(gui) => Some(gui),
+                Err(error) => {
+                    self.panel.report_workspace_error(
+                        workspace,
+                        format!("Cannot start embedded GUI: {error:#}"),
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if command.embedded {
+            self.panel
+                .report_workspace_error(workspace, "Embedded GUI requires Linux Wayland.".into());
+            return;
+        }
+        self.select_workspace(workspace, ctx);
+        self.switch_local();
+        self.panel.reveal_workspace(workspace);
+        if let Some(pane) = self.start_pane_with_options(options, command.remote, true, true) {
+            #[cfg(target_os = "linux")]
+            let pane = Pane { gui, ..pane };
+            self.insert_terminal_tab(pane, Some(&command.name));
+        }
+    }
+
+    fn insert_terminal_tab(&mut self, pane: Pane, name: Option<&str>) {
         let id = pane.id;
         let group = self.current().and_then(|t| t.group);
         let index = self.index(self.active).map_or(0, |i| i + 1);
@@ -1291,6 +1394,14 @@ impl Workspace {
             Event::TextAreaSizeRequest(fmt) if !tab.session.is_tmux() => {
                 tab.session.write(fmt(tab.session.size.get().window()))
             }
+            Event::ChildExit(status) if tab.saved_command => {
+                tab.command_exit = Some(format!("Command finished ({status})"));
+            }
+            Event::Exit if tab.saved_command => {
+                tab.session.exited.set(true);
+                tab.command_exit
+                    .get_or_insert_with(|| "Command finished (status unavailable)".into());
+            }
             Event::Exit if self.hold && !tab.session.is_tmux() && id == 1 => {
                 tab.title = "Exited".into()
             }
@@ -1337,6 +1448,7 @@ impl Workspace {
 
     fn input_key(&mut self, k: &Keystroke, key: &str, ctx: &mut ViewContext<Self>) -> bool {
         let naming = self.panel.naming();
+        let editing_command = matches!(self.panel.menu, Some(Menu::EditCommand(..)));
         let settings = matches!(self.panel.menu, Some(Menu::Settings));
         let finding = self.find.is_some() && self.panel.menu.is_none();
         let Some(input) = self.active_input() else {
@@ -1373,7 +1485,14 @@ impl Workspace {
             }
             "v" if command => {
                 let clipboard = ctx.clipboard().read();
-                let text = if naming || settings {
+                let text = if editing_command {
+                    let line = clipboard.plain_text.trim_end_matches(['\r', '\n']);
+                    if line.contains(['\r', '\n']) {
+                        self.panel.session_error = Some("Enter a single line.".into());
+                        return true;
+                    }
+                    line
+                } else if naming || settings {
                     clipboard.plain_text.trim()
                 } else {
                     &clipboard.plain_text
@@ -1682,6 +1801,47 @@ impl View for Workspace {
                 root
             };
             right.add_child(Expanded::new(1., root).finish());
+            let pane = t.focused();
+            if pane.saved_command {
+                let target = if pane.session.remote { "SSH" } else { "Local" };
+                #[cfg(target_os = "linux")]
+                let target = if pane.gui.is_some() {
+                    "Embedded GUI"
+                } else {
+                    target
+                };
+                let status = pane.command_exit.as_deref().unwrap_or("Command running");
+                #[cfg(target_os = "linux")]
+                let status = if let Some(gui) = &pane.gui {
+                    if gui.mapped() {
+                        "Wayland"
+                    } else if pane.session.exited.get() {
+                        status
+                    } else {
+                        "Waiting for a Wayland window…"
+                    }
+                } else {
+                    status
+                };
+                right.add_child(
+                    warpui::elements::SavePosition::new(
+                        warpui::elements::Text::new_inline(
+                            format!("{target} · {status}"),
+                            self.ui,
+                            12.,
+                        )
+                        .with_color(self.colors.muted)
+                        .finish(),
+                        if pane.session.exited.get() {
+                            "command_exited"
+                        } else {
+                            "command_running"
+                        },
+                    )
+                    .for_single_frame()
+                    .finish(),
+                );
+            }
         } else if self.tmux.is_none() && self.persistent {
             right.add_child(self.empty_workspace());
         }
@@ -1781,6 +1941,18 @@ impl TypedActionView for Workspace {
                 self.marked.clear();
                 self.panel.set_remote(remote);
             }
+            Action::CommandTarget(remote) => {
+                self.marked.clear();
+                self.panel.set_command_target(remote);
+            }
+            Action::CommandEmbedded(embedded) => {
+                self.marked.clear();
+                self.panel.set_embedded(embedded);
+            }
+            Action::RunCommand(workspace, ref command) => {
+                self.run_saved_command(workspace, command, ctx);
+            }
+            Action::RemoveCommand(workspace, id) => self.remove_command(workspace, id, ctx),
             Action::InputPointer(field, pointer) => {
                 if let Some(index) = field {
                     if !self.panel.naming() {
@@ -1866,6 +2038,11 @@ impl TypedActionView for Workspace {
                 self.marked.clear();
                 self.panel.new_workspace();
             }
+            Action::Menu(Menu::EditCommand(workspace, command)) => {
+                self.find = None;
+                self.marked.clear();
+                self.panel.edit_command(workspace, command);
+            }
             Action::Menu(
                 menu @ (Menu::RenameWorkspace(_) | Menu::NewTmux(_) | Menu::NameTab(_)),
             ) => {
@@ -1916,7 +2093,11 @@ impl TypedActionView for Workspace {
             Action::Text(ref text) => {
                 let tmux_prefix = std::mem::take(&mut self.tmux_prefix);
                 self.marked.clear();
-                if let Some(input) = self.active_input() {
+                if matches!(self.panel.menu, Some(Menu::EditCommand(..)))
+                    && text.contains(['\r', '\n'])
+                {
+                    self.panel.session_error = Some("Enter a single line.".into());
+                } else if let Some(input) = self.active_input() {
                     if input.insert(text) {
                         if self.panel.naming() {
                             self.panel.session_error = None;

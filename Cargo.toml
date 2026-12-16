@@ -37,6 +37,7 @@ alacritty = { path = "vendor/alacritty/alacritty", default-features = false, fea
 fontconfig = "0.8.0"
 yeslogic-fontconfig-sys = "5"
 wayland-client = { version = "0.31", features = ["system"] }
+smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "renderer_pixman", "desktop"] }
 
 [dev-dependencies]
 warpui = { path = "vendor/warp/crates/warpui", features = ["test-util"] }

@@ -42,6 +42,12 @@ Click `+` next to a folder to create a terminal or tmux session. Terminals (wind
 
 Switching keeps background terminals running. Each workspace has its own tmux socket, so session names can repeat even on the same host.
 
+### Workspace commands and embedded apps
+
+Choose `+` → **New Command…** to save a single-line `/bin/sh` command. Click its **Commands** entry to run it, or right-click to edit or delete it. An empty directory uses the target user's home. Commands are stored in plain text; do not include passwords or tokens.
+
+On Linux, choose **Local → Embedded GUI** (experimental) to display a compatible Wayland app in the right pane. Try `gtk4-demo` if the GTK 4 demos are installed. Switching tabs keeps the app running; closing its window reveals the command output. The app must start a new instance on the supplied Wayland display and support software rendering. Existing external windows cannot be imported. Basic keyboard and pointer input are supported, but not host clipboard synchronization, full IME, X11, macOS or SSH GUI forwarding. **Terminal** remains the default.
+
 ### Remote (SSH)
 
 Creating or opening a remote workspace connects through system OpenSSH. It uses your SSH config, keys and agent. When input is needed, OpenSSH opens an authentication dialog. macOS includes a fallback dialog; on Linux install an SSH askpass helper and configure `SSH_ASKPASS` if necessary. Passwords and passphrases are not saved by fterm. Cancel and click the folder to retry.
@@ -79,7 +85,7 @@ Both platforms require Rust. The first build downloads Cargo dependencies.
 
   ```sh
   sudo apt install build-essential cmake pkg-config libclang-dev libfontconfig1-dev \
-    libfreetype-dev libwayland-dev libxkbcommon-dev libegl1 libgl1 \
+    libfreetype-dev libwayland-dev libxkbcommon-dev libpixman-1-dev libegl1 libgl1 \
     libgles2 libvulkan1 mesa-vulkan-drivers
   ```
 

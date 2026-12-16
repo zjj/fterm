@@ -537,7 +537,7 @@ fn shortcut_key(
     key
 }
 
-fn dispatch_keyboard(
+pub(super) fn dispatch_keyboard(
     event: &Event,
     ctx: &mut EventContext,
     session: Option<&Session>,
