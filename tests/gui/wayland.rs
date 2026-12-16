@@ -69,6 +69,23 @@ fn right_click(ctx: &mut warpui::AppContext, id: WindowId, name: &str, gutter: b
     ));
 }
 
+fn copy_workspace_title(ctx: &mut warpui::AppContext, window: WindowId, id: u64) {
+    let position = ctx
+        .element_position_by_id_at_last_frame(window, &format!("workspace_fterm-ws-{id:016x}"))
+        .unwrap()
+        .center();
+    assert!(ctx.simulate_window_event(
+        Event::RightMouseDown {
+            position,
+            shift: true,
+            cmd: false,
+            click_count: 1,
+        },
+        window,
+        ctx.presenter(window).unwrap(),
+    ));
+}
+
 #[track_caller]
 fn wait_for(mut assertion: impl FnMut() -> bool) -> impl Future<Output = ()> {
     let caller = std::panic::Location::caller();
@@ -486,6 +503,9 @@ pub fn run() -> anyhow::Result<()> {
                 wait_for(|| app.update(|ctx| visible(ctx, reopened, "pane_1"))).await;
                 let cwd_file = dir.path().join("reopened-cwd");
                 app.update(|ctx| {
+                    let id = saved["workspaces"][0]["id"].as_u64().unwrap();
+                    copy_workspace_title(ctx, reopened, id);
+                    assert_eq!(ctx.clipboard().read().plain_text, format!("Local work ({})", dir.path().display()));
                     for event in [
                         Event::TypedCharacters { chars: format!("pwd > '{}'", cwd_file.display()) },
                         key("enter", None),
@@ -517,6 +537,8 @@ pub fn run() -> anyhow::Result<()> {
                 let region = "workspace_region_fterm-ws-000000000000002a";
                 wait_for(|| app.update(|ctx| visible(ctx, remote, region))).await;
                 app.update(|ctx| {
+                    copy_workspace_title(ctx, remote, 42);
+                    assert_eq!(ctx.clipboard().read().plain_text, "○ SSH  Server (~)");
                     assert!(!visible(ctx, remote, "pane_1"));
                     assert!(ctx.simulate_window_event(
                         key("ctrl-shift-J", Some("j")), remote, ctx.presenter(remote).unwrap(),
@@ -559,7 +581,11 @@ pub fn run() -> anyhow::Result<()> {
                 wait_for(|| app.update(|ctx| !visible(ctx, remote, "popup"))).await;
                 snapshot["workspaces"][0]["working_directory"] = serde_json::json!("~/项目/Server A");
                 assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&catalog).unwrap()).unwrap(), snapshot);
-                app.update(|ctx| right_click(ctx, remote, region, true));
+                app.update(|ctx| {
+                    copy_workspace_title(ctx, remote, 42);
+                    assert_eq!(ctx.clipboard().read().plain_text, "○ SSH  Server (~/项目/Server A)");
+                    right_click(ctx, remote, region, true);
+                });
                 wait_for(|| app.update(|ctx| visible(ctx, remote, "rename_workspace"))).await;
                 app.update(|ctx| click(ctx, remote, "rename_workspace"));
                 wait_for(|| app.update(|ctx| visible(ctx, remote, "workspace_rename_submit"))).await;

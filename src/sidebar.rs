@@ -1516,15 +1516,22 @@ impl Workspace {
         let id = folder.workspace.id;
         let active = self.workspace_id() == Some(id);
         let action = self.workspace_title_action(id);
+        let name = &folder.workspace.name;
+        let directory = folder.workspace.working_directory.as_deref().unwrap_or("~");
+        let label = if self.persistent {
+            format!("{name} ({directory})")
+        } else {
+            name.clone()
+        };
         let (title, connected) = if folder.workspace.ssh.is_some() {
             let (state, connected) = match &folder.connection {
                 Some(c) if c.transport.is_some() => ("● SSH", true),
                 Some(_) => ("SSH…", false),
                 None => ("○ SSH", false),
             };
-            (format!("{state}  {}", folder.workspace.name), connected)
+            (format!("{state}  {label}"), connected)
         } else {
-            (folder.workspace.name.clone(), false)
+            (label, false)
         };
         let text = Text::new_inline(title, self.ui, 13. * scale)
             .with_color(if active { colors.fg } else { colors.muted })
