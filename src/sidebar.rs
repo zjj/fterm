@@ -2140,9 +2140,7 @@ impl Workspace {
             )
             .with_child(actions)
             .finish();
-        EventHandler::new(self.dialog_frame(body))
-            .on_left_mouse_down(|_, _, _| DispatchEventResult::StopPropagation)
-            .finish()
+        self.dialog_frame(body)
     }
 
     fn dialog_actions(
@@ -2493,7 +2491,9 @@ impl Workspace {
         let popup = if self.panel.naming()
             || matches!(menu, Menu::Settings | Menu::Confirm(..) | Menu::Error)
         {
-            body
+            EventHandler::new(body)
+                .on_left_mouse_down(|_, _, _| DispatchEventResult::StopPropagation)
+                .finish()
         } else {
             layout::popup(
                 Container::new(body).with_horizontal_padding(8.).finish(),

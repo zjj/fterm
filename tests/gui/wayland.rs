@@ -1,5 +1,5 @@
 use alacritty_terminal::tty;
-use pathfinder_geometry::vector::vec2f;
+use pathfinder_geometry::vector::{Vector2F, vec2f};
 use std::time::Duration;
 use warpui::{
     Event, WindowId,
@@ -26,6 +26,10 @@ fn click(ctx: &mut warpui::AppContext, id: WindowId, name: &str) {
         .element_position_by_id_at_last_frame(id, name)
         .unwrap()
         .center();
+    click_at(ctx, id, position);
+}
+
+fn click_at(ctx: &mut warpui::AppContext, id: WindowId, position: Vector2F) {
     for event in [
         Event::LeftMouseDown {
             position,
@@ -477,6 +481,7 @@ pub fn run() -> anyhow::Result<()> {
                     let submit = bounds("workspace_rename_submit");
                     assert_eq!(cancel.center().y(), submit.center().y());
                     assert!(cancel.origin().x() + cancel.width() < submit.origin().x());
+                    click_at(ctx, remote, dialog.origin() + vec2f(10., 10.));
                     for event in [
                         Event::TypedCharacters {
                             chars: "项目 Z".into(),

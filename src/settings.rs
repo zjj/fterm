@@ -1350,7 +1350,7 @@ impl Workspace {
                     .finish(),
             );
         }
-        let panel = ConstrainedBox::new(
+        ConstrainedBox::new(
             Container::new(panel.finish())
                 .with_uniform_padding(24.)
                 .with_background_color(c.surface())
@@ -1361,10 +1361,7 @@ impl Workspace {
         )
         .with_width(700.)
         .with_height(530.)
-        .finish();
-        EventHandler::new(panel)
-            .on_left_mouse_down(|_, _, _| DispatchEventResult::StopPropagation)
-            .finish()
+        .finish()
     }
 }
 
