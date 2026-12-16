@@ -36,6 +36,22 @@ mod tests {
         let line = remote.get_args().last().unwrap().to_str().unwrap();
         assert_eq!(line, "tmux '-t' '$1' '-s' 'dev'\\''s project #2;'");
     }
+
+    #[test]
+    fn remote_directory_is_literal_and_relative_to_remote_home() {
+        let home = tempfile::tempdir().unwrap();
+        let name = "项目 ' $HOME; #";
+        std::fs::create_dir(home.path().join(name)).unwrap();
+        for (path, valid) in [(format!("~/{name}"), true), ("~/missing".into(), false)] {
+            let status = Command::new("sh")
+                .args(["-c", &directory_command(&path, false)])
+                .env("HOME", home.path())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert_eq!(status.success(), valid);
+        }
+    }
 }
 
 use anyhow::{Context, Result, ensure};
@@ -48,7 +64,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
     pub host: String,
@@ -112,7 +128,46 @@ pub(super) struct Transport {
     host: String,
 }
 
+pub(super) fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn directory_command(path: &str, interactive: bool) -> String {
+    let mut script = if path.starts_with('/') {
+        String::from(r#"cd "$1""#)
+    } else {
+        String::from(r#"cd "$HOME/$1""#)
+    };
+    if interactive {
+        script.push_str(r#" && exec "$SHELL" -l"#);
+    }
+    let value = path.strip_prefix("~/").unwrap_or(path);
+    format!("sh -c {} sh {}", quote(&script), quote(value))
+}
+
 impl Transport {
+    pub fn shell_args(&self, directory: Option<&str>) -> Vec<String> {
+        let mut args = self.args(true);
+        if let Some(path) = directory.filter(|p| !matches!(*p, "~" | "~/")) {
+            args.push(directory_command(path, true));
+        }
+        args
+    }
+
+    pub fn check_directory(&self, path: &str) -> Result<()> {
+        let output = Command::new("/usr/bin/ssh")
+            .args(self.args(false))
+            .arg(directory_command(path, false))
+            .stdin(Stdio::null())
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(())
+    }
+
     pub fn args(&self, interactive: bool) -> Vec<String> {
         // Never start a second connection if the authenticated master is gone.
         [
@@ -135,9 +190,8 @@ impl Transport {
         // OpenSSH sends a single command string to the remote login shell.
         let mut line = String::from("tmux");
         for arg in local.get_args() {
-            line.push_str(" '");
-            line.push_str(&arg.to_string_lossy().replace('\'', "'\\''"));
-            line.push('\'');
+            line.push(' ');
+            line.push_str(&quote(&arg.to_string_lossy()));
         }
         let mut cmd = Command::new("/usr/bin/ssh");
         cmd.args(self.args(false)).arg(line);
@@ -146,6 +200,7 @@ impl Transport {
 }
 
 pub(super) struct Connection {
+    pub id: uuid::Uuid,
     pub transport: Option<Transport>,
     stop: mpsc::Sender<()>,
 }
@@ -167,6 +222,7 @@ impl Connection {
         });
         (
             Self {
+                id: uuid::Uuid::new_v4(),
                 transport: None,
                 stop,
             },

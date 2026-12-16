@@ -352,8 +352,9 @@ impl Client {
         socket: &str,
         target: Target,
         remote: Option<Transport>,
+        directory: Option<String>,
     ) -> (Self, async_channel::Receiver<Update>) {
-        Self::connect_to(socket, target, None, remote)
+        Self::connect_to(socket, target, None, remote, directory)
     }
 
     #[cfg(test)]
@@ -362,7 +363,7 @@ impl Client {
         target: Target,
         shell: Option<&str>,
     ) -> (Self, async_channel::Receiver<Update>) {
-        Self::connect_to(socket, target, shell, None)
+        Self::connect_to(socket, target, shell, None, None)
     }
 
     fn connect_to(
@@ -370,6 +371,7 @@ impl Client {
         target: Target,
         shell: Option<&str>,
         remote: Option<Transport>,
+        directory: Option<String>,
     ) -> (Self, async_channel::Receiver<Update>) {
         let (tx, rx) = mpsc::channel();
         let (updates, output) = async_channel::bounded(256);
@@ -379,7 +381,14 @@ impl Client {
         thread::spawn(move || {
             let result = (|| -> Result<()> {
                 let mut stderr = tempfile::tempfile().context("Cannot record tmux stderr")?;
-                let mut child = spawn(&socket, target, shell.as_deref(), remote.as_ref(), &stderr)?;
+                let mut child = spawn(
+                    &socket,
+                    target,
+                    shell.as_deref(),
+                    remote.as_ref(),
+                    directory.as_deref(),
+                    &stderr,
+                )?;
                 let stdout = child.stdout.take().context("Missing tmux stdout")?;
                 let mut stdin = child.stdin.take().context("Missing tmux stdin")?;
                 let (credit, slots) = mpsc::sync_channel(128);
@@ -483,22 +492,47 @@ fn with_binary<T>(mut run: impl FnMut(&str) -> std::io::Result<T>) -> Result<T> 
     bail!("tmux was not found. Install tmux and reopen the workspace.")
 }
 
+fn session_directory(directory: Option<&str>) -> String {
+    // Only HOME should expand, and on the tmux server, not in the local shell.
+    let mut path = directory.unwrap_or("~").replace('#', "##");
+    if path == "~" || path.starts_with("~/") {
+        path.replace_range(..1, "#{HOME}");
+    }
+    path
+}
+
 fn spawn(
     socket: &str,
     mut target: Target,
     shell: Option<&str>,
     remote: Option<&Transport>,
+    directory: Option<&str>,
     stderr: &std::fs::File,
 ) -> Result<Child> {
-    if let Target::Open(name) | Target::Create(name) = &mut target {
+    // `new-session -A -c` would also change the cwd of an existing session.
+    if let Target::Open(name) = &target
+        && let Some((id, _)) = list_sessions(socket, remote)?
+            .into_iter()
+            .find(|(_, existing)| existing == name)
+    {
+        target = Target::Attach(id);
+    }
+    let mut directory = if let Target::Open(name) | Target::Create(name) = &mut target {
         validate_name(name)?;
         // new-session expands tmux formats even in argv.
         *name = name.replace('#', "##");
-    }
-    if let Target::Open(name) | Target::Create(name) | Target::Restore(name) = &mut target {
-        // tmux parses trailing command separators even in argv.
-        if name.ends_with(';') {
-            name.insert(name.len() - 1, '\\');
+        Some(session_directory(directory))
+    } else {
+        None
+    };
+    let name = match &mut target {
+        Target::Open(name) | Target::Create(name) | Target::Restore(name) => Some(name),
+        Target::Attach(_) => None,
+    };
+    // tmux parses trailing command separators even in argv.
+    for arg in name.into_iter().chain(directory.as_mut()) {
+        if arg.ends_with(';') {
+            arg.insert(arg.len() - 1, '\\');
         }
     }
     execute(
@@ -514,6 +548,9 @@ fn spawn(
                     command.args(["attach-session", "-t", &format!("={name}")])
                 }
             };
+            if let Some(path) = &directory {
+                command.args(["-c", path]);
+            }
             if let Some(shell) = shell {
                 command.arg(shell);
             }
@@ -865,7 +902,7 @@ mod tests {
         socket.run(&["new-session", "-d", "-s", "dev", &shell]);
         let pending = format!("{start}\n");
         eventually(|| (socket.run(&["capture-pane", "-pPC", "-t", "%0"]) == pending).then_some(()));
-        let (client, updates) = Client::start(&socket.0, Target::Restore("dev".into()), None);
+        let (client, updates) = Client::start(&socket.0, Target::Restore("dev".into()), None, None);
         let first = until(&updates, |update| match update {
             Update::Output(0, data) => Some(data),
             _ => None,
@@ -921,7 +958,7 @@ mod tests {
             return;
         }
         let (_client, updates) =
-            Client::start(&"a".repeat(512), Target::Create("dev".into()), None);
+            Client::start(&"a".repeat(512), Target::Create("dev".into()), None, None);
         let message = eventually(|| match updates.try_recv().ok()? {
             Update::Disconnected(message) => Some(message),
             _ => None,
@@ -939,7 +976,7 @@ mod tests {
         let socket = Socket::new();
         socket.run(&["new-session", "-d", "-s", "other"]);
         socket.run(&["new-session", "-d", "-s", "dev"]);
-        let (client, updates) = Client::start(&socket.0, Target::Restore("dev".into()), None);
+        let (client, updates) = Client::start(&socket.0, Target::Restore("dev".into()), None, None);
         client
             .commands()
             .send(new_window(None, Some("early window")))
@@ -1165,6 +1202,57 @@ mod tests {
     }
 
     #[test]
+    fn only_the_leading_tilde_expands_in_the_tmux_server_environment() {
+        assert_eq!(session_directory(None), "#{HOME}");
+        assert_eq!(session_directory(Some("~")), "#{HOME}");
+        assert_eq!(
+            session_directory(Some("~/项目 #{pid}")),
+            "#{HOME}/项目 ##{pid}"
+        );
+        assert_eq!(session_directory(Some("/~/$HOME")), "/~/$HOME");
+    }
+
+    #[test]
+    fn new_session_uses_literal_directory_and_cli_reopen_ignores_default() {
+        if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
+            eprintln!("Skipping real control-mode test: tmux not installed");
+            return;
+        }
+        let root = tempfile::tempdir_in(".").unwrap();
+        let path = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("项目 '\" #{pid} $(pwd);");
+        std::fs::create_dir(&path).unwrap();
+        let socket = Socket::new();
+        let (client, updates) = Client::start(
+            &socket.0,
+            Target::Create("dev".into()),
+            None,
+            Some(path.display().to_string()),
+        );
+        let initial = layout_when(&updates, |windows| windows.len() == 1);
+        assert_eq!(
+            socket.run(&["display-message", "-p", "#{pane_current_path}"]),
+            format!("{}\n", path.display()),
+        );
+        drop(client);
+        let (_client, updates) = Client::start(
+            &socket.0,
+            Target::Open("dev".into()),
+            None,
+            Some(path.join("missing").display().to_string()),
+        );
+        let reopened = layout_when(&updates, |windows| windows.len() == 1);
+        assert_eq!(reopened[0].panes[0].pid, initial[0].panes[0].pid);
+        assert_eq!(
+            socket.run(&["display-message", "-p", "#{session_path}"]),
+            format!("{}\n", path.display()),
+        );
+    }
+
+    #[test]
     fn workspace_sockets_isolate_identical_session_and_pane_ids() {
         if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
             eprintln!("Skipping real control-mode test: tmux not installed");
@@ -1172,8 +1260,8 @@ mod tests {
         }
         let a = Socket::new();
         let b = Socket::new();
-        let (_first, left) = Client::start(&a.0, Target::Create("dev".into()), None);
-        let (_second, right) = Client::start(&b.0, Target::Create("dev".into()), None);
+        let (_first, left) = Client::start(&a.0, Target::Create("dev".into()), None, None);
+        let (_second, right) = Client::start(&b.0, Target::Create("dev".into()), None, None);
         let left = layout_when(&left, |windows| windows.len() == 1);
         let right = layout_when(&right, |windows| windows.len() == 1);
         assert_eq!(left[0].panes[0].id, right[0].panes[0].id);

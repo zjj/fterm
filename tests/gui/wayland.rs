@@ -427,6 +427,77 @@ pub fn run() -> anyhow::Result<()> {
                     ctx.windows().close_window(broken, TerminationMode::ForceTerminate);
                 });
                 wait_for(|| app.update(|ctx| !ctx.window_ids().any(|id| id == broken))).await;
+                let missing = serde_json::json!({
+                    "version": 3, "windows": [],
+                    "workspaces": [{"id": 45, "name": "Missing", "working_directory": dir.path().join("missing")}]
+                });
+                std::fs::write(&catalog, missing.to_string()).unwrap();
+                let invalid = app.update(|ctx| {
+                    fterm::open(ctx, None, false);
+                    ctx.window_ids().find(|&id| id != window_id).unwrap()
+                });
+                wait_for(|| app.update(|ctx| visible(ctx, invalid, "directory_home"))).await;
+                app.update(|ctx| {
+                    assert!(!visible(ctx, invalid, "pane_1"));
+                    click(ctx, invalid, "directory_home");
+                });
+                wait_for(|| app.update(|ctx| visible(ctx, invalid, "pane_1"))).await;
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&catalog).unwrap()).unwrap(), missing);
+                app.update(|ctx| ctx.windows().close_window(invalid, TerminationMode::ForceTerminate));
+                wait_for(|| app.update(|ctx| !ctx.window_ids().any(|id| id == invalid))).await;
+
+                std::fs::write(&catalog, r#"{"version":3,"windows":[],"workspaces":[]}"#).unwrap();
+                let local = app.update(|ctx| {
+                    fterm::open(ctx, None, false);
+                    ctx.window_ids().find(|&id| id != window_id).unwrap()
+                });
+                wait_for(|| app.update(|ctx| visible(ctx, local, "new_workspace"))).await;
+                app.update(|ctx| click(ctx, local, "new_workspace"));
+                wait_for(|| app.update(|ctx| visible(ctx, local, "named_tab_create"))).await;
+                app.update(|ctx| {
+                    let location = ctx.element_position_by_id_at_last_frame(local, "workspace_directory_input").unwrap().center();
+                    let presenter = ctx.presenter(local).unwrap();
+                    ctx.simulate_window_event(
+                        Event::TypedCharacters { chars: "Local work".into() }, local, presenter,
+                    );
+                    assert!(ctx.simulate_window_event(
+                        Event::DragAndDropFiles {
+                            paths: vec![dir.path().to_str().unwrap().into()],
+                            location,
+                        },
+                        local, presenter,
+                    ));
+                    click(ctx, local, "named_tab_create");
+                });
+                wait_for(|| app.update(|ctx| !visible(ctx, local, "popup"))).await;
+                let saved: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
+                assert_eq!(saved["workspaces"][0]["name"], "Local work");
+                assert_eq!(saved["workspaces"][0]["working_directory"], serde_json::json!(dir.path()));
+                app.update(|ctx| {
+                    fterm::save_workspace(ctx).unwrap();
+                    ctx.windows().close_window(local, TerminationMode::ForceTerminate);
+                });
+                wait_for(|| app.update(|ctx| !ctx.window_ids().any(|id| id == local))).await;
+                let reopened = app.update(|ctx| {
+                    fterm::reopen(ctx, false);
+                    ctx.window_ids().find(|&id| id != window_id).unwrap()
+                });
+                wait_for(|| app.update(|ctx| visible(ctx, reopened, "pane_1"))).await;
+                let cwd_file = dir.path().join("reopened-cwd");
+                app.update(|ctx| {
+                    for event in [
+                        Event::TypedCharacters { chars: format!("pwd > '{}'", cwd_file.display()) },
+                        key("enter", None),
+                    ] {
+                        assert!(ctx.simulate_window_event(event, reopened, ctx.presenter(reopened).unwrap()));
+                    }
+                });
+                wait_for(|| std::fs::read_to_string(&cwd_file)
+                    .is_ok_and(|cwd| std::path::Path::new(cwd.trim_end()) == dir.path())).await;
+                app.update(|ctx| ctx.windows().close_window(reopened, TerminationMode::ForceTerminate));
+                wait_for(|| app.update(|ctx| !ctx.window_ids().any(|id| id == reopened))).await;
+
                 let mut snapshot = serde_json::json!({
                     "version": 4,
                     "windows": [],
@@ -434,7 +505,7 @@ pub fn run() -> anyhow::Result<()> {
                         {"id": 42, "name": "Server", "ssh": {
                             "host": "unavailable.invalid", "user": "", "port": null
                         }},
-                        {"id": 43, "name": "Busy"},
+                        {"id": 43, "name": "Busy", "working_directory": dir.path()},
                         {"id": 44, "name": "Empty"}
                     ]
                 });
@@ -469,7 +540,27 @@ pub fn run() -> anyhow::Result<()> {
                 wait_for(|| app.update(|ctx| !visible(ctx, remote, "popup"))).await;
                 app.update(|ctx| right_click(ctx, remote, region, true));
                 wait_for(|| app.update(|ctx| visible(ctx, remote, "rename_workspace"))).await;
-                app.update(|ctx| assert!(!visible(ctx, remote, "new_terminal") && !visible(ctx, remote, "new_tmux")));
+                app.update(|ctx| {
+                    for item in ["new_terminal", "new_tmux", "change_workspace_directory"] {
+                        assert!(!visible(ctx, remote, item), "unexpected workspace menu item: {item}");
+                    }
+                    click(ctx, remote, "rename_workspace");
+                });
+                wait_for(|| app.update(|ctx| visible(ctx, remote, "browse_directory"))).await;
+                app.update(|ctx| {
+                    for event in [
+                        key("tab", None),
+                        Event::TypedCharacters { chars: "~/项目/Server A".into() },
+                        key("enter", None),
+                    ] {
+                        assert!(ctx.simulate_window_event(event, remote, ctx.presenter(remote).unwrap()));
+                    }
+                });
+                wait_for(|| app.update(|ctx| !visible(ctx, remote, "popup"))).await;
+                snapshot["workspaces"][0]["working_directory"] = serde_json::json!("~/项目/Server A");
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&catalog).unwrap()).unwrap(), snapshot);
+                app.update(|ctx| right_click(ctx, remote, region, true));
+                wait_for(|| app.update(|ctx| visible(ctx, remote, "rename_workspace"))).await;
                 app.update(|ctx| click(ctx, remote, "rename_workspace"));
                 wait_for(|| app.update(|ctx| visible(ctx, remote, "workspace_rename_submit"))).await;
                 let input_start = app.update(|ctx| {
@@ -548,11 +639,20 @@ pub fn run() -> anyhow::Result<()> {
                         key("ctrl-a", Some("a")),
                         Event::TypedCharacters { chars: "New workspace".into() },
                         key("ctrl-c", Some("c")),
-                        key("escape", None),
                     ] {
                         assert!(ctx.simulate_window_event(event, remote, ctx.presenter(remote).unwrap()));
                     }
                     assert_eq!(ctx.clipboard().read().plain_text, "New workspace");
+                    let location = ctx.element_position_by_id_at_last_frame(remote, "workspace_directory_input").unwrap().center();
+                    let path = dir.path().to_str().unwrap();
+                    for event in [
+                        Event::DragAndDropFiles { paths: vec![path.into()], location },
+                        key("ctrl-c", Some("c")),
+                        key("escape", None),
+                    ] {
+                        assert!(ctx.simulate_window_event(event, remote, ctx.presenter(remote).unwrap()));
+                    }
+                    assert_eq!(ctx.clipboard().read().plain_text, path);
                 });
                 wait_for(|| app.update(|ctx| !visible(ctx, remote, "popup"))).await;
                 if std::process::Command::new("tmux")
@@ -588,6 +688,16 @@ pub fn run() -> anyhow::Result<()> {
                         assert_eq!(ctx.clipboard().read().plain_text, "build");
                     });
                     wait_for(|| app.update(|ctx| visible(ctx, peer, "pane_1"))).await;
+                    app.update(|ctx| {
+                        for event in [
+                            Event::TypedCharacters { chars: format!("pwd > '{}/fterm-test-cwd'", dir.path().display()) },
+                            key("enter", None),
+                        ] {
+                            assert!(ctx.simulate_window_event(event, peer, ctx.presenter(peer).unwrap()));
+                        }
+                    });
+                    wait_for(|| std::fs::read_to_string(dir.path().join("fterm-test-cwd"))
+                        .is_ok_and(|cwd| cwd.trim_end() == dir.path().to_str().unwrap())).await;
                     let toggle = "toggle_fterm-ws-000000000000002b";
                     app.update(|ctx| click(ctx, peer, toggle));
                     wait_for(|| app.update(|ctx| !visible(ctx, peer, "tab_1") && visible(ctx, peer, "pane_1"))).await;

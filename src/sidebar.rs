@@ -69,7 +69,10 @@ pub(super) enum Menu {
     WorkspaceAdd(WorkspaceId, Vector2F),
     Session(WorkspaceId, u64, Vector2F),
     NewWorkspace,
-    RenameWorkspace(WorkspaceId),
+    EditWorkspace(WorkspaceId),
+    ChangeDirectory(WorkspaceId),
+    CheckingDirectory(uuid::Uuid),
+    DirectoryError(WorkspaceId),
     NewTmux(WorkspaceId),
     NewTab(Vector2F),
     NameTab(Option<WorkspaceId>),
@@ -185,6 +188,15 @@ struct Folder {
 }
 
 impl Folder {
+    fn disconnected_error(&mut self) {
+        self.pending_ssh = None;
+        self.connection = None;
+        self.request += 1;
+        self.sessions.clear();
+        self.collapsed = true;
+        self.error = None;
+    }
+
     fn disconnected(&self) -> bool {
         self.workspace.ssh.is_some() && self.connection.is_none()
     }
@@ -226,7 +238,11 @@ pub struct Panel {
     pub(super) selected_error_text: Option<String>,
     remote: bool,
     ssh_fields: [Input; 3],
-    field: usize,
+    pub(super) field: usize,
+    pub(super) directory: Input,
+    pub(super) picker: Option<crate::picker::Picker>,
+    pub(super) preview: Option<(ssh::Config, ssh::Connection)>,
+    pub(super) retry: Option<crate::Launch>,
     pub name_input: Input,
     pub session_error: Option<String>,
     folders: Vec<Folder>,
@@ -258,6 +274,10 @@ impl Default for Panel {
             remote: false,
             ssh_fields: Default::default(),
             field: 0,
+            directory: Input::default(),
+            picker: None,
+            preview: None,
+            retry: None,
             session_error: None,
             folders: Vec::new(),
             empty_actions: Default::default(),
@@ -325,12 +345,16 @@ impl Panel {
         self.cancel();
         self.remote = false;
         self.ssh_fields = Default::default();
+        self.directory = Input::default();
         self.name_input = Input::default();
         self.session_error = None;
         self.menu = Some(Menu::NewWorkspace);
     }
 
     pub(super) fn set_remote(&mut self, remote: bool) {
+        if !remote {
+            self.preview = None;
+        }
         self.remote = remote;
         self.select_field(if remote && !self.name_input.as_str().is_empty() {
             1
@@ -343,21 +367,111 @@ impl Panel {
         if index != self.field {
             self.name_field().cancel_drag();
         }
+
         self.field = index;
         self.session_error = None;
+    }
+
+    pub(super) fn field_changed(&mut self) {
+        self.session_error = None;
+        if matches!(self.field, 1..=3) {
+            self.preview = None;
+        }
     }
 
     pub(super) fn name_field(&mut self) -> &mut Input {
         if self.field == 0 {
             &mut self.name_input
+        } else if self.field == 4 {
+            &mut self.directory
         } else {
             &mut self.ssh_fields[self.field - 1]
         }
     }
 
     pub(super) fn next_field(&mut self, backwards: bool) {
-        if self.remote && matches!(self.menu, Some(Menu::NewWorkspace)) {
-            self.select_field((self.field + if backwards { 3 } else { 1 }) % 4);
+        if let Some(fields) = self.workspace_fields() {
+            let index = fields.iter().position(|&i| i == self.field).unwrap();
+            let offset = if backwards { fields.len() - 1 } else { 1 };
+            self.select_field(fields[(index + offset) % fields.len()]);
+        }
+    }
+
+    fn workspace_fields(&self) -> Option<&'static [usize]> {
+        match self.menu? {
+            Menu::NewWorkspace if self.remote => Some(&[0, 1, 2, 3, 4]),
+            Menu::NewWorkspace | Menu::EditWorkspace(_) => Some(&[0, 4]),
+            Menu::ChangeDirectory(_) => Some(&[4]),
+            _ => None,
+        }
+    }
+
+    pub(super) fn edit_workspace(&mut self, menu: Menu, id: WorkspaceId) {
+        self.cancel();
+        let item = &self.folder(id).workspace;
+        self.directory = Input::from(item.working_directory.as_deref().unwrap_or_default());
+        self.name_input = Input::from(self.config(id).name.as_str());
+        self.name_input.navigate("home", true);
+        self.menu = Some(menu);
+        self.session_error = None;
+        if matches!(menu, Menu::ChangeDirectory(_)) {
+            self.field = 4;
+            self.directory.select_all();
+        }
+    }
+
+    pub(super) fn config(&self, id: WorkspaceId) -> &WorkspaceConfig {
+        &self.folder(id).workspace
+    }
+
+    pub(super) fn picker_target(
+        &self,
+    ) -> anyhow::Result<(Option<ssh::Config>, Option<ssh::Transport>)> {
+        match self.menu {
+            Some(Menu::EditWorkspace(id) | Menu::ChangeDirectory(id)) => {
+                let folder = self.folder(id);
+                Ok((
+                    folder.workspace.ssh.clone(),
+                    folder.connection.as_ref().and_then(|c| c.transport.clone()),
+                ))
+            }
+            Some(Menu::NewWorkspace) if self.remote => {
+                let [host, user, port] = &self.ssh_fields;
+                let config = ssh::Config {
+                    host: host.as_str().trim().into(),
+                    user: user.as_str().trim().into(),
+                    port: match port.as_str().trim() {
+                        "" => None,
+                        value => Some(
+                            value
+                                .parse()
+                                .map_err(|_| anyhow::anyhow!("Port must be 1–65535."))?,
+                        ),
+                    },
+                };
+                config.validate()?;
+                let transport = self
+                    .preview
+                    .as_ref()
+                    .filter(|(target, _)| *target == config)
+                    .and_then(|(_, connection)| connection.transport.clone());
+                Ok((Some(config), transport))
+            }
+            Some(Menu::NewWorkspace) => Ok((None, None)),
+            _ => anyhow::bail!("No workspace selected."),
+        }
+    }
+
+    pub(super) fn drop_directory(&mut self, paths: &[String]) {
+        if !matches!(self.picker_target(), Ok((None, _))) {
+            self.session_error = Some("Choose a directory on the remote host.".into());
+        } else if let [path] = paths
+            && std::path::Path::new(path).is_dir()
+        {
+            self.select_field(4);
+            self.directory = Input::from(path.as_str());
+        } else {
+            self.session_error = Some("Drop a single folder.".into());
         }
     }
 
@@ -409,6 +523,9 @@ impl Panel {
         }
     }
     pub fn cancel(&mut self) {
+        self.picker = None;
+        self.preview = None;
+        self.retry = None;
         self.field = 0;
         self.menu = None;
         self.edit = None;
@@ -430,6 +547,25 @@ impl Panel {
     fn find_folder_mut(&mut self, id: WorkspaceId) -> Option<&mut Folder> {
         self.folders.iter_mut().find(|f| f.workspace.id == id)
     }
+
+    pub(super) fn preview_disconnected(&mut self, connection_id: uuid::Uuid, error: String) {
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|(_, c)| c.id == connection_id)
+        {
+            self.preview = None;
+            self.session_error = Some(error);
+        } else if let Some(folder) = self
+            .folders
+            .iter_mut()
+            .find(|f| f.connection.as_ref().is_some_and(|c| c.id == connection_id))
+        {
+            let id = folder.workspace.id;
+            folder.disconnected_error();
+            self.report_workspace_error(id, error);
+        }
+    }
     pub(super) fn reveal_workspace(&mut self, id: WorkspaceId) {
         self.folder_mut(id).collapsed = false;
     }
@@ -446,7 +582,8 @@ impl Panel {
             self.menu,
             Some(
                 Menu::NewWorkspace
-                    | Menu::RenameWorkspace(_)
+                    | Menu::EditWorkspace(_)
+                    | Menu::ChangeDirectory(_)
                     | Menu::NewTmux(_)
                     | Menu::NameTab(_)
                     | Menu::NameGroup(_)
@@ -582,12 +719,7 @@ impl Workspace {
                 };
                 match result {
                     Err(err) => {
-                        folder.pending_ssh = None;
-                        folder.connection = None;
-                        folder.request += 1;
-                        folder.sessions.clear();
-                        folder.collapsed = true;
-                        folder.error = None;
+                        folder.disconnected_error();
                         view.panel.report_workspace_error(id, format!("{err:#}"));
                     }
                     Ok(transport) => {
@@ -785,7 +917,8 @@ impl Workspace {
             Some(
                 Menu::Workspace(target, _)
                     | Menu::WorkspaceAdd(target, _)
-                    | Menu::RenameWorkspace(target)
+                    | Menu::EditWorkspace(target)
+                    | Menu::ChangeDirectory(target)
                     | Menu::NewTmux(target)
                     | Menu::NameTab(Some(target))
                     | Menu::Session(target, ..)
@@ -910,9 +1043,12 @@ impl Workspace {
 
     pub(super) fn submit_name(&mut self, ctx: &mut warpui::ViewContext<Self>) {
         let name = self.panel.name_input.as_str().trim();
-        if let Some(Menu::RenameWorkspace(id)) = self.panel.menu {
-            match workspace::rename(ctx, id, name) {
-                Ok(name) => {
+        let directory = self.panel.directory.as_str();
+        if let Some(menu @ (Menu::EditWorkspace(id) | Menu::ChangeDirectory(id))) = self.panel.menu
+        {
+            let name = matches!(menu, Menu::EditWorkspace(_)).then_some(name);
+            match workspace::edit(ctx, id, name, directory) {
+                Ok(updated) => {
                     for other in ctx
                         .window_ids()
                         .filter(|w| *w != ctx.window_id())
@@ -923,13 +1059,13 @@ impl Workspace {
                                 if let Some(folder) =
                                     view.panel.folders.iter_mut().find(|f| f.workspace.id == id)
                                 {
-                                    folder.workspace.name.clone_from(&name);
+                                    folder.workspace.clone_from(&updated);
                                     ctx.notify();
                                 }
                             });
                         }
                     }
-                    self.panel.folder_mut(id).workspace.name = name;
+                    self.panel.folder_mut(id).workspace = updated;
                     self.panel.cancel();
                 }
                 Err(err) => self.panel.session_error = Some(err.to_string()),
@@ -937,27 +1073,11 @@ impl Workspace {
             return;
         }
         if matches!(self.panel.menu, Some(Menu::NewWorkspace)) {
-            let ssh = if self.panel.remote {
-                let [host, user, port] = &self.panel.ssh_fields;
-                let port = match port.as_str().trim() {
-                    "" => None,
-                    value => match value.parse() {
-                        Ok(port) => Some(port),
-                        Err(_) => {
-                            self.panel.session_error = Some("Port must be 1–65535.".into());
-                            return;
-                        }
-                    },
-                };
-                Some(ssh::Config {
-                    host: host.as_str().trim().into(),
-                    user: user.as_str().trim().into(),
-                    port,
-                })
-            } else {
-                None
-            };
-            match workspace::create(ctx, name, ssh) {
+            match self
+                .panel
+                .picker_target()
+                .and_then(|(ssh, _)| workspace::create(ctx, name, ssh, directory))
+            {
                 Ok(item) => {
                     let id = item.id;
                     for other in ctx
@@ -974,7 +1094,13 @@ impl Workspace {
                             });
                         }
                     }
-                    self.panel.folders.push(Folder::new(item, true));
+                    let mut folder = Folder::new(item, true);
+                    if let Some((config, connection)) = self.panel.preview.take()
+                        && folder.workspace.ssh.as_ref() == Some(&config)
+                    {
+                        folder.connection = Some(connection);
+                    }
+                    self.panel.folders.push(folder);
                     self.panel.cancel();
                     self.handle_action(&Action::SelectWorkspace(id), ctx);
                     self.panel.scroll.scroll_to_position(ScrollTarget {
@@ -1017,7 +1143,7 @@ impl Workspace {
                 self.select_workspace(id, ctx);
                 self.switch_local();
             }
-            self.add_tab(None, Some(&name));
+            self.add_tab(Some(&name), ctx);
             return;
         }
         let Some(Menu::NewTmux(id)) = self.panel.menu else {
@@ -1045,6 +1171,9 @@ impl Workspace {
     }
 
     fn creation_menu(&self, menu: Menu) -> Box<dyn Element> {
+        if self.panel.picker.is_some() {
+            return self.picker_view();
+        }
         let mut col = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
@@ -1060,10 +1189,43 @@ impl Workspace {
                 .finish()
         };
         let mouse = &self.panel.menu_items;
+        if matches!(menu, Menu::CheckingDirectory(_) | Menu::DirectoryError(_)) {
+            col = col.with_spacing(8.);
+            if let Menu::DirectoryError(id) = menu {
+                col.add_child(label("Cannot open working directory".into()));
+                if let Some(error) = &self.panel.session_error {
+                    col.add_child(
+                        Text::new(error.clone(), self.ui, 12.)
+                            .with_color(self.colors.fg)
+                            .copyable(),
+                    );
+                }
+                col.add_child(item(
+                    &mouse[2],
+                    "Change Working Directory…".into(),
+                    Action::Menu(Menu::ChangeDirectory(id)),
+                    "edit_invalid_directory",
+                ));
+                col.add_child(self.dialog_actions(
+                    ("Cancel", "directory_cancel", Action::Dismiss),
+                    ("Open in Home", "directory_home", Action::OpenInHome),
+                    self.colors.accent,
+                ));
+            } else {
+                col.add_child(label("Checking working directory…".into()));
+                col.add_child(item(
+                    &mouse[0],
+                    "Cancel".into(),
+                    Action::Dismiss,
+                    "directory_cancel",
+                ));
+            }
+            return self.dialog_frame(col.finish());
+        }
         if self.panel.naming() {
             col = col.with_spacing(6.);
             let tmux = matches!(menu, Menu::NewTmux(_));
-            let rename = matches!(menu, Menu::RenameWorkspace(_));
+            let editing = matches!(menu, Menu::EditWorkspace(_) | Menu::ChangeDirectory(_));
             if matches!(menu, Menu::NewWorkspace) {
                 let mut types = Flex::row().with_spacing(8.);
                 for (i, title) in ["Local", "Remote (SSH)"].into_iter().enumerate() {
@@ -1081,24 +1243,31 @@ impl Workspace {
                 }
                 col.add_child(types.finish());
             }
-            col.add_child(label(
-                if matches!(menu, Menu::NewWorkspace) {
-                    "Workspace name"
-                } else if rename {
-                    "New workspace name"
-                } else if tmux {
-                    "New tmux session name"
-                } else if matches!(menu, Menu::NameGroup(_)) {
-                    "New group name"
-                } else {
-                    "New tab name"
-                }
-                .into(),
-            ));
-            let remote = self.panel.remote && matches!(menu, Menu::NewWorkspace);
-            for i in 0..if remote { 4 } else { 1 } {
+            if let Menu::ChangeDirectory(id) = menu {
+                col.add_child(label(format!(
+                    "Change Working Directory — {}",
+                    self.panel.config(id).name
+                )));
+            } else {
+                col.add_child(label(
+                    if matches!(menu, Menu::NewWorkspace | Menu::EditWorkspace(_)) {
+                        "Workspace name"
+                    } else if tmux {
+                        "New tmux session name"
+                    } else if matches!(menu, Menu::NameGroup(_)) {
+                        "New group name"
+                    } else {
+                        "New tab name"
+                    }
+                    .into(),
+                ));
+            }
+            for &i in self.panel.workspace_fields().unwrap_or(&[0]) {
                 let value = if i == 0 {
                     &self.panel.name_input
+                } else if i == 4 {
+                    col.add_child(label("Working Directory · Clear to use Home".into()));
+                    &self.panel.directory
                 } else {
                     col.add_child(label(
                         [
@@ -1131,7 +1300,30 @@ impl Workspace {
                     .with_border(Border::all(1.).with_border_fill(Fill::Solid(border)))
                     .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
                     .finish();
-                col.add_child(field);
+                if i == 4 {
+                    let field = SavePosition::new(field, "workspace_directory_input")
+                        .for_single_frame()
+                        .finish();
+                    let browse = button(
+                        self.colors,
+                        &mouse[8],
+                        icon(self.colors, "folder.svg", 18.),
+                        Action::BrowseDirectory,
+                    );
+                    col.add_child(
+                        Flex::row()
+                            .with_spacing(6.)
+                            .with_child(Expanded::new(1., field).finish())
+                            .with_child(
+                                SavePosition::new(browse, "browse_directory")
+                                    .for_single_frame()
+                                    .finish(),
+                            )
+                            .finish(),
+                    );
+                } else {
+                    col.add_child(field);
+                }
             }
             if let Some(error) = &self.panel.session_error {
                 col.add_child(
@@ -1140,7 +1332,7 @@ impl Workspace {
                         .copyable(),
                 );
             }
-            let submit = if rename {
+            let submit = if editing {
                 "workspace_rename_submit"
             } else if tmux {
                 "tmux_create"
@@ -1155,7 +1347,7 @@ impl Workspace {
             let actions = self.dialog_actions(
                 ("Cancel  Esc", cancel, Action::Dismiss),
                 (
-                    if rename { "Rename  ↩" } else { "Create  ↩" },
+                    if editing { "Save  ↩" } else { "Create  ↩" },
                     submit,
                     Action::SubmitName,
                 ),
@@ -1211,8 +1403,8 @@ impl Workspace {
                     col.add_child(self.session_divider());
                     col.add_child(item(
                         &mouse[3],
-                        "Rename Workspace…".into(),
-                        Action::Menu(Menu::RenameWorkspace(id)),
+                        "Edit Workspace…".into(),
+                        Action::Menu(Menu::EditWorkspace(id)),
                         "rename_workspace",
                     ));
                     if folder.sessions.is_empty() && !self.workspace_in_use(id) {
@@ -2428,7 +2620,10 @@ impl Workspace {
                 (self.creation_menu(menu), at(pos))
             }
             Menu::NewWorkspace
-            | Menu::RenameWorkspace(_)
+            | Menu::CheckingDirectory(_)
+            | Menu::DirectoryError(_)
+            | Menu::EditWorkspace(_)
+            | Menu::ChangeDirectory(_)
             | Menu::NewTmux(_)
             | Menu::NameTab(_)
             | Menu::NameGroup(_) => (
@@ -2489,8 +2684,14 @@ impl Workspace {
             Menu::Terminal(pos, selected) => (self.terminal_menu(selected), at(pos)),
         };
         let popup = if self.panel.naming()
-            || matches!(menu, Menu::Settings | Menu::Confirm(..) | Menu::Error)
-        {
+            || matches!(
+                menu,
+                Menu::Settings
+                    | Menu::Confirm(..)
+                    | Menu::Error
+                    | Menu::CheckingDirectory(_)
+                    | Menu::DirectoryError(_)
+            ) {
             EventHandler::new(body)
                 .on_left_mouse_down(|_, _, _| DispatchEventResult::StopPropagation)
                 .finish()
@@ -2720,8 +2921,8 @@ impl Workspace {
                     })
                     .finish();
                     let item = Container::new(item)
-                    .with_background_color(colors.overlay(if active { 26 } else { 0 }))
-                    .finish();
+                        .with_background_color(colors.overlay(if active { 26 } else { 0 }))
+                        .finish();
                     list.add_child(
                         Container::new(
                             SavePosition::new(

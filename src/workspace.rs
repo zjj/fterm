@@ -49,6 +49,8 @@ pub(super) struct WorkspaceConfig {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh: Option<crate::ssh::Config>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
 }
 
 impl WorkspaceConfig {
@@ -56,6 +58,7 @@ impl WorkspaceConfig {
         Self {
             id: WorkspaceId::new(),
             name: "Command".into(),
+            working_directory: None,
             ssh: None,
         }
     }
@@ -125,6 +128,33 @@ fn path(ctx: &AppContext) -> PathBuf {
     Store::as_ref(ctx).path.with_file_name("workspace.json")
 }
 
+pub(super) fn local_directory(directory: Option<&str>) -> Result<PathBuf> {
+    let path = directory.unwrap_or("~");
+    if path.starts_with('/') {
+        return Ok(path.into());
+    }
+    let mut home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set.")?);
+    if path != "~" {
+        let suffix = path
+            .strip_prefix("~/")
+            .context("Expected an absolute directory or ~/path.")?;
+        home.push(suffix.trim_start_matches('/'));
+    }
+    Ok(home)
+}
+
+pub(super) fn check_local_directory(directory: &str) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = local_directory(Some(directory))?;
+    ensure!(fs::metadata(&path)?.is_dir(), "Not a directory.");
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // Entering a directory requires search permission, not permission to list it.
+    if unsafe { libc::access(path.as_ptr(), libc::X_OK) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
 fn load(path: &Path) -> Result<Snapshot> {
     let bytes = match fs::read(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -173,6 +203,7 @@ impl Snapshot {
         }
         self.workspaces.push(WorkspaceConfig {
             id: WorkspaceId::LEGACY_TMUX,
+            working_directory: None,
             ssh: None,
             name,
         });
@@ -206,14 +237,25 @@ pub(super) fn create(
     ctx: &AppContext,
     name: &str,
     ssh: Option<crate::ssh::Config>,
+    directory: &str,
 ) -> Result<WorkspaceConfig> {
-    add_workspace(&path(ctx), name, ssh)
+    create_workspace(&path(ctx), name, ssh, directory)
 }
 
+#[cfg(test)]
 fn add_workspace(
     file: &Path,
     name: &str,
     ssh: Option<crate::ssh::Config>,
+) -> Result<WorkspaceConfig> {
+    create_workspace(file, name, ssh, "")
+}
+
+fn create_workspace(
+    file: &Path,
+    name: &str,
+    ssh: Option<crate::ssh::Config>,
+    directory: &str,
 ) -> Result<WorkspaceConfig> {
     let mut snapshot = load(file)?;
     if ssh.is_some() {
@@ -221,6 +263,7 @@ fn add_workspace(
     }
     let workspace = WorkspaceConfig {
         ssh,
+        working_directory: (!directory.is_empty()).then(|| directory.to_owned()),
         id: WorkspaceId::new(),
         name: name.trim().to_owned(),
     };
@@ -230,24 +273,40 @@ fn add_workspace(
     Ok(workspace)
 }
 
-pub(super) fn rename(ctx: &AppContext, id: WorkspaceId, name: &str) -> Result<String> {
-    rename_workspace(&path(ctx), id, name)
+pub(super) fn edit(
+    ctx: &AppContext,
+    id: WorkspaceId,
+    name: Option<&str>,
+    directory: &str,
+) -> Result<WorkspaceConfig> {
+    edit_workspace(&path(ctx), id, name, directory)
 }
 
+#[cfg(test)]
 fn rename_workspace(file: &Path, id: WorkspaceId, name: &str) -> Result<String> {
+    Ok(edit_workspace(file, id, Some(name), "")?.name)
+}
+
+fn edit_workspace(
+    file: &Path,
+    id: WorkspaceId,
+    name: Option<&str>,
+    directory: &str,
+) -> Result<WorkspaceConfig> {
     let mut snapshot = load(file)?;
     let workspace = snapshot
         .workspaces
         .iter_mut()
         .find(|workspace| workspace.id == id)
         .context("Workspace no longer exists.")?;
-    let name = name.trim();
-    if workspace.name != name {
-        workspace.name = name.to_owned();
-        validate(&snapshot)?;
-        settings::save_json(&snapshot, file)?;
+    if let Some(name) = name {
+        workspace.name = name.trim().to_owned();
     }
-    Ok(name.to_owned())
+    workspace.working_directory = (!directory.is_empty()).then(|| directory.to_owned());
+    let updated = workspace.clone();
+    validate(&snapshot)?;
+    settings::save_json(&snapshot, file)?;
+    Ok(updated)
 }
 
 pub(super) fn remove(ctx: &AppContext, id: WorkspaceId) -> Result<()> {
@@ -307,6 +366,13 @@ fn validate(snapshot: &Snapshot) -> Result<()> {
     let mut ids = HashSet::new();
     let mut names = HashSet::new();
     for workspace in &snapshot.workspaces {
+        if let Some(path) = &workspace.working_directory {
+            ensure!(
+                (path.starts_with('/') || path == "~" || path.starts_with("~/"))
+                    && !path.chars().any(char::is_control),
+                "Use an absolute directory or ~/path."
+            );
+        }
         if let Some(ssh) = &workspace.ssh {
             ensure!(
                 snapshot.version == 4 && workspace.id != WorkspaceId::LEGACY_TMUX,
@@ -386,6 +452,29 @@ fn ssh_catalog_keeps_connection_settings_and_scoped_restore_without_passwords() 
     invalid["workspaces"][0]["ssh"]["password"] = serde_json::json!("not allowed");
     fs::write(&path, invalid.to_string()).unwrap();
     assert!(load(&path).is_err());
+}
+
+#[test]
+fn directory_edits_preserve_literal_paths_and_other_workspace_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("workspace.json");
+    let path = "~/项目/it's $HOME #1 ";
+    let item = create_workspace(&file, "A", None, path).unwrap();
+    assert_eq!(
+        load(&file).unwrap().workspaces[0]
+            .working_directory
+            .as_deref(),
+        Some(path)
+    );
+    let before = fs::read(&file).unwrap();
+    for invalid in ["../a", "~other", "/a\nb", "$HOME/path"] {
+        assert!(edit_workspace(&file, item.id, Some("B"), invalid).is_err());
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+    edit_workspace(&file, item.id, None, "").unwrap();
+    let saved = load(&file).unwrap();
+    assert_eq!(saved.workspaces[0].name, "A");
+    assert!(saved.workspaces[0].working_directory.is_none());
 }
 
 #[test]

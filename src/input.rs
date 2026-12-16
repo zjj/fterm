@@ -231,8 +231,13 @@ impl Element for LineInput {
         ctx: &mut LayoutContext,
         app: &AppContext,
     ) -> Vector2F {
+        let text = if self.name_field == Some(4) && self.text.is_empty() {
+            "Home (default)"
+        } else {
+            &self.text
+        };
         let line = ctx.text_layout_cache.layout_line(
-            &self.text,
+            text,
             LineStyle {
                 font_size: self.font_size,
                 line_height_ratio: DEFAULT_UI_LINE_HEIGHT_RATIO,
@@ -240,7 +245,7 @@ impl Element for LineInput {
                 fixed_width_tab_size: None,
             },
             &[(
-                0..self.text.chars().count(),
+                0..text.chars().count(),
                 StyleAndFont::new(self.font, Properties::default(), TextStyle::new()),
             )],
             f32::INFINITY,
@@ -302,7 +307,11 @@ impl Element for LineInput {
         line.paint(
             RectF::new(text_origin, vec2f(line.width + 1., size.y())),
             &Default::default(),
-            self.colors.fg,
+            if self.text.is_empty() {
+                self.colors.muted
+            } else {
+                self.colors.fg
+            },
             app.font_cache(),
             ctx.scene,
         );
@@ -349,6 +358,12 @@ impl Element for LineInput {
                 .unwrap_or(0)
         };
         let pointer = match event.raw_event() {
+            Event::DragAndDropFiles { paths, location }
+                if self.name_field == Some(4) && inside(ctx, *location) =>
+            {
+                ctx.dispatch_typed_action(Action::DropDirectory(paths.clone()));
+                return true;
+            }
             Event::LeftMouseDown {
                 position,
                 modifiers,

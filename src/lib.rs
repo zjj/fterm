@@ -4,6 +4,7 @@ mod hints;
 mod input;
 mod native;
 mod panes;
+mod picker;
 mod settings;
 mod workspace;
 pub use settings::install as install_settings;
@@ -91,6 +92,10 @@ enum Action {
     CopyText(String),
     SelectErrorText(Option<String>),
     WorkspaceType(bool),
+    BrowseDirectory,
+    DropDirectory(Vec<String>),
+    Picker(picker::Action),
+    OpenInHome,
     InputPointer(Option<usize>, input::Pointer),
     ToggleWorkspace(WorkspaceId),
     ToggleWindows(Source),
@@ -294,6 +299,20 @@ struct Workspace {
     hold: bool,
 }
 
+enum Launch {
+    Tab(Option<String>),
+    Split(Direction),
+    Tmux(tmux::Target),
+}
+
+fn should_inherit_current_directory(request: &Launch, workspace_directory: Option<&str>) -> bool {
+    match request {
+        Launch::Tab(_) => workspace_directory.is_none(),
+        Launch::Split(_) => true,
+        Launch::Tmux(_) => false,
+    }
+}
+
 struct TmuxWorkspace {
     window_list: Disclosure,
     add: MouseStateHandle,
@@ -467,7 +486,7 @@ fn open_window(
                     if let Some((_, target)) = target {
                         workspace.switch_tmux(target, ctx);
                     } else {
-                        workspace.add(shell);
+                        workspace.add(shell, ctx);
                     }
                 }
             }
@@ -582,9 +601,22 @@ impl Workspace {
     }
 
     fn switch_tmux(&mut self, target: tmux::Target, ctx: &mut ViewContext<Self>) {
+        if matches!(target, tmux::Target::Open(_) | tmux::Target::Create(_)) {
+            self.launch(Launch::Tmux(target), ctx);
+        } else {
+            self.connect_tmux(target, None, ctx);
+        }
+    }
+
+    fn connect_tmux(
+        &mut self,
+        target: tmux::Target,
+        directory: Option<String>,
+        ctx: &mut ViewContext<Self>,
+    ) {
         self.panel.cancel();
         let Some(workspace) = self.workspace_id() else {
-            self.panel.menu = Some(Menu::NewWorkspace);
+            self.panel.new_workspace();
             return;
         };
         if let tmux::Target::Attach(id) = target {
@@ -610,7 +642,7 @@ impl Workspace {
             }
         };
         let is_remote = remote.is_some();
-        let (client, updates) = tmux::Client::start(&workspace.socket(), target, remote);
+        let (client, updates) = tmux::Client::start(&workspace.socket(), target, remote, directory);
         let source = Source {
             workspace,
             connection: self.next_source,
@@ -1018,20 +1050,120 @@ impl Workspace {
         self.tabs[index].focused = id;
         true
     }
-    fn start_pane(&mut self, shell: Option<tty::Shell>) -> Option<Pane> {
+    fn launch(&mut self, request: Launch, ctx: &mut ViewContext<Self>) {
+        let Some(id) = self.workspace_id() else {
+            return;
+        };
+        let config = self.panel.config(id);
+        let directory = config
+            .working_directory
+            .clone()
+            .filter(|p| !matches!(p.as_str(), "~" | "~/"));
+        if config.ssh.is_none()
+            && should_inherit_current_directory(&request, config.working_directory.as_deref())
+            && let Some(path) = self
+                .current_pane()
+                .and_then(|t| t.session.directory().or_else(|| t.directory.clone()))
+        {
+            self.open_terminal(request, None, Some(path), None);
+            return;
+        }
+        let Some(path) = directory else {
+            self.launch_checked(request, None, ctx);
+            return;
+        };
+        let remote = match self.panel.transport(id) {
+            Ok(remote) => remote,
+            Err(error) => {
+                self.panel.report_workspace_error(id, error.into());
+                return;
+            }
+        };
+        let host = config.ssh.as_ref().map_or("Local", |ssh| ssh.host.as_str());
+        let description = format!("{host} · {path}");
+        let token = uuid::Uuid::new_v4();
+        self.panel.menu = Some(Menu::CheckingDirectory(token));
+        self.panel.session_error = None;
+        let checked_path = path.clone();
+        let open_name = match &request {
+            Launch::Tmux(tmux::Target::Open(name)) => Some(name.clone()),
+            _ => None,
+        };
+        ctx.spawn(
+            async move {
+                if let Some(remote) = remote {
+                    remote.check_directory(&checked_path)
+                } else {
+                    let result = workspace::check_local_directory(&checked_path);
+                    // CLI --tmux can still attach when the configured start path disappeared.
+                    if result.is_err()
+                        && let Some(name) = open_name
+                        && tmux::list_sessions(&id.socket(), None)?
+                            .iter()
+                            .any(|(_, existing)| *existing == name)
+                    {
+                        return Ok(());
+                    }
+                    result
+                }
+            },
+            move |view, result, ctx| {
+                if !matches!(view.panel.menu, Some(Menu::CheckingDirectory(t)) if t == token)
+                    || view.workspace_id() != Some(id)
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        view.panel.cancel();
+                        view.launch_checked(request, Some(path), ctx);
+                    }
+                    Err(error) => {
+                        view.panel.menu = Some(Menu::DirectoryError(id));
+                        view.panel.session_error = Some(format!("{description}\n{error:#}"));
+                        view.panel.retry = Some(request);
+                    }
+                }
+                ctx.notify();
+            },
+        );
+    }
+
+    fn launch_checked(
+        &mut self,
+        request: Launch,
+        directory: Option<String>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        if let Launch::Tmux(target) = request {
+            self.connect_tmux(target, directory, ctx);
+            return;
+        }
+        let Some(id) = self.workspace_id() else {
+            return;
+        };
+        if self.panel.is_remote(id) {
+            self.open_terminal(request, None, None, directory.as_deref());
+        } else {
+            match workspace::local_directory(directory.as_deref()) {
+                Ok(path) => self.open_terminal(request, None, Some(path), None),
+                Err(err) => self.panel.report_workspace_error(id, err.to_string()),
+            }
+        }
+    }
+
+    fn start_pane(
+        &mut self,
+        shell: Option<tty::Shell>,
+        working_directory: Option<PathBuf>,
+        remote_path: Option<&str>,
+    ) -> Option<Pane> {
         let remote = match self.panel.transport(self.workspace_id()?) {
             Ok(remote) => remote,
             Err(err) => {
                 self.panel.report_error(err.into());
                 return None;
             }
-        };
-        let working_directory = if remote.is_some() {
-            None
-        } else {
-            self.current_pane()
-                .and_then(|t| t.session.directory().or_else(|| t.directory.clone()))
-                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         };
         let id = self.next;
         let explicit_command = shell.is_some();
@@ -1057,7 +1189,10 @@ impl Workspace {
             ..Default::default()
         };
         if let Some(transport) = &remote {
-            options.shell = Some(tty::Shell::new("/usr/bin/ssh".into(), transport.args(true)));
+            options.shell = Some(tty::Shell::new(
+                "/usr/bin/ssh".into(),
+                transport.shell_args(remote_path),
+            ));
         } else if let Err(err) = self.prefs.apply_shell(&mut options) {
             self.panel
                 .report_error(format!("{err}. Using system shell. Open Settings to fix."));
@@ -1089,11 +1224,20 @@ impl Workspace {
             pointer: Default::default(),
         })
     }
-    fn add(&mut self, shell: Option<tty::Shell>) {
-        self.add_tab(shell, None);
+    fn add(&mut self, shell: Option<tty::Shell>, ctx: &mut ViewContext<Self>) {
+        if shell.is_some() {
+            self.open_terminal(
+                Launch::Tab(None),
+                shell,
+                std::env::var_os("HOME").map(PathBuf::from),
+                None,
+            );
+        } else {
+            self.add_tab(None, ctx);
+        }
     }
 
-    fn add_tab(&mut self, shell: Option<tty::Shell>, name: Option<&str>) {
+    fn add_tab(&mut self, name: Option<&str>, ctx: &mut ViewContext<Self>) {
         let Some(workspace) = self.workspace_id() else {
             self.panel.new_workspace();
             return;
@@ -1112,8 +1256,29 @@ impl Workspace {
             self.tmux_command(tmux::new_window(tab.map(|tab| tab.id), name));
             return;
         }
-        let Some(pane) = self.start_pane(shell) else {
+        self.launch(Launch::Tab(name.map(str::to_owned)), ctx);
+    }
+
+    fn open_terminal(
+        &mut self,
+        request: Launch,
+        shell: Option<tty::Shell>,
+        local: Option<PathBuf>,
+        remote: Option<&str>,
+    ) {
+        let Some(pane) = self.start_pane(shell, local, remote) else {
             return;
+        };
+        let name = match request {
+            Launch::Tab(name) => name,
+            Launch::Split(direction) => {
+                if let Some(i) = self.index(self.active) {
+                    self.tabs[i].insert_pane(pane, direction);
+                    self.select(self.active);
+                }
+                return;
+            }
+            Launch::Tmux(_) => unreachable!(),
         };
         let id = pane.id;
         let group = self.current().and_then(|t| t.group);
@@ -1128,7 +1293,7 @@ impl Workspace {
                 tmux_title: None,
                 focused: id,
                 panes: vec![pane],
-                name: name.map(str::to_owned),
+                name,
                 group,
                 mouse: Default::default(),
                 drag: Default::default(),
@@ -1136,7 +1301,7 @@ impl Workspace {
         );
         self.select(id);
     }
-    fn split(&mut self, direction: Direction) {
+    fn split(&mut self, direction: Direction, ctx: &mut ViewContext<Self>) {
         let Some(i) = self.index(self.active) else {
             return;
         };
@@ -1157,11 +1322,7 @@ impl Workspace {
             ));
             return;
         }
-        let Some(pane) = self.start_pane(None) else {
-            return;
-        };
-        self.tabs[i].insert_pane(pane, direction);
-        self.select(self.active);
+        self.launch(Launch::Split(direction), ctx);
     }
     fn close_pane(&mut self, id: u64, ctx: &mut ViewContext<Self>, foreground: bool) {
         if foreground && self.current_pane().is_some_and(|p| p.id == id) {
@@ -1337,6 +1498,7 @@ impl Workspace {
 
     fn input_key(&mut self, k: &Keystroke, key: &str, ctx: &mut ViewContext<Self>) -> bool {
         let naming = self.panel.naming();
+        let directory = naming && self.panel.field == 4;
         let settings = matches!(self.panel.menu, Some(Menu::Settings));
         let finding = self.find.is_some() && self.panel.menu.is_none();
         let Some(input) = self.active_input() else {
@@ -1373,7 +1535,9 @@ impl Workspace {
             }
             "v" if command => {
                 let clipboard = ctx.clipboard().read();
-                let text = if naming || settings {
+                let text = if directory {
+                    clipboard.plain_text.trim_end_matches(['\r', '\n'])
+                } else if naming || settings {
                     clipboard.plain_text.trim()
                 } else {
                     &clipboard.plain_text
@@ -1396,7 +1560,7 @@ impl Workspace {
         self.marked.clear();
         if changed {
             if naming {
-                self.panel.session_error = None;
+                self.panel.field_changed();
             } else if finding {
                 self.search_output(false, false);
             }
@@ -1464,6 +1628,15 @@ impl Workspace {
                     self.panel.next_field(k.shift);
                 }
                 _ => (),
+            }
+            return;
+        }
+        if matches!(
+            self.panel.menu,
+            Some(Menu::CheckingDirectory(_) | Menu::DirectoryError(_))
+        ) {
+            if key == "escape" {
+                self.panel.cancel();
             }
             return;
         }
@@ -1535,7 +1708,7 @@ impl Workspace {
                 && !k.ctrl
                 && let Some(direction) = tmux_split_direction(&k.key)
             {
-                self.split(direction);
+                self.split(direction, ctx);
                 return;
             }
             if tmux_prefix && !k.ctrl && !k.shift {
@@ -1561,11 +1734,14 @@ impl Workspace {
                 "q" => ctx.terminate_app(TerminationMode::Cancellable, None),
                 "n" => open(ctx, None, false),
                 "t" => self.handle_action(&Action::Add, ctx),
-                "d" => self.split(if secondary {
-                    Direction::Down
-                } else {
-                    Direction::Right
-                }),
+                "d" => self.split(
+                    if secondary {
+                        Direction::Down
+                    } else {
+                        Direction::Right
+                    },
+                    ctx,
+                ),
                 "w" => {
                     if let Some(pane) = self.current_pane() {
                         self.request_close(workspace::Close::Pane(pane.id), ctx);
@@ -1762,6 +1938,16 @@ impl TypedActionView for Workspace {
                 _ => {}
             }
         }
+        if self.panel.picker.is_some() {
+            match action {
+                Action::Key(key, _) => self.picker_key(&key.key, ctx),
+                Action::Picker(action) => self.picker_action(action, ctx),
+                Action::Dismiss => self.picker_key("escape", ctx),
+                _ => return,
+            }
+            ctx.notify();
+            return;
+        }
         if self.await_ssh(action, ctx) {
             ctx.notify();
             return;
@@ -1780,6 +1966,21 @@ impl TypedActionView for Workspace {
             Action::WorkspaceType(remote) => {
                 self.marked.clear();
                 self.panel.set_remote(remote);
+            }
+            Action::BrowseDirectory => {
+                self.marked.clear();
+                self.panel.select_field(4);
+                self.browse_directory(ctx);
+            }
+            Action::OpenInHome => {
+                if let Some(request) = self.panel.retry.take() {
+                    self.panel.cancel();
+                    self.launch_checked(request, None, ctx);
+                }
+            }
+            Action::DropDirectory(ref paths) => {
+                self.marked.clear();
+                self.panel.drop_directory(paths);
             }
             Action::InputPointer(field, pointer) => {
                 if let Some(index) = field {
@@ -1866,9 +2067,12 @@ impl TypedActionView for Workspace {
                 self.marked.clear();
                 self.panel.new_workspace();
             }
-            Action::Menu(
-                menu @ (Menu::RenameWorkspace(_) | Menu::NewTmux(_) | Menu::NameTab(_)),
-            ) => {
+            Action::Menu(menu @ (Menu::EditWorkspace(id) | Menu::ChangeDirectory(id))) => {
+                self.find = None;
+                self.marked.clear();
+                self.panel.edit_workspace(menu, id);
+            }
+            Action::Menu(menu @ (Menu::NewTmux(_) | Menu::NameTab(_))) => {
                 self.panel.cancel();
                 self.find = None;
                 self.marked.clear();
@@ -1919,7 +2123,7 @@ impl TypedActionView for Workspace {
                 if let Some(input) = self.active_input() {
                     if input.insert(text) {
                         if self.panel.naming() {
-                            self.panel.session_error = None;
+                            self.panel.field_changed();
                         } else if self.find.is_some() && self.panel.menu.is_none() {
                             self.search_output(false, false);
                         }
@@ -1929,13 +2133,13 @@ impl TypedActionView for Workspace {
                         && self.tmux.is_some()
                         && let Some(direction) = tmux_split_direction(text)
                     {
-                        self.split(direction);
+                        self.split(direction, ctx);
                     } else if let Some(t) = self.current_pane() {
                         t.session.input(text.clone());
                     }
                 }
             }
-            Action::Split(direction) => self.split(direction),
+            Action::Split(direction) => self.split(direction, ctx),
             Action::Focus(id) => {
                 if let Some(i) = self.owner(id)
                     && self.focus_pane(i, id)
@@ -2075,7 +2279,7 @@ impl TypedActionView for Workspace {
             }
             Action::Add => {
                 self.panel.cancel();
-                self.add(None);
+                self.add(None, ctx);
             }
             Action::Toggle => self.toggle(),
             _ => {
@@ -2255,4 +2459,26 @@ pub fn run() -> anyhow::Result<()> {
             workspace::reopen(ctx, hold);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_local_tabs_prefer_workspace_directory() {
+        assert!(!should_inherit_current_directory(
+            &Launch::Tab(None),
+            Some("~/workspace")
+        ));
+        assert!(should_inherit_current_directory(&Launch::Tab(None), None));
+    }
+
+    #[test]
+    fn split_inherits_current_pane_directory() {
+        assert!(should_inherit_current_directory(
+            &Launch::Split(Direction::Right),
+            Some("~/workspace")
+        ));
+    }
 }
