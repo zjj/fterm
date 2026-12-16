@@ -102,7 +102,10 @@ Linux Wayland 下，可用 `./target/debug/fterm --borderless` 启动，不显�
 | `make test-gui` | 运行当前平台的 GUI 测试（需要 macOS 图形会话或原生 Wayland 会话） |
 | `make release` | 构建优化版本 |
 | `make bundle` | macOS：构建并打包 `.app`，完成后输出应用路径 |
-| `make dmg` | macOS：构建安装镜像 `target/fterm.dmg`，打开后可将 fterm 拖到「应用程序」 |
+| `make dmg` | macOS：构建安装镜像 `target/fterm-<版本>-macos-<架构>.dmg`，打开后可将 fterm 拖到「应用程序」 |
+| `make tar.gz` | Linux：构建 `target/fterm-<版本>-linux-<架构>.tar.gz`，包含可执行文件、文档和许可证 |
+
+准备发布时，运行 `sh bump-version.sh 0.5.2`（替换为下一版本号）并提交改动。脚本会更新 Cargo 版本、锁文件和规格文档，并递增 macOS 构建号。在各自的目标平台上打包。
 
 默认使用 ad hoc 签名打包应用。若要在 App Store 之外公开分发，请运行 `make dmg SIGN_IDENTITY='Developer ID Application: 证书名称 (TEAMID)'`，为应用和 DMG 签名，再手动提交 Apple 公证。
 

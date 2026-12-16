@@ -102,7 +102,10 @@ On Linux Wayland, launch with `./target/debug/fterm --borderless` to hide the na
 | `make test-gui` | Run GUI tests for the current platform (requires a macOS graphical session or a native Wayland session) |
 | `make release` | Build an optimized binary |
 | `make bundle` | macOS: build the `.app` bundle and print its path |
-| `make dmg` | macOS: create `target/fterm.dmg`; open it and drag fterm to Applications to install |
+| `make dmg` | macOS: create `target/fterm-<version>-macos-<arch>.dmg`; open it and drag fterm to Applications to install |
+| `make tar.gz` | Linux: create `target/fterm-<version>-linux-<arch>.tar.gz` with the executable, documentation, and licenses |
+
+To prepare a release, run `sh bump-version.sh 0.5.2` (replace `0.5.2` with the next version) and commit the resulting changes. The script updates the Cargo version, lockfile, and specification, and increments the macOS bundle build number. Build each archive on its target platform.
 
 By default, the app is packaged with ad hoc signing. To distribute it publicly outside the App Store, run `make dmg SIGN_IDENTITY='Developer ID Application: Certificate Name (TEAMID)'` to sign both the app and the DMG, then submit them to Apple for notarization manually.
 

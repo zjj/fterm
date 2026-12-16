@@ -226,8 +226,11 @@ make test       # 库测试
 make test-gui   # GUI 测试
 make release    # 发布构建
 make bundle     # 发布构建并打包
-make dmg        # 生成 target/fterm.dmg
+make dmg        # macOS：生成 target/fterm-<版本>-macos-<架构>.dmg
+make tar.gz     # Linux：生成 target/fterm-<版本>-linux-<架构>.tar.gz
 ```
+
+使用 `sh bump-version.sh <版本号>` 同步更新 Cargo、锁文件和本文的版本，并递增 macOS 构建号。打包时校验发布二进制与 Cargo 版本一致。
 
 也可以直接运行 `cargo build --locked`。WarpUI 在 macOS 通过 `xcrun` 获取 SDK 和 Clang 头文件，不从 `PATH` 上的其他 Clang 安装搜索头文件；Linux 的构建和运行依赖见 [README.zh-CN.md](./README.zh-CN.md#从源码运行)。
 

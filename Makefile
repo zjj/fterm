@@ -1,4 +1,4 @@
-.PHONY: build release test test-gui bundle dmg
+.PHONY: build release test test-gui bundle dmg tar.gz
 
 build:
 	sh build.sh build --locked
@@ -17,3 +17,6 @@ bundle: release
 
 dmg: release
 	sh bundle.sh --dmg
+
+tar.gz: release
+	sh bundle.sh --tar.gz

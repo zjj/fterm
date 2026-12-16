@@ -1,19 +1,53 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-test -x target/release/fterm
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+case "$(uname -s):${1-}:$#" in
+    Darwin::0|Darwin:--dmg:1|Linux:--tar.gz:1) ;;
+    *) fail "Usage: sh $0 [--dmg (macOS) | --tar.gz (Linux)]; no argument builds a macOS .app." ;;
+esac
+binary="${CARGO_TARGET_DIR:-target}/release/fterm"
+[ -x "$binary" ] || fail "Release binary not found at $binary. Run make release first."
+version=$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' Cargo.toml)
+case "$version" in
+    ''|*[!0-9.]*) fail "Cannot read the release version from Cargo.toml." ;;
+esac
+reported=$("$binary" --version)
+case "$reported" in
+    "fterm $version ("*")") ;;
+    *) fail "Expected fterm $version, but the release binary reports: $reported. Run make release first." ;;
+esac
+mkdir -p target
+arch=$(uname -m)
+copy_licenses() {
+    cp vendor/warp/LICENSE-AGPL "$1/Warp-AGPL.txt"
+    cp vendor/warp/LICENSE-MIT "$1/WarpUI-MIT.txt"
+    cp vendor/warp/app/assets/bundled/fonts/roboto/LICENSE.txt "$1/Roboto-LICENSE.txt"
+    cp vendor/alacritty/LICENSE-APACHE "$1/Alacritty-Apache.txt"
+    cp vendor/alacritty/LICENSE-MIT "$1/Alacritty-MIT.txt"
+}
 case "${1-}" in
+    --tar.gz) stage=$(mktemp -d "$PWD/target/fterm-tar.XXXXXXXX")
+        trap 'rm -r "$stage"' EXIT
+        package="fterm-$version-linux-$arch"
+        mkdir -p "$stage/$package/licenses"
+        cp "$binary" README.md README.zh-CN.md LICENSE "$stage/$package/"
+        copy_licenses "$stage/$package/licenses"
+        tar -czf "$stage/$package.tar.gz" -C "$stage" "$package"
+        gzip -t "$stage/$package.tar.gz"
+        mv -f "$stage/$package.tar.gz" "target/$package.tar.gz"
+        printf '%s\n' "$PWD/target/$package.tar.gz"
+        exit ;;
     "") stage=$(mktemp -d "${TMPDIR:-/tmp}/fterm.XXXXXXXX")
         app="$stage/fterm.app" ;;
     --dmg) stage=$(mktemp -d "$PWD/target/fterm-dmg.XXXXXXXX")
         trap 'rm -r "$stage"' EXIT
         app="$stage/payload/fterm.app" ;;
-    *) printf 'Usage: %s [--dmg]\n' "$0" >&2; exit 2 ;;
 esac
 contents="$app/Contents"
 resources="$contents/Resources"
 mkdir -p "$contents/MacOS" "$resources"
-cp target/release/fterm "$contents/MacOS/fterm"
+cp "$binary" "$contents/MacOS/fterm"
 icons="$stage/fterm.iconset"
 mkdir -p "$icons"
 for size in 16 32 128 256 512; do
@@ -23,11 +57,9 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$resources/fterm.icns"
 rm -r "$icons"
-cp vendor/warp/LICENSE-AGPL "$resources/Warp-AGPL.txt"
-cp vendor/warp/LICENSE-MIT "$resources/WarpUI-MIT.txt"
-cp vendor/warp/app/assets/bundled/fonts/roboto/LICENSE.txt "$resources/Roboto-LICENSE.txt"
-cp vendor/alacritty/LICENSE-APACHE "$resources/Alacritty-Apache.txt"
-cp vendor/alacritty/LICENSE-MIT "$resources/Alacritty-MIT.txt"
+copy_licenses "$resources"
+build=$(sed -n 's/^bundle-build = \([0-9][0-9]*\)$/\1/p' Cargo.toml)
+[ -n "$build" ] || fail "Cannot read the macOS bundle build from Cargo.toml."
 plist="$contents/Info.plist"
 plutil -create xml1 "$plist"
 plutil -insert CFBundleExecutable -string fterm "$plist"
@@ -36,8 +68,8 @@ plutil -insert CFBundleDisplayName -string fterm "$plist"
 plutil -insert CFBundleIconFile -string fterm.icns "$plist"
 plutil -insert CFBundleIdentifier -string local.fterm.terminal "$plist"
 plutil -insert CFBundlePackageType -string APPL "$plist"
-plutil -insert CFBundleShortVersionString -string 0.5.1 "$plist"
-plutil -insert CFBundleVersion -string 6 "$plist"
+plutil -insert CFBundleShortVersionString -string "$version" "$plist"
+plutil -insert CFBundleVersion -string "$build" "$plist"
 plutil -insert NSHighResolutionCapable -bool YES "$plist"
 identity=${SIGN_IDENTITY:--}
 if [ "$identity" = - ]; then
@@ -56,8 +88,9 @@ if [ "${1-}" = --dmg ]; then
         codesign --verify --strict "$image"
     fi
     hdiutil verify "$image"
-    mv -f "$image" target/fterm.dmg
-    printf '%s\n' "$PWD/target/fterm.dmg"
+    package="fterm-$version-macos-$arch.dmg"
+    mv -f "$image" "target/$package"
+    printf '%s\n' "$PWD/target/$package"
 else
     printf '%s\n' "$app"
 fi
