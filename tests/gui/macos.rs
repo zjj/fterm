@@ -1,7 +1,12 @@
 use alacritty_terminal::tty;
 use pathfinder_geometry::vector::vec2f;
 use std::time::Duration;
-use warpui::{Event, r#async::Timer, keymap::Keystroke, platform::TerminationMode};
+use warpui::{
+    Event, r#async::Timer,
+    keymap::Keystroke,
+    platform::{Cursor, TerminationMode},
+    presenter::CursorUpdate,
+};
 
 fn key(name: &str) -> Event {
     Event::KeyDown {
@@ -497,26 +502,77 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             app.update(|ctx| choose(ctx, fresh, "new_workspace"));
             wait().await;
+            let working_directory = settings_dir.path().canonicalize().unwrap().join("Local work");
+            std::fs::create_dir(&working_directory).unwrap();
             app.update(|ctx| {
-                for event in [Event::TypedCharacters { chars: "Local".into() }, key("enter")] {
-                    ctx.simulate_window_event(event, fresh, ctx.presenter(fresh).unwrap());
+                let popup = ctx.element_position_by_id_at_last_frame(fresh, "popup").unwrap();
+                let padding = popup.origin() + vec2f(10., 10.);
+                click(ctx, fresh, padding.x(), padding.y());
+                let directory = ctx.element_position_by_id_at_last_frame(fresh, "workspace_directory_input").unwrap();
+                let position = directory.origin() + vec2f(4., 4.);
+                let cursor = ctx.presenter(fresh).unwrap().borrow_mut().dispatch_event(
+                    Event::MouseMoved { position, cmd: false, shift: false, is_synthetic: false },
+                    ctx,
+                ).cursor_update;
+                assert!(matches!(cursor, Some(CursorUpdate::Set { cursor: Cursor::IBeam, .. })));
+                for event in [
+                    Event::TypedCharacters { chars: "Locaz".into() },
+                    key("shift-left"),
+                    key("cmd-c"),
+                ] {
+                    assert!(ctx.simulate_window_event(event, fresh, ctx.presenter(fresh).unwrap()));
+                }
+                assert_eq!(ctx.clipboard().read().plain_text, "z");
+                for event in [
+                    Event::TypedCharacters { chars: "l".into() },
+                    key("tab"),
+                    Event::TypedCharacters { chars: working_directory.to_str().unwrap().into() },
+                    key("enter"),
+                ] {
+                    assert!(ctx.simulate_window_event(event, fresh, ctx.presenter(fresh).unwrap()));
                 }
             });
             wait().await;
             let catalog = || serde_json::from_slice::<serde_json::Value>(
                 &std::fs::read(settings_path.with_file_name("workspace.json")).unwrap(),
             ).unwrap();
-            let first = catalog()["workspaces"][0]["id"].as_u64().unwrap();
+            let saved = catalog();
+            let first_workspace = &saved["workspaces"][0];
+            assert_eq!(first_workspace["name"], "Local");
+            assert_eq!(first_workspace["working_directory"], serde_json::json!(working_directory));
+            let first = first_workspace["id"].as_u64().unwrap();
             let first_socket = format!("fterm-ws-{first:016x}");
             let first_row = format!("workspace_{first_socket}");
             let first_add = format!("add_{first_socket}");
             app.update(|ctx| {
                 assert!(ctx.element_position_by_id_at_last_frame(fresh, "pane_1").is_none());
+                let header = ctx.element_position_by_id_at_last_frame(fresh, &first_row).unwrap().center();
+                right(ctx, fresh, header.x(), header.y(), true);
+                assert_eq!(ctx.clipboard().read().plain_text, format!("Local ({})", working_directory.display()));
                 choose(ctx, fresh, &first_add);
             });
             wait().await;
             app.update(|ctx| choose(ctx, fresh, "new_terminal"));
             wait().await;
+            let cwd_file = settings_dir.path().join("fterm-cwd");
+            let output_path = cwd_file.to_str().unwrap().replace('\'', "'\\''");
+            app.update(|ctx| {
+                for event in [
+                    Event::TypedCharacters { chars: format!("pwd -P > '{output_path}'") },
+                    key("enter"),
+                ] {
+                    assert!(ctx.simulate_window_event(event, fresh, ctx.presenter(fresh).unwrap()));
+                }
+            });
+            let expected = format!("{}\n", working_directory.display());
+            for _ in 0..10 {
+                if std::fs::read_to_string(&cwd_file).is_ok_and(|cwd| cwd == expected) {
+                    break;
+                }
+                wait().await;
+            }
+            assert_eq!(std::fs::read_to_string(cwd_file).expect("workspace shell did not start in its configured directory"), expected);
+            println!("Workspace input: dialog padding, I-beam, selection, title and shell directory passed");
             let bounds = |ctx: &mut warpui::AppContext, window, name| {
                 ctx.element_position_by_id_at_last_frame(window, name).unwrap()
             };

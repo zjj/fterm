@@ -32,7 +32,9 @@ Use **Backspace** to undo the last letter, or press **Esc** or the shortcut agai
 
 Click **New Workspace…** or `+` next to **Workspaces**, choose **Local** or **Remote (SSH)** and enter a name. For SSH, enter a host or SSH config alias. Leave user and port blank to use OpenSSH defaults. Use Tab to move between fields and Return to create.
 
-Right-click a workspace header or blank space inside its border for workspace details and management actions. Choose **Rename Workspace…** to change the display name without affecting terminals, SSH connections, or tmux sessions.
+Set **Working Directory** to choose where new terminals and tmux sessions start. Use an absolute path, `~`, or a path starting with `~/`; leave it blank for the target user's home directory. The folder button lets you browse on the local or remote host, and the saved directory appears next to the workspace name.
+
+Right-click a workspace header or blank space inside its border for workspace details and management actions. Choose **Edit Workspace…** to change the name or default directory without affecting running terminals, SSH connections, or tmux sessions.
 
 Choose **Delete Workspace** to remove an unused workspace. A disconnected SSH workspace can be removed without reconnecting. This deletes only its local configuration and restore records. Remote tmux sessions keep running, but recreating the workspace gives it a new socket and won't rediscover those sessions.
 
