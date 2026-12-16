@@ -26,14 +26,7 @@ impl Target {
     pub(super) fn action(self, workspace: &Workspace) -> Action {
         match self {
             Self::Workspace(id) => workspace.workspace_title_action(id),
-            Self::Row(target_source, target) => {
-                let click = Action::Click(target);
-                if Some(target_source) == workspace.source {
-                    click
-                } else {
-                    Action::SourceAction(target_source, Box::new(click))
-                }
-            }
+            Self::Row(source, target) => Action::Click(target).for_row(source, workspace.source),
             Self::TmuxSession(workspace, session) => Action::OpenTmux(workspace, session),
             Self::Pane(_, _, id) => Action::Focus(id),
         }

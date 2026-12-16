@@ -128,12 +128,18 @@ fn path(ctx: &AppContext) -> PathBuf {
     Store::as_ref(ctx).path.with_file_name("workspace.json")
 }
 
-pub(super) fn local_directory(directory: Option<&str>) -> Result<PathBuf> {
-    let path = directory.unwrap_or("~");
+pub(super) fn is_directory_path(path: &str) -> bool {
+    path.starts_with('/') || path == "~" || path.starts_with("~/")
+}
+
+pub(super) fn resolve_local_path(
+    path: &str,
+    home: impl FnOnce() -> Result<PathBuf>,
+) -> Result<PathBuf> {
     if path.starts_with('/') {
         return Ok(path.into());
     }
-    let mut home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set.")?);
+    let mut home = home()?;
     if path != "~" {
         let suffix = path
             .strip_prefix("~/")
@@ -141,6 +147,14 @@ pub(super) fn local_directory(directory: Option<&str>) -> Result<PathBuf> {
         home.push(suffix.trim_start_matches('/'));
     }
     Ok(home)
+}
+
+pub(super) fn local_directory(directory: Option<&str>) -> Result<PathBuf> {
+    resolve_local_path(directory.unwrap_or("~"), || {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .context("HOME is not set.")
+    })
 }
 
 pub(super) fn check_local_directory(directory: &str) -> Result<()> {
@@ -368,8 +382,7 @@ fn validate(snapshot: &Snapshot) -> Result<()> {
     for workspace in &snapshot.workspaces {
         if let Some(path) = &workspace.working_directory {
             ensure!(
-                (path.starts_with('/') || path == "~" || path.starts_with("~/"))
-                    && !path.chars().any(char::is_control),
+                is_directory_path(path) && !path.chars().any(char::is_control),
                 "Use an absolute directory or ~/path."
             );
         }

@@ -121,7 +121,7 @@ enum Backend {
         id: u64,
         pid: i32,
         commands: crate::tmux::Commands,
-        parser: RefCell<ansi::Processor>,
+        parser: Box<RefCell<ansi::Processor>>,
     },
 }
 
@@ -180,7 +180,7 @@ impl Session {
                 id: pane.id,
                 pid: pane.pid,
                 commands,
-                parser: RefCell::new(ansi::Processor::new()),
+                parser: Box::new(RefCell::new(ansi::Processor::new())),
             },
         }
     }

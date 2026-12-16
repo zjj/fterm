@@ -200,12 +200,14 @@ impl Element for WorkspaceInput {
     }
 }
 
+pub(super) type LastViewport = Rc<Cell<Option<(u64, [usize; 2])>>>;
+
 pub(super) struct TmuxViewport {
     pub child: Box<dyn Element>,
     pub commands: crate::tmux::Commands,
     pub window: u64,
     pub cell: [u16; 2],
-    pub last_size: Rc<Cell<Option<(u64, [usize; 2])>>>,
+    pub last_size: LastViewport,
 }
 
 impl Element for TmuxViewport {
@@ -218,10 +220,10 @@ impl Element for TmuxViewport {
         let size = self.child.layout(constraint, ctx, app);
         let [width, height] = self.cell.map(f32::from);
         let [columns, rows] = [(size.x() / width) as usize, (size.y() / height) as usize];
+        let viewport = Some((self.window, [columns, rows]));
         if columns >= 2
             && rows > 0
-            && self.last_size.replace(Some((self.window, [columns, rows])))
-                != Some((self.window, [columns, rows]))
+            && self.last_size.replace(viewport) != viewport
             && let Err(err) = self.commands.resize_viewport(self.window, columns, rows)
         {
             eprintln!("Cannot resize tmux workspace: {err}");

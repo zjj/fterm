@@ -19,7 +19,7 @@ mod terminal;
 mod tmux;
 
 use alacritty_terminal::{event::Event, tty};
-use input::Input;
+use input::{FormField, Input};
 use panes::{Direction, PaneNode};
 use pathfinder_geometry::{
     rect::RectF,
@@ -96,7 +96,7 @@ enum Action {
     DropDirectory(Vec<String>),
     Picker(picker::Action),
     OpenInHome,
-    InputPointer(Option<usize>, input::Pointer),
+    InputPointer(Option<FormField>, input::Pointer),
     ToggleWorkspace(WorkspaceId),
     ToggleWindows(Source),
     TogglePanes(Source, u64),
@@ -105,7 +105,7 @@ enum Action {
     MoveWorkspace(WorkspaceId, WorkspaceId),
     MoveSession(WorkspaceId, u64, u64),
     SwapTerminals(u64, u64),
-    SourceAction(Source, Box<Action>),
+    ForSource(Source, Box<Action>),
     OpenTmux(WorkspaceId, u64),
     SubmitName,
     ConfirmClose,
@@ -145,6 +145,16 @@ enum Action {
     Marked(String, usize),
     Mouse(u64, f32, f32, Pointer, bool),
     ZoomPane(u64, f32, bool),
+}
+
+impl Action {
+    fn for_row(self, source: Source, current: Option<Source>) -> Self {
+        if current == Some(source) {
+            self
+        } else {
+            Self::ForSource(source, Box::new(self))
+        }
+    }
 }
 
 struct Pane {
@@ -321,7 +331,7 @@ struct TmuxWorkspace {
     name: String,
     client: tmux::Client,
     tx: async_channel::Sender<(u64, Event)>,
-    viewport: Rc<Cell<Option<(u64, [usize; 2])>>>,
+    viewport: grid::LastViewport,
     drag: Option<Vector2F>,
 }
 
@@ -619,14 +629,14 @@ impl Workspace {
             self.panel.new_workspace();
             return;
         };
-        if let tmux::Target::Attach(id) = target {
-            if let Some(view) = self.session_view(workspace, id) {
-                let source = view.source;
-                if let Some(state) = self.parked.remove(&source) {
-                    self.switch_terminal(source, state);
-                }
-                return;
+        if let tmux::Target::Attach(id) = target
+            && let Some(view) = self.session_view(workspace, id)
+        {
+            let source = view.source;
+            if let Some(state) = self.parked.remove(&source) {
+                self.switch_terminal(source, state);
             }
+            return;
         }
         let name = match &target {
             tmux::Target::Open(name) | tmux::Target::Create(name) | tmux::Target::Restore(name) => {
@@ -1482,7 +1492,7 @@ impl Workspace {
 
     fn active_input(&mut self) -> Option<&mut Input> {
         if self.panel.naming() {
-            Some(self.panel.name_field())
+            Some(self.panel.form_input_mut(self.panel.field))
         } else if matches!(self.panel.menu, Some(Menu::Settings)) {
             self.settings.edit.as_mut().map(|(_, input)| input)
         } else if self.panel.menu.is_none() {
@@ -1498,7 +1508,7 @@ impl Workspace {
 
     fn input_key(&mut self, k: &Keystroke, key: &str, ctx: &mut ViewContext<Self>) -> bool {
         let naming = self.panel.naming();
-        let directory = naming && self.panel.field == 4;
+        let directory = naming && self.panel.field == FormField::Directory;
         let settings = matches!(self.panel.menu, Some(Menu::Settings));
         let finding = self.find.is_some() && self.panel.menu.is_none();
         let Some(input) = self.active_input() else {
@@ -1969,7 +1979,7 @@ impl TypedActionView for Workspace {
             }
             Action::BrowseDirectory => {
                 self.marked.clear();
-                self.panel.select_field(4);
+                self.panel.select_field(FormField::Directory);
                 self.browse_directory(ctx);
             }
             Action::OpenInHome => {
@@ -1983,12 +1993,12 @@ impl TypedActionView for Workspace {
                 self.panel.drop_directory(paths);
             }
             Action::InputPointer(field, pointer) => {
-                if let Some(index) = field {
+                if let Some(field) = field {
                     if !self.panel.naming() {
                         return;
                     }
                     if matches!(pointer, input::Pointer::Press(..)) {
-                        self.panel.select_field(index);
+                        self.panel.select_field(field);
                     }
                 }
                 if let Some(input) = self.active_input() {
@@ -2036,7 +2046,7 @@ impl TypedActionView for Workspace {
                     self.switch_tmux(tmux::Target::Restore(name.clone()), ctx);
                 }
             }
-            Action::SourceAction(source, ref action) => {
+            Action::ForSource(source, ref action) => {
                 if matches!(**action, Action::Click(Target::Group(_))) {
                     self.in_source(source, |view, _| view.panel_action(action));
                     ctx.notify();
@@ -2076,7 +2086,7 @@ impl TypedActionView for Workspace {
                 self.panel.cancel();
                 self.find = None;
                 self.marked.clear();
-                self.panel.name_input = Input::default();
+                *self.panel.form_input_mut(FormField::Name) = Input::default();
                 self.panel.session_error = None;
                 self.panel.menu = Some(menu);
             }

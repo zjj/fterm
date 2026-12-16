@@ -582,12 +582,12 @@ pub fn run() -> anyhow::Result<()> {
                 });
                 wait_for(|| app.update(|ctx| !visible(ctx, remote, "popup"))).await;
                 app.update(|ctx| right_click(ctx, remote, region, true));
-                wait_for(|| app.update(|ctx| visible(ctx, remote, "rename_workspace"))).await;
+                wait_for(|| app.update(|ctx| visible(ctx, remote, "edit_workspace"))).await;
                 app.update(|ctx| {
                     for item in ["new_terminal", "new_tmux", "change_workspace_directory"] {
                         assert!(!visible(ctx, remote, item), "unexpected workspace menu item: {item}");
                     }
-                    click(ctx, remote, "rename_workspace");
+                    click(ctx, remote, "edit_workspace");
                 });
                 wait_for(|| app.update(|ctx| visible(ctx, remote, "browse_directory"))).await;
                 app.update(|ctx| {
@@ -607,16 +607,16 @@ pub fn run() -> anyhow::Result<()> {
                     assert_eq!(ctx.clipboard().read().plain_text, "○ SSH  Server (~/项目/Server A)");
                     right_click(ctx, remote, region, true);
                 });
-                wait_for(|| app.update(|ctx| visible(ctx, remote, "rename_workspace"))).await;
-                app.update(|ctx| click(ctx, remote, "rename_workspace"));
-                wait_for(|| app.update(|ctx| visible(ctx, remote, "workspace_rename_submit"))).await;
+                wait_for(|| app.update(|ctx| visible(ctx, remote, "edit_workspace"))).await;
+                app.update(|ctx| click(ctx, remote, "edit_workspace"));
+                wait_for(|| app.update(|ctx| visible(ctx, remote, "workspace_edit_submit"))).await;
                 let input_start = app.update(|ctx| {
                     let bounds = |name| ctx.element_position_by_id_at_last_frame(remote, name).unwrap();
                     let dialog = bounds("popup");
                     let cursor = bounds("active_name_input");
                     assert!(cursor.center().x() < dialog.origin().x() + dialog.width() / 4.);
                     let cancel = bounds("named_tab_cancel");
-                    let submit = bounds("workspace_rename_submit");
+                    let submit = bounds("workspace_edit_submit");
                     assert_eq!(cancel.center().y(), submit.center().y());
                     assert!(cancel.origin().x() + cancel.width() < submit.origin().x());
                     click_at(ctx, remote, dialog.origin() + vec2f(10., 10.));
@@ -715,7 +715,7 @@ pub fn run() -> anyhow::Result<()> {
                     wait_for(|| app.update(|ctx| visible(ctx, peer, busy))).await;
                     app.update(|ctx| click(ctx, peer, busy));
                     wait_for(|| app.update(|ctx| visible(ctx, peer, "new_terminal"))).await;
-                    app.update(|ctx| assert!(!visible(ctx, peer, "rename_workspace")));
+                    app.update(|ctx| assert!(!visible(ctx, peer, "edit_workspace")));
                     app.update(|ctx| click(ctx, peer, "new_tab_with_name"));
                     wait_for(|| app.update(|ctx| visible(ctx, peer, "named_tab_create"))).await;
                     app.update(|ctx| {
@@ -890,7 +890,7 @@ pub fn run() -> anyhow::Result<()> {
                     wait_for(|| app.update(|ctx| visible(ctx, tree, "popup"))).await;
                     app.update(|ctx| {
                         assert!(visible(ctx, tree, "option_0_Close Pane"));
-                        assert!(!visible(ctx, tree, "rename_workspace"));
+                        assert!(!visible(ctx, tree, "edit_workspace"));
                         assert!(!visible(ctx, tree, "delete_workspace"));
                         click(ctx, tree, "option_0_Close Pane");
                     });

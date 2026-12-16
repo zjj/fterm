@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use uuid::Uuid;
 use warpui::{ViewContext, elements::*, text_layout::ClipConfig};
 
-use crate::{Input, Workspace, sidebar::CopyableText, ssh};
+use crate::{Input, Workspace, input::FormField, sidebar::CopyableText, ssh, workspace};
 
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
@@ -40,17 +40,27 @@ pub(crate) struct Picker {
     ancestors: Vec<(PathBuf, MouseStateHandle)>,
 }
 
-fn initial_directory(value: &str) -> Result<PathBuf> {
-    let home = std::env::home_dir().context("Cannot locate your home directory.")?;
-    let path = match value.strip_prefix("~/") {
-        Some(rest) => home.join(rest.trim_start_matches('/')),
-        None => PathBuf::from(value),
-    };
-    Ok(if path.is_absolute() && path.is_dir() {
-        path
+fn picker_path(value: &str) -> &str {
+    if workspace::is_directory_path(value) {
+        value
     } else {
-        home
+        "~"
+    }
+}
+
+fn local_path(value: &str) -> Result<PathBuf> {
+    workspace::resolve_local_path(value, || {
+        std::env::home_dir().context("Cannot locate your home directory.")
     })
+}
+
+fn initial_directory(value: &str) -> Result<PathBuf> {
+    let path = local_path(picker_path(value))?;
+    if path.is_absolute() && path.is_dir() {
+        Ok(path)
+    } else {
+        local_path("~")
+    }
 }
 
 // Keep the command constant: the requested path is data on stdin, never shell source.
@@ -70,7 +80,7 @@ for entry in ./* ./.[!.]* ./..?*; do
 done
 '"#;
 
-fn list(mut command: Command, path: &str) -> Result<(String, Vec<String>)> {
+fn list_remote(mut command: Command, path: &str) -> Result<(String, Vec<String>)> {
     ensure!(!path.chars().any(char::is_control), "Invalid folder name.");
     let mut child = command
         .arg(LIST)
@@ -107,15 +117,7 @@ fn list(mut command: Command, path: &str) -> Result<(String, Vec<String>)> {
 }
 
 fn list_local(path: &str) -> Result<(String, Vec<String>)> {
-    let path = if path == "~" {
-        std::env::home_dir().context("Cannot locate your home directory.")?
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        std::env::home_dir()
-            .context("Cannot locate your home directory.")?
-            .join(rest)
-    } else {
-        PathBuf::from(path)
-    };
+    let path = local_path(path)?;
     let path =
         fs::canonicalize(&path).with_context(|| format!("Cannot open {}.", path.display()))?;
     ensure!(path.is_dir(), "{} is not a folder.", path.display());
@@ -153,15 +155,11 @@ impl Workspace {
         };
         self.panel.session_error = None;
         let id = Uuid::new_v4();
-        let value = self.panel.directory.as_str().to_owned();
+        let value = self.panel.form_input(FormField::Directory).as_str();
         let path = if config.is_some() {
-            if value.starts_with('/') || value.starts_with("~/") {
-                value.clone()
-            } else {
-                "~".into()
-            }
+            picker_path(value).to_owned()
         } else {
-            match initial_directory(&value) {
+            match initial_directory(value) {
                 Ok(path) => match path.to_str() {
                     Some(path) => path.to_owned(),
                     None => {
@@ -198,49 +196,10 @@ impl Workspace {
         let picker = self.panel.picker.as_mut().unwrap();
         picker.state = State::Loading;
         let id = picker.id;
-        if picker.config.is_none() {
-            let path = picker.path.clone();
-            ctx.spawn(
-                async move { list_local(&path) },
-                move |view, result, ctx| {
-                    let Some(picker) = view
-                        .panel
-                        .picker
-                        .as_mut()
-                        .filter(|p| p.id == id && matches!(p.state, State::Loading))
-                    else {
-                        return;
-                    };
-                    picker.scroll = Default::default();
-                    picker.state = match result {
-                        Ok((path, names)) => {
-                            picker.path = path;
-                            State::Ready(
-                                names
-                                    .into_iter()
-                                    .map(|name| (name, Default::default()))
-                                    .collect(),
-                            )
-                        }
-                        Err(err) => State::Error(format!("{err:#}")),
-                    };
-                    picker.ancestors = Path::new(&picker.path)
-                        .ancestors()
-                        .filter(|p| p.is_absolute())
-                        .map(|p| (p.to_owned(), Default::default()))
-                        .collect();
-                    picker.breadcrumbs = Default::default();
-                    picker.breadcrumbs.scroll_to_position(ScrollTarget {
-                        position_id: "picker_current".into(),
-                        mode: ScrollToPositionMode::FullyIntoView,
-                    });
-                    ctx.notify();
-                },
-            );
-            return;
-        }
-        let Some(transport) = picker.transport.clone() else {
-            let (connection, events) = ssh::Connection::start(picker.config.clone().unwrap());
+        if let Some(config) = &picker.config
+            && picker.transport.is_none()
+        {
+            let (connection, events) = ssh::Connection::start(config.clone());
             let connection_id = connection.id;
             picker.private = Some(connection);
             ctx.spawn_stream_local(
@@ -271,13 +230,18 @@ impl Workspace {
                 |_, _| {},
             );
             return;
-        };
+        }
+        let transport = picker.transport.clone();
         let path = picker.path.clone();
         ctx.spawn(
             async move {
-                let mut ssh = Command::new("/usr/bin/ssh");
-                ssh.args(transport.args(false));
-                list(ssh, &path)
+                if let Some(transport) = transport {
+                    let mut ssh = Command::new("/usr/bin/ssh");
+                    ssh.args(transport.args(false));
+                    list_remote(ssh, &path)
+                } else {
+                    list_local(&path)
+                }
             },
             move |view, result, ctx| {
                 let Some(picker) = view
@@ -344,7 +308,7 @@ impl Workspace {
             }
             Action::Select => {
                 if matches!(picker.state, State::Ready(_)) {
-                    self.panel.directory = Input::from(picker.path.as_str());
+                    let directory = Input::from(picker.path.as_str());
                     if matches!(self.panel.menu, Some(crate::Menu::NewWorkspace))
                         && let (Some(config), Some(mut connection)) =
                             (picker.config.take(), picker.private.take())
@@ -352,6 +316,7 @@ impl Workspace {
                         connection.transport = picker.transport.take();
                         self.panel.preview = Some((config, connection));
                     }
+                    *self.panel.form_input_mut(FormField::Directory) = directory;
                     self.panel.picker = None;
                 }
             }
@@ -593,9 +558,9 @@ mod tests {
         std::fs::write(folder.join("file"), "").unwrap();
         let mut command = shell();
         command.env("HOME", home);
-        let (cwd, names) = list(command, &format!("~/{name}")).unwrap();
+        let (cwd, names) = list_remote(command, &format!("~/{name}")).unwrap();
         assert_eq!(Path::new(&cwd), folder);
         assert_eq!(names, [name, "..hidden", ".config"]);
-        assert!(list(shell(), folder.join("file").to_str().unwrap()).is_err());
+        assert!(list_remote(shell(), folder.join("file").to_str().unwrap()).is_err());
     }
 }

@@ -526,11 +526,27 @@ pub fn run() -> anyhow::Result<()> {
                 for event in [
                     Event::TypedCharacters { chars: "l".into() },
                     key("tab"),
-                    Event::TypedCharacters { chars: working_directory.to_str().unwrap().into() },
-                    key("enter"),
+                    Event::TypedCharacters { chars: format!("{}/.", working_directory.display()) },
                 ] {
                     assert!(ctx.simulate_window_event(event, fresh, ctx.presenter(fresh).unwrap()));
                 }
+                choose(ctx, fresh, "browse_directory");
+            });
+            for _ in 0..10 {
+                wait().await;
+                if app.update(|ctx| ctx.element_position_by_id_at_last_frame(fresh, "picker_current").is_some()) {
+                    break;
+                }
+            }
+            app.update(|ctx| {
+                assert!(ctx.element_position_by_id_at_last_frame(fresh, "picker_current").is_some());
+                assert!(ctx.simulate_window_event(key("enter"), fresh, ctx.presenter(fresh).unwrap()));
+            });
+            wait().await;
+            assert!(!settings_path.with_file_name("workspace.json").exists());
+            app.update(|ctx| {
+                assert!(ctx.element_position_by_id_at_last_frame(fresh, "workspace_directory_input").is_some());
+                assert!(ctx.simulate_window_event(key("enter"), fresh, ctx.presenter(fresh).unwrap()));
             });
             wait().await;
             let catalog = || serde_json::from_slice::<serde_json::Value>(
@@ -1520,7 +1536,7 @@ pub fn run() -> anyhow::Result<()> {
                 app.update(|ctx| {
                     assert!(ctx.element_position_by_id_at_last_frame(window, "pane_2").is_some());
                     let a = ctx.element_position_by_id_at_last_frame(window, &first_row).unwrap();
-                    let b = ctx.element_position_by_id_at_last_frame(window, &format!("workspace_{socket}")).unwrap();
+                    let b = ctx.element_position_by_id_at_last_frame(window, format!("workspace_{socket}")).unwrap();
                     assert_eq!(a.origin_x(), b.origin_x());
                     assert!(a.origin_y() < b.origin_y());
                     choose(ctx, window, &second_add);
@@ -1573,7 +1589,7 @@ pub fn run() -> anyhow::Result<()> {
                     wait().await;
                     app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_1").is_some());
-                        assert!(ctx.element_position_by_id_at_last_frame(window, &format!("{socket}_session_0")).is_none());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, format!("{socket}_session_0")).is_none());
                         choose(ctx, window, "local_tab_2");
                     });
                     wait().await;

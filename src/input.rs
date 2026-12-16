@@ -17,6 +17,25 @@ use warpui::{
 
 use crate::{Action, Colors};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FormField {
+    Name,
+    Host,
+    User,
+    Port,
+    Directory,
+}
+
+impl FormField {
+    pub const ALL: [Self; 5] = [
+        Self::Name,
+        Self::Host,
+        Self::User,
+        Self::Port,
+        Self::Directory,
+    ];
+}
+
 #[derive(Default)]
 pub(super) struct Input {
     text: String,
@@ -139,10 +158,10 @@ impl Input {
         font_size: f32,
         colors: Colors,
         marked: &str,
-        name_field: Option<(usize, bool)>,
+        form_field: Option<(FormField, bool)>,
         fill_width: bool,
     ) -> Box<dyn Element> {
-        let active = name_field.is_none_or(|(_, active)| active);
+        let active = form_field.is_none_or(|(_, active)| active);
         let mut text = self.text.clone();
         text.insert_str(self.caret, marked);
         let mut chars = 0;
@@ -165,7 +184,7 @@ impl Input {
             marked_chars: marked.chars().count(),
             active,
             dragging: self.dragging.clone(),
-            name_field: name_field.map(|(index, _)| index),
+            form_field: form_field.map(|(field, _)| field),
             font,
             font_size,
             colors,
@@ -201,7 +220,7 @@ struct LineInput {
     marked_chars: usize,
     active: bool,
     dragging: Rc<Cell<bool>>,
-    name_field: Option<usize>,
+    form_field: Option<FormField>,
     font: FamilyId,
     font_size: f32,
     colors: Colors,
@@ -238,7 +257,7 @@ impl Element for LineInput {
         ctx: &mut LayoutContext,
         app: &AppContext,
     ) -> Vector2F {
-        let text = if self.name_field == Some(4) && self.text.is_empty() {
+        let text = if self.form_field == Some(FormField::Directory) && self.text.is_empty() {
             "Home (default)"
         } else {
             &self.text
@@ -330,7 +349,7 @@ impl Element for LineInput {
             ctx.scene
                 .draw_rect_without_hit_recording(caret)
                 .with_background(self.colors.fg);
-            if self.name_field.is_some() {
+            if self.form_field.is_some() {
                 ctx.position_cache
                     .cache_position_for_one_frame("active_name_input".into(), caret);
             }
@@ -366,7 +385,7 @@ impl Element for LineInput {
         };
         let pointer = match event.raw_event() {
             Event::DragAndDropFiles { paths, location }
-                if self.name_field == Some(4) && inside(ctx, *location) =>
+                if self.form_field == Some(FormField::Directory) && inside(ctx, *location) =>
             {
                 ctx.dispatch_typed_action(Action::DropDirectory(paths.clone()));
                 return true;
@@ -399,7 +418,7 @@ impl Element for LineInput {
             }
             _ => return false,
         };
-        ctx.dispatch_typed_action(Action::InputPointer(self.name_field, pointer));
+        ctx.dispatch_typed_action(Action::InputPointer(self.form_field, pointer));
         true
     }
 

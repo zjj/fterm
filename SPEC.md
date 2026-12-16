@@ -112,6 +112,7 @@ Settings → Font → Terminal font 列出本机安装的等宽字体，点击�
 
 - **界面：** [WarpUI](./vendor/warp/crates/warpui/) 负责窗口、输入、布局和合成（macOS 使用 Metal，Linux 使用 winit/Wayland 和 wgpu）。直接引入 [Warp 垂直标签布局](./vendor/warp/app/src/workspace/view/vertical_tabs/layout.rs)、[TabGroup](./vendor/warp/app/src/workspace/tab_group.rs) 和本地图标。
 - **本地工作区：** [fterm](./src/lib.rs) 与[侧栏适配器](./src/sidebar.rs)连接上述组件和 PTY，不启动完整 Warp 客户端，也不注册身份、联网、遥测、崩溃上报或自动更新回调。此次复用的是实际源码子集，不是完整的 Warp Workspace。
+- **表单输入：** [单行输入组件](./src/input.rs)负责光标、选区和指针事件。工作区表单用同一组字段标识渲染、焦点和目录回填；[文件夹选择器](./src/picker.rs)分别从本地或远程读取目录，共用列表和路径导航的更新逻辑。选中目录只回填路径，不提交表单。
 - **终端：** [Alacritty](./vendor/alacritty/alacritty_terminal/) 负责 PTY、VT 解析、终端网格、选区与滚动历史。[终端视图](./src/grid.rs)把窗格内容转换为 `RenderableCell`，交给 [Alacritty 原生 OpenGL 渲染器](./vendor/alacritty/alacritty/src/renderer/mod.rs)绘制。不启动 Alacritty 的 winit 窗口或事件循环。
 - **许可：** 组合工程使用 [AGPL-3.0-only](./vendor/warp/LICENSE-AGPL)，保留 [WarpUI MIT](./vendor/warp/LICENSE-MIT) 和 [Alacritty Apache-2.0](./vendor/alacritty/LICENSE-APACHE) 等许可。对外分发时需提供相应源码、修改和构建说明，不能只发应用包。
 

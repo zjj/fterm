@@ -9,7 +9,7 @@ const CHEVRON_SIZE: f32 = 12.;
 const DISCLOSURE_WIDTH: f32 = CHEVRON_SIZE + 2. * BUTTON_PADDING;
 const TREE_ICON_INSET: f32 = 2.;
 
-use crate::input::Input;
+use crate::input::{FormField, Input};
 use crate::{
     Action, Group, Pane, Source, Tab, TabGroup, Target, Workspace, panes::Direction, tmux,
     workspace::Close,
@@ -55,6 +55,12 @@ impl DropTargetData for Target {
 // Only blank space below the tree is an "ungroup" drop target.
 #[derive(Debug)]
 struct TreeRows;
+
+enum TreeRow<'a> {
+    Group(&'a Group, bool),
+    Tab(&'a Tab),
+    CompactSession(&'a Tab, &'a MouseStateHandle),
+}
 
 impl DropTargetData for TreeRows {
     fn as_any(&self) -> &dyn Any {
@@ -237,13 +243,11 @@ pub struct Panel {
     error_selection: SelectionHandle,
     pub(super) selected_error_text: Option<String>,
     remote: bool,
-    ssh_fields: [Input; 3],
-    pub(super) field: usize,
-    pub(super) directory: Input,
+    form_inputs: [Input; FormField::ALL.len()],
+    pub(super) field: FormField,
     pub(super) picker: Option<crate::picker::Picker>,
     pub(super) preview: Option<(ssh::Config, ssh::Connection)>,
     pub(super) retry: Option<crate::Launch>,
-    pub name_input: Input,
     pub session_error: Option<String>,
     folders: Vec<Folder>,
     empty_actions: [MouseStateHandle; 2],
@@ -270,11 +274,9 @@ impl Default for Panel {
             error_pointer: Default::default(),
             error_selection: Default::default(),
             selected_error_text: None,
-            name_input: Input::default(),
             remote: false,
-            ssh_fields: Default::default(),
-            field: 0,
-            directory: Input::default(),
+            form_inputs: Default::default(),
+            field: FormField::Name,
             picker: None,
             preview: None,
             retry: None,
@@ -344,9 +346,7 @@ impl Panel {
     pub(super) fn new_workspace(&mut self) {
         self.cancel();
         self.remote = false;
-        self.ssh_fields = Default::default();
-        self.directory = Input::default();
-        self.name_input = Input::default();
+        self.form_inputs = Default::default();
         self.session_error = None;
         self.menu = Some(Menu::NewWorkspace);
     }
@@ -356,37 +356,40 @@ impl Panel {
             self.preview = None;
         }
         self.remote = remote;
-        self.select_field(if remote && !self.name_input.as_str().is_empty() {
-            1
-        } else {
-            0
-        });
+        self.select_field(
+            if remote && !self.form_input(FormField::Name).as_str().is_empty() {
+                FormField::Host
+            } else {
+                FormField::Name
+            },
+        );
     }
 
-    pub(super) fn select_field(&mut self, index: usize) {
-        if index != self.field {
-            self.name_field().cancel_drag();
+    pub(super) fn select_field(&mut self, field: FormField) {
+        if field != self.field {
+            self.form_input_mut(self.field).cancel_drag();
         }
 
-        self.field = index;
+        self.field = field;
         self.session_error = None;
     }
 
     pub(super) fn field_changed(&mut self) {
         self.session_error = None;
-        if matches!(self.field, 1..=3) {
+        if matches!(
+            self.field,
+            FormField::Host | FormField::User | FormField::Port
+        ) {
             self.preview = None;
         }
     }
 
-    pub(super) fn name_field(&mut self) -> &mut Input {
-        if self.field == 0 {
-            &mut self.name_input
-        } else if self.field == 4 {
-            &mut self.directory
-        } else {
-            &mut self.ssh_fields[self.field - 1]
-        }
+    pub(super) fn form_input(&self, field: FormField) -> &Input {
+        &self.form_inputs[field as usize]
+    }
+
+    pub(super) fn form_input_mut(&mut self, field: FormField) -> &mut Input {
+        &mut self.form_inputs[field as usize]
     }
 
     pub(super) fn next_field(&mut self, backwards: bool) {
@@ -397,26 +400,30 @@ impl Panel {
         }
     }
 
-    fn workspace_fields(&self) -> Option<&'static [usize]> {
+    fn workspace_fields(&self) -> Option<&'static [FormField]> {
         match self.menu? {
-            Menu::NewWorkspace if self.remote => Some(&[0, 1, 2, 3, 4]),
-            Menu::NewWorkspace | Menu::EditWorkspace(_) => Some(&[0, 4]),
-            Menu::ChangeDirectory(_) => Some(&[4]),
+            Menu::NewWorkspace if self.remote => Some(&FormField::ALL),
+            Menu::NewWorkspace | Menu::EditWorkspace(_) => {
+                Some(&[FormField::Name, FormField::Directory])
+            }
+            Menu::ChangeDirectory(_) => Some(&[FormField::Directory]),
             _ => None,
         }
     }
 
     pub(super) fn edit_workspace(&mut self, menu: Menu, id: WorkspaceId) {
         self.cancel();
-        let item = &self.folder(id).workspace;
-        self.directory = Input::from(item.working_directory.as_deref().unwrap_or_default());
-        self.name_input = Input::from(self.config(id).name.as_str());
-        self.name_input.navigate("home", true);
+        let item = self.config(id);
+        let directory = Input::from(item.working_directory.as_deref().unwrap_or_default());
+        let mut name = Input::from(item.name.as_str());
+        name.navigate("home", true);
+        *self.form_input_mut(FormField::Directory) = directory;
+        *self.form_input_mut(FormField::Name) = name;
         self.menu = Some(menu);
         self.session_error = None;
         if matches!(menu, Menu::ChangeDirectory(_)) {
-            self.field = 4;
-            self.directory.select_all();
+            self.field = FormField::Directory;
+            self.form_input_mut(FormField::Directory).select_all();
         }
     }
 
@@ -436,11 +443,11 @@ impl Panel {
                 ))
             }
             Some(Menu::NewWorkspace) if self.remote => {
-                let [host, user, port] = &self.ssh_fields;
+                let value = |field| self.form_input(field).as_str().trim();
                 let config = ssh::Config {
-                    host: host.as_str().trim().into(),
-                    user: user.as_str().trim().into(),
-                    port: match port.as_str().trim() {
+                    host: value(FormField::Host).into(),
+                    user: value(FormField::User).into(),
+                    port: match value(FormField::Port) {
                         "" => None,
                         value => Some(
                             value
@@ -468,8 +475,8 @@ impl Panel {
         } else if let [path] = paths
             && std::path::Path::new(path).is_dir()
         {
-            self.select_field(4);
-            self.directory = Input::from(path.as_str());
+            self.select_field(FormField::Directory);
+            *self.form_input_mut(FormField::Directory) = Input::from(path.as_str());
         } else {
             self.session_error = Some("Drop a single folder.".into());
         }
@@ -526,7 +533,7 @@ impl Panel {
         self.picker = None;
         self.preview = None;
         self.retry = None;
-        self.field = 0;
+        self.field = FormField::Name;
         self.menu = None;
         self.edit = None;
     }
@@ -672,7 +679,7 @@ impl Workspace {
     ) -> bool {
         let id = match *action {
             Action::SelectWorkspace(id)
-            | Action::SourceAction(
+            | Action::ForSource(
                 Source {
                     workspace: id,
                     connection: 0,
@@ -864,12 +871,15 @@ impl Workspace {
         }
     }
 
-    fn finish_workspace_deletion(&mut self, id: WorkspaceId, ctx: &mut warpui::ViewContext<Self>) {
-        let others: Vec<_> = ctx
-            .window_ids()
+    fn other_windows(ctx: &warpui::ViewContext<Self>) -> Vec<warpui::ViewHandle<Self>> {
+        ctx.window_ids()
             .filter(|&window| window != ctx.window_id())
-            .filter_map(|window| ctx.root_view::<Workspace>(window))
-            .collect();
+            .filter_map(|window| ctx.root_view::<Self>(window))
+            .collect()
+    }
+
+    fn finish_workspace_deletion(&mut self, id: WorkspaceId, ctx: &mut warpui::ViewContext<Self>) {
+        let others = Self::other_windows(ctx);
         let offline = self.panel.folder(id).disconnected();
         if self.workspace_in_use(id)
             || others.iter().any(|handle| {
@@ -935,19 +945,13 @@ impl Workspace {
         update: impl Fn(&mut Panel),
     ) {
         update(&mut self.panel);
-        for window in ctx
-            .window_ids()
-            .filter(|&w| w != ctx.window_id())
-            .collect::<Vec<_>>()
-        {
-            if let Some(handle) = ctx.root_view::<Workspace>(window) {
-                handle.update(ctx, |view, ctx| {
-                    if view.persistent {
-                        update(&mut view.panel);
-                        ctx.notify();
-                    }
-                });
-            }
+        for handle in Self::other_windows(ctx) {
+            handle.update(ctx, |view, ctx| {
+                if view.persistent {
+                    update(&mut view.panel);
+                    ctx.notify();
+                }
+            });
         }
     }
 
@@ -995,18 +999,12 @@ impl Workspace {
                 if view.panel.find_folder_mut(id).is_some() {
                     view.refresh_sessions(id, ctx);
                 }
-                for window in ctx
-                    .window_ids()
-                    .filter(|&w| w != ctx.window_id())
-                    .collect::<Vec<_>>()
-                {
-                    if let Some(handle) = ctx.root_view::<Workspace>(window) {
-                        handle.update(ctx, |view, ctx| {
-                            if view.panel.find_folder_mut(id).is_some() {
-                                view.refresh_sessions(id, ctx);
-                            }
-                        });
-                    }
+                for handle in Self::other_windows(ctx) {
+                    handle.update(ctx, |view, ctx| {
+                        if view.panel.find_folder_mut(id).is_some() {
+                            view.refresh_sessions(id, ctx);
+                        }
+                    });
                 }
                 if let Err(err) = result {
                     view.panel
@@ -1042,28 +1040,20 @@ impl Workspace {
     }
 
     pub(super) fn submit_name(&mut self, ctx: &mut warpui::ViewContext<Self>) {
-        let name = self.panel.name_input.as_str().trim();
-        let directory = self.panel.directory.as_str();
+        let name = self.panel.form_input(FormField::Name).as_str().trim();
+        let directory = self.panel.form_input(FormField::Directory).as_str();
         if let Some(menu @ (Menu::EditWorkspace(id) | Menu::ChangeDirectory(id))) = self.panel.menu
         {
             let name = matches!(menu, Menu::EditWorkspace(_)).then_some(name);
             match workspace::edit(ctx, id, name, directory) {
                 Ok(updated) => {
-                    for other in ctx
-                        .window_ids()
-                        .filter(|w| *w != ctx.window_id())
-                        .collect::<Vec<_>>()
-                    {
-                        if let Some(handle) = ctx.root_view::<Workspace>(other) {
-                            handle.update(ctx, |view, ctx| {
-                                if let Some(folder) =
-                                    view.panel.folders.iter_mut().find(|f| f.workspace.id == id)
-                                {
-                                    folder.workspace.clone_from(&updated);
-                                    ctx.notify();
-                                }
-                            });
-                        }
+                    for handle in Self::other_windows(ctx) {
+                        handle.update(ctx, |view, ctx| {
+                            if let Some(folder) = view.panel.find_folder_mut(id) {
+                                folder.workspace.clone_from(&updated);
+                                ctx.notify();
+                            }
+                        });
                     }
                     self.panel.folder_mut(id).workspace = updated;
                     self.panel.cancel();
@@ -1080,19 +1070,13 @@ impl Workspace {
             {
                 Ok(item) => {
                     let id = item.id;
-                    for other in ctx
-                        .window_ids()
-                        .filter(|w| *w != ctx.window_id())
-                        .collect::<Vec<_>>()
-                    {
-                        if let Some(handle) = ctx.root_view::<Workspace>(other) {
-                            handle.update(ctx, |view, ctx| {
-                                if view.persistent {
-                                    view.panel.folders.push(Folder::new(item.clone(), true));
-                                    ctx.notify();
-                                }
-                            });
-                        }
+                    for handle in Self::other_windows(ctx) {
+                        handle.update(ctx, |view, ctx| {
+                            if view.persistent {
+                                view.panel.folders.push(Folder::new(item.clone(), true));
+                                ctx.notify();
+                            }
+                        });
                     }
                     let mut folder = Folder::new(item, true);
                     if let Some((config, connection)) = self.panel.preview.take()
@@ -1262,30 +1246,25 @@ impl Workspace {
                     .into(),
                 ));
             }
-            for &i in self.panel.workspace_fields().unwrap_or(&[0]) {
-                let value = if i == 0 {
-                    &self.panel.name_input
-                } else if i == 4 {
-                    col.add_child(label("Working Directory · Clear to use Home".into()));
-                    &self.panel.directory
-                } else {
-                    col.add_child(label(
-                        [
-                            "SSH host or config alias",
-                            "User (optional)",
-                            "Port (optional)",
-                        ][i - 1]
-                            .into(),
-                    ));
-                    &self.panel.ssh_fields[i - 1]
+            for &id in self.panel.workspace_fields().unwrap_or(&[FormField::Name]) {
+                let caption = match id {
+                    FormField::Name => None,
+                    FormField::Host => Some("SSH host or config alias"),
+                    FormField::User => Some("User (optional)"),
+                    FormField::Port => Some("Port (optional)"),
+                    FormField::Directory => Some("Working Directory · Clear to use Home"),
                 };
-                let active = i == self.panel.field;
+                if let Some(caption) = caption {
+                    col.add_child(label(caption.into()));
+                }
+                let value = self.panel.form_input(id);
+                let active = id == self.panel.field;
                 let input = value.view(
                     self.ui,
                     13.,
                     self.colors,
                     if active { &self.marked } else { "" },
-                    Some((i, active)),
+                    Some((id, active)),
                     true,
                 );
                 let border = if active {
@@ -1301,7 +1280,7 @@ impl Workspace {
                     .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
                     .finish();
                 let field = value.with_text_cursor(field);
-                if i == 4 {
+                if id == FormField::Directory {
                     let field = SavePosition::new(field, "workspace_directory_input")
                         .for_single_frame()
                         .finish();
@@ -1334,7 +1313,7 @@ impl Workspace {
                 );
             }
             let submit = if editing {
-                "workspace_rename_submit"
+                "workspace_edit_submit"
             } else if tmux {
                 "tmux_create"
             } else {
@@ -1364,7 +1343,7 @@ impl Workspace {
                 col.add_child(item(
                     &mouse[0],
                     "New Terminal".into(),
-                    Action::SourceAction(Source::local(id), Box::new(Action::Add)),
+                    Action::ForSource(Source::local(id), Box::new(Action::Add)),
                     "new_terminal",
                 ));
                 col.add_child(item(
@@ -1406,7 +1385,7 @@ impl Workspace {
                         &mouse[3],
                         "Edit Workspace…".into(),
                         Action::Menu(Menu::EditWorkspace(id)),
-                        "rename_workspace",
+                        "edit_workspace",
                     ));
                     if folder.sessions.is_empty() && !self.workspace_in_use(id) {
                         col.add_child(item(
@@ -1627,7 +1606,7 @@ impl Workspace {
             if let Some(action) = self.panel.folders.iter().find_map(|folder| {
                 let id = folder.workspace.id;
                 if let Some(tab) = self.local_view(id).0.iter().find(|tab| self.matches(tab)) {
-                    return Some(Action::SourceAction(
+                    return Some(Action::ForSource(
                         Source::local(id),
                         Box::new(Action::Click(Target::Tab(tab.id))),
                     ));
@@ -1639,7 +1618,7 @@ impl Workspace {
                     if let Some(view) = self.session_view(id, *session)
                         && let Some(tab) = view.tabs.iter().find(|tab| self.matches(tab))
                     {
-                        return Some(Action::SourceAction(
+                        return Some(Action::ForSource(
                             view.source,
                             Box::new(Action::Click(Target::Tab(tab.id))),
                         ));
@@ -1705,7 +1684,7 @@ impl Workspace {
             Action::NewGroup(id) => {
                 let Some(i) = self.index(id) else { return };
                 if self.tmux.is_some() {
-                    self.panel.name_input = Input::default();
+                    *self.panel.form_input_mut(FormField::Name) = Input::default();
                     self.panel.session_error = None;
                     self.panel.menu = Some(Menu::NameGroup(id));
                     return;
@@ -1926,26 +1905,35 @@ impl Workspace {
     }
     fn row(
         &self,
-        source: crate::Source,
-        target: Target,
-        mouse: &MouseStateHandle,
+        source: Source,
+        item: TreeRow<'_>,
         selected: bool,
         title: &str,
         subtitle: Option<String>,
-        image: &'static str,
     ) -> Box<dyn Element> {
         let colors = self.colors;
         let foreground = self.source == Some(source);
         let scale = self.prefs.sidebar_size.factor();
-        let expanded = self.panel.expanded && matches!(target, Target::Tab(_));
-        let tab = match target {
-            Target::Tab(id) if foreground => Some(&self.tabs[self.index(id).unwrap()]),
-            Target::Tab(id) => self
-                .parked
-                .get(&source)
-                .and_then(|view| view.tabs.iter().find(|t| t.id == id)),
-            _ => None,
+        let (target, tab, mouse, image) = match item {
+            TreeRow::Group(group, collapsed) => (
+                Target::Group(group.data.id),
+                None,
+                &group.mouse,
+                chevron(collapsed),
+            ),
+            TreeRow::Tab(tab) => {
+                let image = if source.connection == 0 {
+                    "terminal.svg"
+                } else {
+                    "window.svg"
+                };
+                (Target::Tab(tab.id), Some(tab), &tab.mouse, image)
+            }
+            TreeRow::CompactSession(tab, mouse) => {
+                (Target::Tab(tab.id), Some(tab), mouse, "tmux.svg")
+            }
         };
+        let expanded = self.panel.expanded && tab.is_some();
         let split_count = tab.and_then(Tab::tmux_split_count);
         let details = if let Some(tab) = tab
             && self.panel.hover_details
@@ -2028,13 +2016,8 @@ impl Workspace {
         } else {
             layout::compact_content(icon(colors, image, 16. * scale), title, subtitle)
         };
-        let scoped = move |action| {
-            if foreground {
-                action
-            } else {
-                Action::SourceAction(source, Box::new(action))
-            }
-        };
+        let current = self.source;
+        let scoped = move |action: Action| action.for_row(source, current);
         let row = Hoverable::new(mouse.clone(), move |state| {
             let bg = if selected {
                 Some(26)
@@ -2685,7 +2668,7 @@ impl Workspace {
                     0,
                     "Close Pane",
                     false,
-                    Action::SourceAction(source, Box::new(Action::ClosePane(id))),
+                    Action::ForSource(source, Box::new(Action::ClosePane(id))),
                 ),
                 at(pos),
             ),
@@ -2810,12 +2793,10 @@ impl Workspace {
                         && self.current().is_some_and(|a| a.group == t.group);
                     let header = self.row(
                         source,
-                        Target::Group(g.data.id),
-                        &g.mouse,
+                        TreeRow::Group(g, collapsed),
                         active,
                         g.data.name.as_deref().unwrap_or("New Group"),
                         None,
-                        chevron(collapsed),
                     );
                     list.add_child(header);
                     last = t.group;
@@ -2865,16 +2846,10 @@ impl Workspace {
             };
             let row = self.row(
                 source,
-                Target::Tab(t.id),
-                &t.mouse,
+                TreeRow::Tab(t),
                 foreground && t.id == self.active,
                 &title,
                 (!metadata.is_empty()).then(|| metadata.join(" · ")),
-                if source.connection == 0 {
-                    "terminal.svg"
-                } else {
-                    "window.svg"
-                },
             );
             let has_panes = t.panes.len() > 1;
             let group_indent = if t.group.is_some() { TREE_INDENT } else { 0. };
@@ -2915,11 +2890,7 @@ impl Workspace {
                     .with_color(if active { colors.fg } else { colors.muted })
                     .with_clip(ClipConfig::ellipsis())
                     .copyable();
-                    let focus = if foreground {
-                        Action::Focus(id)
-                    } else {
-                        Action::SourceAction(source, Box::new(Action::Focus(id)))
-                    };
+                    let focus = Action::Focus(id).for_row(source, self.source);
                     let item = button_hoverable(
                         colors,
                         &child.mouse,
@@ -3022,12 +2993,10 @@ impl Workspace {
                 let row = if let Some(view) = view.as_ref().filter(|_| single) {
                     self.row(
                         view.source,
-                        Target::Tab(view.tabs[0].id),
-                        mouse,
+                        TreeRow::CompactSession(&view.tabs[0], mouse),
                         selected,
                         name,
                         None,
-                        "tmux.svg",
                     )
                 } else {
                     let label = Text::new_inline(name.clone(), self.ui, 12. * scale)
@@ -3093,7 +3062,7 @@ impl Workspace {
                                     .finish()
                             })
                             .on_click(move |ctx, _, pos| {
-                                ctx.dispatch_typed_action(Action::SourceAction(
+                                ctx.dispatch_typed_action(Action::ForSource(
                                     source,
                                     Box::new(Action::Menu(Menu::NewTab(pos))),
                                 ))
