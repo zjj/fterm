@@ -495,9 +495,9 @@ pub fn run() -> anyhow::Result<()> {
                     }
                     assert!(matches!(cursor_for(padding), Some(CursorUpdate::Reset)));
                     let presenter = ctx.presenter(local).unwrap();
-                    ctx.simulate_window_event(
-                        Event::TypedCharacters { chars: "Local work".into() }, local, presenter,
-                    );
+                    assert!(ctx.simulate_window_event(
+                        Event::TypedCharacters { chars: "Local work".into() }, local, presenter.clone(),
+                    ));
                     assert!(ctx.simulate_window_event(
                         Event::DragAndDropFiles {
                             paths: vec![dir.path().to_str().unwrap().into()],
