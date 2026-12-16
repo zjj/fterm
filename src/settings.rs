@@ -639,7 +639,7 @@ pub struct SettingsPanel {
     custom: MouseStateHandle,
     size: MouseStateHandle,
     default_size: MouseStateHandle,
-    pub edit: Option<(Field, String)>,
+    pub edit: Option<(Field, crate::input::Input)>,
     pub error: Option<String>,
     scroll: ClippedScrollStateHandle,
 }
@@ -684,9 +684,10 @@ impl Workspace {
         match &self.settings.edit {
             None => return self.panel.cancel(),
             Some((Field::HintShortcut, _)) => return,
-            Some((Field::Shell, path)) => prefs.shell = Some(path.clone()),
+            Some((Field::Shell, path)) => prefs.shell = Some(path.as_str().to_owned()),
             Some((Field::Size, input)) => {
                 let size = input
+                    .as_str()
                     .split_once(['x', 'X', '×'])
                     .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]));
                 let Some(size) = size else {
@@ -846,12 +847,8 @@ impl Workspace {
                 .with_background_color(c.bg)
                 .finish(),
         );
-        let input_field = |input: &str, font| {
-            let input = Text::new_inline(format!("{input}{}│", self.marked), font, 14.)
-                .with_color(c.fg)
-                .with_clip(ClipConfig::start())
-                .copy_value(input.to_owned());
-            Container::new(Align::new(input).left().finish())
+        let input_field = |input: &crate::input::Input, font| {
+            Container::new(input.view(font, 14., c, &self.marked, None, true))
                 .with_horizontal_padding(12.)
                 .with_vertical_padding(10.)
                 .with_background_color(c.bg)

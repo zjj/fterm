@@ -249,8 +249,8 @@ impl Session {
 }
 
 #[derive(Default)]
-pub struct Find {
-    pub query: String,
+pub(super) struct Find {
+    pub query: crate::input::Input,
     pub status: String,
 }
 
@@ -259,10 +259,10 @@ impl Find {
         let mut term = session.grid.lock();
         let last = term.selection.take().and_then(|s| s.to_range(&term));
         self.status.clear();
-        if self.query.is_empty() {
+        if self.query.as_str().is_empty() {
             return;
         }
-        let Ok(mut regex) = RegexSearch::new(&regex_syntax::escape(&self.query)) else {
+        let Ok(mut regex) = RegexSearch::new(&regex_syntax::escape(self.query.as_str())) else {
             self.status = "Search too complex".into();
             return;
         };

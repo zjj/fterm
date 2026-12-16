@@ -1,6 +1,7 @@
 mod about;
 mod grid;
 mod hints;
+mod input;
 mod native;
 mod panes;
 mod settings;
@@ -17,6 +18,7 @@ mod terminal;
 mod tmux;
 
 use alacritty_terminal::{event::Event, tty};
+use input::Input;
 use panes::{Direction, PaneNode};
 use pathfinder_geometry::{
     rect::RectF,
@@ -27,7 +29,6 @@ use sidebar::{Field, Menu, Panel};
 use std::{borrow::Cow, cell::Cell, collections::HashMap, path::PathBuf, rc::Rc};
 use tab_group::{TabGroup, TabGroupId};
 use terminal::{GridSize, Pointer, PointerAction, Session};
-use unicode_segmentation::UnicodeSegmentation;
 use warpui::{
     AddWindowOptions, AppContext, AssetProvider, CursorInfo, Element, Entity, SingletonEntity,
     TypedActionView, View, ViewContext,
@@ -44,11 +45,6 @@ use workspace::{WorkspaceConfig, WorkspaceId};
 
 pub struct Assets;
 
-fn delete_grapheme(input: &mut String) {
-    if let Some((i, _)) = input.grapheme_indices(true).next_back() {
-        input.truncate(i);
-    }
-}
 impl AssetProvider for Assets {
     fn get(&self, path: &str) -> anyhow::Result<Cow<'_, [u8]>> {
         if path == about::ICON_PATH {
@@ -95,7 +91,7 @@ enum Action {
     CopyText(String),
     SelectErrorText(Option<String>),
     WorkspaceType(bool),
-    WorkspaceField(usize),
+    InputPointer(Option<usize>, input::Pointer),
     ToggleWorkspace(WorkspaceId),
     ToggleWindows(Source),
     TogglePanes(Source, u64),
@@ -1323,6 +1319,91 @@ impl Workspace {
             && matches!(self.settings.edit, Some((settings::Field::HintShortcut, _)))
     }
 
+    fn active_input(&mut self) -> Option<&mut Input> {
+        if self.panel.naming() {
+            Some(self.panel.name_field())
+        } else if matches!(self.panel.menu, Some(Menu::Settings)) {
+            self.settings.edit.as_mut().map(|(_, input)| input)
+        } else if self.panel.menu.is_none() {
+            if let Some(find) = &mut self.find {
+                Some(&mut find.query)
+            } else {
+                self.panel.input()
+            }
+        } else {
+            None
+        }
+    }
+
+    fn input_key(&mut self, k: &Keystroke, key: &str, ctx: &mut ViewContext<Self>) -> bool {
+        let naming = self.panel.naming();
+        let settings = matches!(self.panel.menu, Some(Menu::Settings));
+        let finding = self.find.is_some() && self.panel.menu.is_none();
+        let Some(input) = self.active_input() else {
+            return false;
+        };
+        let command = if cfg!(target_os = "macos") {
+            k.cmd && !k.ctrl
+        } else {
+            k.ctrl && !k.cmd
+        } && !k.alt
+            && !k.meta;
+        let changed = match key {
+            "a" if command => {
+                input.select_all();
+                false
+            }
+            "c" if command => {
+                if !finding || input.has_selection() {
+                    copy_text(ctx, input.selected_or_all());
+                } else if let Some(text) = self
+                    .current_pane()
+                    .and_then(|pane| pane.session.grid.lock().selection_to_string())
+                {
+                    copy_text(ctx, &text);
+                }
+                return true;
+            }
+            "x" if command => {
+                if !input.has_selection() {
+                    return true;
+                }
+                copy_text(ctx, input.selected_or_all());
+                input.insert("")
+            }
+            "v" if command => {
+                let clipboard = ctx.clipboard().read();
+                let text = if naming || settings {
+                    clipboard.plain_text.trim()
+                } else {
+                    &clipboard.plain_text
+                };
+                !text.is_empty() && input.insert(text)
+            }
+            "backspace" | "delete" => input.delete(key == "backspace"),
+            key => {
+                let key = match key {
+                    "left" if k.cmd => "home",
+                    "right" if k.cmd => "end",
+                    _ => key,
+                };
+                if !input.navigate(key, k.shift) {
+                    return false;
+                }
+                false
+            }
+        };
+        self.marked.clear();
+        if changed {
+            if naming {
+                self.panel.session_error = None;
+            } else if finding {
+                self.search_output(false, false);
+            }
+        }
+        true
+    }
+
     fn key(&mut self, k: &Keystroke, sequence: Option<&String>, ctx: &mut ViewContext<Self>) {
         let tmux_prefix = std::mem::take(&mut self.tmux_prefix);
         if self.recording_shortcut() {
@@ -1363,18 +1444,8 @@ impl Workspace {
         }
         let shortcut = is_app_shortcut(k);
         let key = k.key.to_ascii_lowercase();
-        if shortcut && key == "c" {
-            let input = if self.panel.naming() {
-                Some(self.panel.name_field().as_str())
-            } else if matches!(self.panel.menu, Some(Menu::Settings)) {
-                self.settings.edit.as_ref().map(|(_, value)| value.as_str())
-            } else {
-                self.panel.edit.as_ref().map(|(_, value)| value.as_str())
-            };
-            if let Some(input) = input {
-                copy_text(ctx, input);
-                return;
-            }
+        if self.input_key(k, &key, ctx) {
+            return;
         }
         let secondary = if cfg!(target_os = "macos") {
             k.shift
@@ -1388,12 +1459,10 @@ impl Workspace {
                     self.panel.cancel();
                 }
                 "enter" | "numpadenter" => self.submit_name(ctx),
-                "tab" => self.panel.next_field(k.shift),
-                "backspace" => delete_grapheme(self.panel.name_field()),
-                "v" if shortcut => self
-                    .panel
-                    .name_field()
-                    .push_str(ctx.clipboard().read().plain_text.trim()),
+                "tab" => {
+                    self.marked.clear();
+                    self.panel.next_field(k.shift);
+                }
                 _ => (),
             }
             return;
@@ -1420,16 +1489,6 @@ impl Workspace {
                     }
                 }
                 "enter" | "numpadenter" => self.submit_setting(ctx),
-                "backspace" => {
-                    if let Some((_, input)) = &mut self.settings.edit {
-                        delete_grapheme(input);
-                    }
-                }
-                "v" if shortcut => {
-                    if let Some((_, input)) = &mut self.settings.edit {
-                        input.push_str(ctx.clipboard().read().plain_text.trim());
-                    }
-                }
                 "q" if shortcut => ctx.terminate_app(TerminationMode::Cancellable, None),
                 _ => (),
             }
@@ -1444,16 +1503,11 @@ impl Workspace {
             self.find = Some(Default::default());
             return;
         }
-        if let Some(find) = &mut self.find {
+        if self.find.is_some() {
             match key.as_str() {
                 "escape" => {
                     self.find = None;
                     self.marked.clear();
-                    return;
-                }
-                "backspace" => {
-                    delete_grapheme(&mut find.query);
-                    self.search_output(false, false);
                     return;
                 }
                 "enter" | "numpadenter" => {
@@ -1462,18 +1516,6 @@ impl Workspace {
                 }
                 "g" if shortcut => {
                     self.search_output(true, !secondary);
-                    return;
-                }
-                "v" if shortcut => {
-                    find.query.push_str(
-                        ctx.clipboard()
-                            .read()
-                            .plain_text
-                            .lines()
-                            .next()
-                            .unwrap_or_default(),
-                    );
-                    self.search_output(false, false);
                     return;
                 }
                 _ if !shortcut => return,
@@ -1543,9 +1585,7 @@ impl Workspace {
                 }
                 "v" => {
                     let text = ctx.clipboard().read().plain_text;
-                    if let Some(input) = self.panel.input() {
-                        input.push_str(&text);
-                    } else if let Some(t) = self.current_pane() {
+                    if let Some(t) = self.current_pane() {
                         t.session.paste(text);
                     }
                 }
@@ -1567,9 +1607,9 @@ impl Workspace {
             }
         } else if self.panel.edit.is_some() {
             match k.key.as_str() {
-                "escape" => self.panel.cancel(),
-                "backspace" => {
-                    delete_grapheme(self.panel.input().unwrap());
+                "escape" => {
+                    self.marked.clear();
+                    self.panel.cancel();
                 }
                 "enter" | "numpadenter" => self.commit(ctx),
                 _ => (),
@@ -1712,7 +1752,11 @@ impl TypedActionView for Workspace {
                     ctx.notify();
                     return;
                 }
-                Action::Text(_) | Action::Marked(..) | Action::Mouse(..) | Action::ZoomPane(..) => {
+                Action::Text(_)
+                | Action::Marked(..)
+                | Action::InputPointer(..)
+                | Action::Mouse(..)
+                | Action::ZoomPane(..) => {
                     return;
                 }
                 _ => {}
@@ -1733,8 +1777,24 @@ impl TypedActionView for Workspace {
             Action::SelectErrorText(ref selection) => {
                 self.panel.selected_error_text = selection.clone().filter(|s| !s.is_empty());
             }
-            Action::WorkspaceType(remote) => self.panel.set_remote(remote),
-            Action::WorkspaceField(index) => self.panel.select_field(index),
+            Action::WorkspaceType(remote) => {
+                self.marked.clear();
+                self.panel.set_remote(remote);
+            }
+            Action::InputPointer(field, pointer) => {
+                if let Some(index) = field {
+                    if !self.panel.naming() {
+                        return;
+                    }
+                    if matches!(pointer, input::Pointer::Press(..)) {
+                        self.panel.select_field(index);
+                    }
+                }
+                if let Some(input) = self.active_input() {
+                    input.pointer(pointer);
+                    self.marked.clear();
+                }
+            }
             Action::ToggleWorkspace(id) => self.toggle_workspace(id, ctx),
             Action::ToggleWindows(source) => {
                 self.in_source(source, |view, _| {
@@ -1812,7 +1872,7 @@ impl TypedActionView for Workspace {
                 self.panel.cancel();
                 self.find = None;
                 self.marked.clear();
-                self.panel.name_input.clear();
+                self.panel.name_input = Input::default();
                 self.panel.session_error = None;
                 self.panel.menu = Some(menu);
             }
@@ -1835,7 +1895,7 @@ impl TypedActionView for Workspace {
             }
             Action::EditSetting(field) => {
                 self.marked.clear();
-                self.settings.edit = Some((field, String::new()));
+                self.settings.edit = Some((field, Input::default()));
                 self.settings.error = None;
             }
             Action::CancelHints => self.hints = None,
@@ -1856,18 +1916,14 @@ impl TypedActionView for Workspace {
             Action::Text(ref text) => {
                 let tmux_prefix = std::mem::take(&mut self.tmux_prefix);
                 self.marked.clear();
-                if self.panel.naming() {
-                    self.panel.name_field().push_str(text);
-                    self.panel.session_error = None;
-                } else if matches!(self.panel.menu, Some(Menu::Settings)) {
-                    if let Some((_, input)) = &mut self.settings.edit {
-                        input.push_str(text);
+                if let Some(input) = self.active_input() {
+                    if input.insert(text) {
+                        if self.panel.naming() {
+                            self.panel.session_error = None;
+                        } else if self.find.is_some() && self.panel.menu.is_none() {
+                            self.search_output(false, false);
+                        }
                     }
-                } else if let Some(find) = &mut self.find {
-                    find.query.push_str(text);
-                    self.search_output(false, false);
-                } else if let Some(input) = self.panel.input() {
-                    input.push_str(text);
                 } else if self.panel.menu.is_none() {
                     if tmux_prefix
                         && self.tmux.is_some()

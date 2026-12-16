@@ -468,7 +468,7 @@ pub fn run() -> anyhow::Result<()> {
                 app.update(|ctx| assert!(!visible(ctx, remote, "new_terminal") && !visible(ctx, remote, "new_tmux")));
                 app.update(|ctx| click(ctx, remote, "rename_workspace"));
                 wait_for(|| app.update(|ctx| visible(ctx, remote, "workspace_rename_submit"))).await;
-                app.update(|ctx| {
+                let input_start = app.update(|ctx| {
                     let bounds = |name| ctx.element_position_by_id_at_last_frame(remote, name).unwrap();
                     let dialog = bounds("popup");
                     let cursor = bounds("active_name_input");
@@ -479,10 +479,10 @@ pub fn run() -> anyhow::Result<()> {
                     assert!(cancel.origin().x() + cancel.width() < submit.origin().x());
                     for event in [
                         Event::TypedCharacters {
-                            chars: "项目 A".into(),
+                            chars: "项目 Z".into(),
                         },
-                        key("ctrl-shift-C", Some("c")),
-                        key("enter", None),
+                        key("shift-left", None),
+                        key("ctrl-c", Some("c")),
                     ] {
                         assert!(ctx.simulate_window_event(
                             event,
@@ -490,12 +490,66 @@ pub fn run() -> anyhow::Result<()> {
                             ctx.presenter(remote).unwrap(),
                         ));
                     }
+                    assert_eq!(ctx.clipboard().read().plain_text, "Z");
+                    assert!(ctx.simulate_window_event(
+                        Event::TypedCharacters { chars: "A".into() },
+                        remote, ctx.presenter(remote).unwrap(),
+                    ));
+                    cursor.center()
                 });
-                assert_eq!(app.update(|ctx| ctx.clipboard().read().plain_text), "项目 A");
+                wait_for(|| app.update(|ctx| {
+                    ctx.element_position_by_id_at_last_frame(remote, "active_name_input")
+                        .is_some_and(|caret| caret.center().x() > input_start.x() + 10.)
+                })).await;
+                let end = app.update(|ctx| {
+                    let end = ctx.element_position_by_id_at_last_frame(remote, "active_name_input").unwrap().center();
+                    for event in [key("home", None), key("right", None)] {
+                        assert!(ctx.simulate_window_event(event, remote, ctx.presenter(remote).unwrap()));
+                    }
+                    end
+                });
+                wait_for(|| app.update(|ctx| {
+                    ctx.element_position_by_id_at_last_frame(remote, "active_name_input")
+                        .is_some_and(|caret| {
+                            let x = caret.center().x();
+                            x > input_start.x() && x < end.x()
+                        })
+                })).await;
+                app.update(|ctx| {
+                    let first = ctx.element_position_by_id_at_last_frame(remote, "active_name_input").unwrap().center();
+                    for event in [
+                        Event::LeftMouseDown {
+                            position: end, modifiers: Default::default(), click_count: 1, is_first_mouse: false,
+                        },
+                        Event::LeftMouseDragged { position: first, modifiers: Default::default() },
+                        Event::LeftMouseUp { position: first, modifiers: Default::default() },
+                        key("ctrl-shift-C", Some("c")),
+                        key("enter", None),
+                    ] {
+                        assert!(ctx.simulate_window_event(event, remote, ctx.presenter(remote).unwrap()));
+                    }
+                });
+                assert_eq!(app.update(|ctx| ctx.clipboard().read().plain_text), "目 A");
                 snapshot["workspaces"][0]["name"] = serde_json::json!("项目 A");
                 let saved: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
                 assert_eq!(saved, snapshot);
+                wait_for(|| app.update(|ctx| !visible(ctx, remote, "popup"))).await;
+                app.update(|ctx| click(ctx, remote, "new_workspace"));
+                wait_for(|| app.update(|ctx| visible(ctx, remote, "named_tab_create"))).await;
+                app.update(|ctx| {
+                    for event in [
+                        Event::TypedCharacters { chars: "Draft workspace".into() },
+                        key("ctrl-a", Some("a")),
+                        Event::TypedCharacters { chars: "New workspace".into() },
+                        key("ctrl-c", Some("c")),
+                        key("escape", None),
+                    ] {
+                        assert!(ctx.simulate_window_event(event, remote, ctx.presenter(remote).unwrap()));
+                    }
+                    assert_eq!(ctx.clipboard().read().plain_text, "New workspace");
+                });
+                wait_for(|| app.update(|ctx| !visible(ctx, remote, "popup"))).await;
                 if std::process::Command::new("tmux")
                     .arg("-V")
                     .output()
@@ -510,7 +564,24 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| click(ctx, peer, busy));
                     wait_for(|| app.update(|ctx| visible(ctx, peer, "new_terminal"))).await;
                     app.update(|ctx| assert!(!visible(ctx, peer, "rename_workspace")));
-                    app.update(|ctx| click(ctx, peer, "new_terminal"));
+                    app.update(|ctx| click(ctx, peer, "new_tab_with_name"));
+                    wait_for(|| app.update(|ctx| visible(ctx, peer, "named_tab_create"))).await;
+                    app.update(|ctx| {
+                        for event in [
+                            Event::TypedCharacters { chars: "bulid".into() },
+                            key("home", None),
+                            key("right", None),
+                            key("right", None),
+                            key("delete", None),
+                            key("right", None),
+                            Event::TypedCharacters { chars: "l".into() },
+                            key("ctrl-c", Some("c")),
+                            key("enter", None),
+                        ] {
+                            assert!(ctx.simulate_window_event(event, peer, ctx.presenter(peer).unwrap()));
+                        }
+                        assert_eq!(ctx.clipboard().read().plain_text, "build");
+                    });
                     wait_for(|| app.update(|ctx| visible(ctx, peer, "pane_1"))).await;
                     let toggle = "toggle_fterm-ws-000000000000002b";
                     app.update(|ctx| click(ctx, peer, toggle));

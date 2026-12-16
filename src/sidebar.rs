@@ -9,13 +9,13 @@ const CHEVRON_SIZE: f32 = 12.;
 const DISCLOSURE_WIDTH: f32 = CHEVRON_SIZE + 2. * BUTTON_PADDING;
 const TREE_ICON_INSET: f32 = 2.;
 
+use crate::input::Input;
 use crate::{
     Action, Group, Pane, Source, Tab, TabGroup, Target, Workspace, panes::Direction, tmux,
     workspace::Close,
 };
 use pathfinder_geometry::vector::{Vector2F, vec2f};
 use std::any::Any;
-use unicode_segmentation::UnicodeSegmentation;
 use warpui::{TypedActionView, color::ColorU, elements::*, text_layout::ClipConfig};
 
 use crate::settings::{Colors, Preferences, SidebarSize};
@@ -224,9 +224,9 @@ pub struct Panel {
     error_selection: SelectionHandle,
     pub(super) selected_error_text: Option<String>,
     remote: bool,
-    ssh_fields: [String; 3],
+    ssh_fields: [Input; 3],
     field: usize,
-    pub name_input: String,
+    pub name_input: Input,
     pub session_error: Option<String>,
     folders: Vec<Folder>,
     empty_actions: [MouseStateHandle; 2],
@@ -238,7 +238,7 @@ pub struct Panel {
     primary: Field,
     secondary: Field,
     hover_details: bool,
-    pub edit: Option<(Target, String)>,
+    pub edit: Option<(Target, Input)>,
     width: ResizableStateHandle,
     scroll: ClippedScrollStateHandle,
     controls: [MouseStateHandle; 5],
@@ -253,7 +253,7 @@ impl Default for Panel {
             error_pointer: Default::default(),
             error_selection: Default::default(),
             selected_error_text: None,
-            name_input: String::new(),
+            name_input: Input::default(),
             remote: false,
             ssh_fields: Default::default(),
             field: 0,
@@ -324,14 +324,14 @@ impl Panel {
         self.cancel();
         self.remote = false;
         self.ssh_fields = Default::default();
-        self.name_input.clear();
+        self.name_input = Input::default();
         self.session_error = None;
         self.menu = Some(Menu::NewWorkspace);
     }
 
     pub(super) fn set_remote(&mut self, remote: bool) {
         self.remote = remote;
-        self.select_field(if remote && !self.name_input.is_empty() {
+        self.select_field(if remote && !self.name_input.as_str().is_empty() {
             1
         } else {
             0
@@ -339,11 +339,14 @@ impl Panel {
     }
 
     pub(super) fn select_field(&mut self, index: usize) {
+        if index != self.field {
+            self.name_field().cancel_drag();
+        }
         self.field = index;
         self.session_error = None;
     }
 
-    pub(super) fn name_field(&mut self) -> &mut String {
+    pub(super) fn name_field(&mut self) -> &mut Input {
         if self.field == 0 {
             &mut self.name_input
         } else {
@@ -449,12 +452,12 @@ impl Panel {
             )
         )
     }
-    pub fn input(&mut self) -> Option<&mut String> {
+    pub fn input(&mut self) -> Option<&mut Input> {
         self.edit.as_mut().map(|(_, s)| s)
     }
     fn query(&self) -> &str {
         match &self.edit {
-            Some((Target::End, s)) => s,
+            Some((Target::End, s)) => s.as_str(),
             _ => "",
         }
     }
@@ -896,7 +899,7 @@ impl Workspace {
     }
 
     pub(super) fn submit_name(&mut self, ctx: &mut warpui::ViewContext<Self>) {
-        let name = self.panel.name_input.trim();
+        let name = self.panel.name_input.as_str().trim();
         if let Some(Menu::RenameWorkspace(id)) = self.panel.menu {
             match workspace::rename(ctx, id, name) {
                 Ok(name) => {
@@ -926,7 +929,7 @@ impl Workspace {
         if matches!(self.panel.menu, Some(Menu::NewWorkspace)) {
             let ssh = if self.panel.remote {
                 let [host, user, port] = &self.panel.ssh_fields;
-                let port = match port.trim() {
+                let port = match port.as_str().trim() {
                     "" => None,
                     value => match value.parse() {
                         Ok(port) => Some(port),
@@ -937,8 +940,8 @@ impl Workspace {
                     },
                 };
                 Some(ssh::Config {
-                    host: host.trim().into(),
-                    user: user.trim().into(),
+                    host: host.as_str().trim().into(),
+                    user: user.as_str().trim().into(),
                     port,
                 })
             } else {
@@ -1098,41 +1101,27 @@ impl Workspace {
                     &self.panel.ssh_fields[i - 1]
                 };
                 let active = i == self.panel.field;
-                let text = if active {
-                    format!("{value}{}│", self.marked)
-                } else {
-                    format!("{value} ")
-                };
-                let input = Text::new_inline(text, self.ui, 13.)
-                    .with_color(self.colors.fg)
-                    .with_clip(ClipConfig::start())
-                    .copy_value(value.clone());
-                let input = if active {
-                    SavePosition::new(input, "active_name_input")
-                        .for_single_frame()
-                        .finish()
-                } else {
-                    input
-                };
+                let input = value.view(
+                    self.ui,
+                    13.,
+                    self.colors,
+                    if active { &self.marked } else { "" },
+                    Some((i, active)),
+                    true,
+                );
                 let border = if active {
                     self.colors.accent
                 } else {
                     self.colors.overlay(40)
                 };
-                let field = Container::new(Align::new(input).left().finish())
+                let field = Container::new(input)
                     .with_horizontal_padding(9.)
                     .with_vertical_padding(7.)
                     .with_background_color(self.colors.bg)
                     .with_border(Border::all(1.).with_border_fill(Fill::Solid(border)))
                     .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
                     .finish();
-                col.add_child(
-                    Hoverable::new(mouse[4 + i].clone(), move |_| field)
-                        .on_click(move |ctx, _, _| {
-                            ctx.dispatch_typed_action(Action::WorkspaceField(i))
-                        })
-                        .finish(),
-                );
+                col.add_child(field);
             }
             if let Some(error) = &self.panel.session_error {
                 col.add_child(
@@ -1458,7 +1447,8 @@ impl Workspace {
             return;
         }
         if let Some((target, text)) = self.panel.edit.take() {
-            let name = (!text.trim().is_empty()).then(|| text.trim().to_owned());
+            let text = text.as_str().trim();
+            let name = (!text.is_empty()).then(|| text.to_owned());
             if self.tmux.is_some() {
                 match target {
                     Target::Tab(id) => {
@@ -1505,7 +1495,7 @@ impl Workspace {
             Action::NewGroup(id) => {
                 let Some(i) = self.index(id) else { return };
                 if self.tmux.is_some() {
-                    self.panel.name_input.clear();
+                    self.panel.name_input = Input::default();
                     self.panel.session_error = None;
                     self.panel.menu = Some(Menu::NameGroup(id));
                     return;
@@ -1530,7 +1520,7 @@ impl Workspace {
                     menu_mouse: Default::default(),
                 });
                 self.prune();
-                self.panel.edit = Some((target, String::new()));
+                self.panel.edit = Some((target, Input::default()));
             }
             Action::Ungroup(id) => {
                 if self.tmux.is_some() {
@@ -1565,10 +1555,10 @@ impl Workspace {
                 }
             }
             Action::Move(id, target) => self.move_tab(id, target),
-            Action::Rename(target) => self.panel.edit = Some((target, String::new())),
+            Action::Rename(target) => self.panel.edit = Some((target, Input::default())),
             Action::Search => {
                 self.panel.scroll.reset_start();
-                self.panel.edit = Some((Target::End, String::new()));
+                self.panel.edit = Some((Target::End, Input::default()));
             }
             _ => (),
         }
@@ -1656,30 +1646,25 @@ impl Workspace {
     fn controls(&self) -> Box<dyn Element> {
         let colors = self.colors;
         let m = &self.panel.controls;
-        let searching = matches!(self.panel.edit, Some((Target::End, _)));
-        let label = if searching {
-            format!("{}{}│", self.panel.query(), self.marked)
+        let (searching, title) = if let Some((Target::End, input)) = &self.panel.edit {
+            (
+                true,
+                input.view(self.ui, 12., colors, &self.marked, None, true),
+            )
         } else {
-            "Workspaces".into()
+            (
+                false,
+                Text::new_inline("Workspaces", self.ui, 12.)
+                    .with_color(colors.muted)
+                    .with_clip(ClipConfig::ellipsis())
+                    .copyable(),
+            )
         };
-        let title = Container::new(
-            Text::new_inline(label, self.ui, 12.)
-                .with_color(if searching { colors.fg } else { colors.muted })
-                .with_clip(if searching {
-                    ClipConfig::start()
-                } else {
-                    ClipConfig::ellipsis()
-                })
-                .copy_value(if searching {
-                    self.panel.query().to_owned()
-                } else {
-                    "Workspaces".into()
-                }),
-        )
-        .with_uniform_padding(5.)
-        .with_background_color(colors.overlay(if searching { 13 } else { 0 }))
-        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
-        .finish();
+        let title = Container::new(title)
+            .with_uniform_padding(5.)
+            .with_background_color(colors.overlay(if searching { 13 } else { 0 }))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+            .finish();
         let mut row = Flex::row()
             .with_spacing(4.)
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
@@ -1780,15 +1765,13 @@ impl Workspace {
         };
         let editing = foreground && matches!(&self.panel.edit, Some((item, _)) if *item == target);
         let title = match &self.panel.edit {
-            Some((_, s)) if editing => format!("{s}{}│", self.marked),
-            _ => title.to_owned(),
-        };
-        let title = Text::new_inline(title, self.ui, 12. * scale)
-            .with_clip(ClipConfig::ellipsis())
-            .with_color(colors.fg);
-        let title = match &self.panel.edit {
-            Some((_, value)) if editing => title.copy_value(value.clone()),
-            _ => title.copyable(),
+            Some((_, value)) if editing => {
+                value.view(self.ui, 12. * scale, colors, &self.marked, None, true)
+            }
+            _ => Text::new_inline(title.to_owned(), self.ui, 12. * scale)
+                .with_clip(ClipConfig::ellipsis())
+                .with_color(colors.fg)
+                .copyable(),
         };
         let title = if let (Some(tab), Some(count), false) = (tab, split_count, editing) {
             Flex::row()
@@ -1897,16 +1880,20 @@ impl Workspace {
         }
         let row = if let Some(t) = tab {
             let id = t.id;
-            let drag = Draggable::new(t.drag.clone(), row)
-                .with_drop_target_at_pointer()
-                .with_accepted_by_drop_target_fn(|_, _| AcceptedByDropTarget::Yes)
-                .on_drop(move |ctx, _, _, data| {
-                    if let Some(dest) = data.and_then(|d| d.as_any().downcast_ref::<Target>()) {
-                        ctx.dispatch_typed_action(Action::Move(id, *dest));
-                    }
-                })
-                .finish();
-            SavePosition::new(drag, &format!("tab_{id}"))
+            let row = if editing {
+                row
+            } else {
+                Draggable::new(t.drag.clone(), row)
+                    .with_drop_target_at_pointer()
+                    .with_accepted_by_drop_target_fn(|_, _| AcceptedByDropTarget::Yes)
+                    .on_drop(move |ctx, _, _, data| {
+                        if let Some(dest) = data.and_then(|d| d.as_any().downcast_ref::<Target>()) {
+                            ctx.dispatch_typed_action(Action::Move(id, *dest));
+                        }
+                    })
+                    .finish()
+            };
+            SavePosition::new(row, &format!("tab_{id}"))
                 .for_single_frame()
                 .finish()
         } else {
@@ -2356,22 +2343,40 @@ impl Workspace {
         // SavePosition records pane bounds only inside a Stack namespace.
         let mut stack = Stack::new().with_child(content);
         if let Some(find) = &self.find {
-            let start = find
-                .query
-                .grapheme_indices(true)
-                .nth_back(37)
-                .map_or(0, |(i, _)| i);
-            let query = &find.query[start..];
-            let text = format!(
-                "Find in pane: {query}{}│  {}   ⇧↩ Previous   ↩ Next   Esc Close",
-                self.marked, find.status
-            );
-            let label = Text::new_inline(text, self.ui, 12.)
-                .with_color(colors.fg)
-                .copy_value(find.query.clone());
+            let label = |text| {
+                Text::new_inline(text, self.ui, 12.)
+                    .with_color(colors.fg)
+                    .finish()
+            };
+            let row = Flex::row()
+                .with_main_axis_size(MainAxisSize::Min)
+                .with_spacing(5.)
+                .with_child(label("Find in pane:".to_owned()))
+                .with_child(
+                    Shrinkable::new(
+                        1.,
+                        ConstrainedBox::new(find.query.view(
+                            self.ui,
+                            12.,
+                            colors,
+                            &self.marked,
+                            None,
+                            false,
+                        ))
+                        .with_min_width(70.)
+                        .with_max_width(260.)
+                        .finish(),
+                    )
+                    .finish(),
+                )
+                .with_child(label(format!(
+                    "{}   ⇧↩ Previous   ↩ Next   Esc Close",
+                    find.status
+                )))
+                .finish();
             stack = stack.with_positioned_overlay_child(
                 SavePosition::new(
-                    Container::new(label)
+                    Container::new(row)
                         .with_background_color(colors.surface())
                         .with_uniform_padding(5.)
                         .finish(),
