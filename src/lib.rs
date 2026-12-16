@@ -1943,7 +1943,10 @@ impl TypedActionView for Workspace {
                     self.choose_tab(self.tabs[i].id);
                 }
             }
-            Action::ClosePane(id) => self.request_close(workspace::Close::Pane(id), ctx),
+            Action::ClosePane(id) => {
+                self.panel.cancel();
+                self.request_close(workspace::Close::Pane(id), ctx);
+            }
             Action::Divider(id, reset) => {
                 self.grid_pressed = None;
                 self.resizing = (!reset).then_some(id);

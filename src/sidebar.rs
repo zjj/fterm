@@ -78,6 +78,7 @@ pub(super) enum Menu {
     Settings,
     View,
     Item(Target, Vector2F),
+    Pane(Source, u64, Vector2F),
     Terminal(Vector2F, bool),
 }
 
@@ -506,6 +507,16 @@ fn padded_button(
     action: Action,
     padding: f32,
 ) -> Box<dyn Element> {
+    button_hoverable(colors, mouse, child, action, padding).finish()
+}
+
+fn button_hoverable(
+    colors: Colors,
+    mouse: &MouseStateHandle,
+    child: Box<dyn Element>,
+    action: Action,
+    padding: f32,
+) -> Hoverable {
     Hoverable::new(mouse.clone(), move |state| {
         Container::new(child)
             .with_uniform_padding(padding)
@@ -514,7 +525,6 @@ fn padded_button(
             .finish()
     })
     .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
-    .finish()
 }
 
 impl Workspace {
@@ -2465,6 +2475,15 @@ impl Workspace {
                 ),
             ),
             Menu::Item(target, pos) => (self.item_menu(target, None), at(pos)),
+            Menu::Pane(source, id, pos) => (
+                self.option(
+                    0,
+                    "Close Pane",
+                    false,
+                    Action::SourceAction(source, Box::new(Action::ClosePane(id))),
+                ),
+                at(pos),
+            ),
             Menu::Session(workspace, session, pos) => (
                 self.item_menu(Target::End, Some((workspace, session))),
                 at(pos),
@@ -2544,13 +2563,16 @@ impl Workspace {
         let collapsed = !list.expanded(&self.panel);
         let scale = self.prefs.sidebar_size.factor();
         SavePosition::new(
-            padded_button(
+            button_hoverable(
                 self.colors,
                 &list.mouse,
                 icon(self.colors, chevron(collapsed), CHEVRON_SIZE * scale),
                 action,
                 BUTTON_PADDING * scale,
-            ),
+            )
+            // This control has no context menu; don't open the enclosing workspace menu.
+            .on_right_click(|_, _, _| {})
+            .finish(),
             key,
         )
         .for_single_frame()
@@ -2685,13 +2707,19 @@ impl Workspace {
                     } else {
                         Action::SourceAction(source, Box::new(Action::Focus(id)))
                     };
-                    let item = Container::new(padded_button(
+                    let item = button_hoverable(
                         colors,
                         &child.mouse,
                         label,
                         focus,
                         BUTTON_PADDING * scale,
-                    ))
+                    )
+                    .with_defer_events_to_children()
+                    .on_right_click(move |ctx, _, pos| {
+                        ctx.dispatch_typed_action(Action::Menu(Menu::Pane(source, id, pos)))
+                    })
+                    .finish();
+                    let item = Container::new(item)
                     .with_background_color(colors.overlay(if active { 26 } else { 0 }))
                     .finish();
                     list.add_child(
@@ -2857,6 +2885,7 @@ impl Workspace {
                                     Box::new(Action::Menu(Menu::NewTab(pos))),
                                 ))
                             })
+                            .on_right_click(|_, _, _| {})
                             .finish(),
                             &add_key,
                         )

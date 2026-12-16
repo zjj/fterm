@@ -707,6 +707,34 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| click(ctx, tree, &alpha));
                     wait_for(|| app.update(|ctx| visible(ctx, tree, "pane_2"))).await;
                     app.update(|ctx| assert!(!visible(ctx, tree, "tab_2") && visible(ctx, tree, "parked_2_tab_1")));
+                    app.update(|ctx| click(ctx, tree, &toggle));
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, "tab_2"))).await;
+                    server.run(&["split-window", "-d", "-t", "%2"]);
+                    let panes = format!("toggle_panes_{}_1_2", server.0);
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, &panes) && visible(ctx, tree, "pane_3"))).await;
+                    for control in ["sidebar_add", toggle.as_str(), panes.as_str()] {
+                        app.update(|ctx| {
+                            right_click(ctx, tree, control, false);
+                            while rx.try_recv().is_ok() {}
+                            capture(ctx, tree);
+                            ctx.invalidate_all_views();
+                        });
+                        wait_for(|| rx.try_recv().is_ok()).await;
+                        app.update(|ctx| assert!(!visible(ctx, tree, "popup"), "{control} opened a menu"));
+                    }
+                    app.update(|ctx| click(ctx, tree, &panes));
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, "pane_item_3"))).await;
+                    app.update(|ctx| right_click(ctx, tree, "pane_item_3", false));
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, "popup"))).await;
+                    app.update(|ctx| {
+                        assert!(visible(ctx, tree, "option_0_Close Pane"));
+                        assert!(!visible(ctx, tree, "rename_workspace"));
+                        assert!(!visible(ctx, tree, "delete_workspace"));
+                        click(ctx, tree, "option_0_Close Pane");
+                    });
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, "close_anyway"))).await;
+                    app.update(|ctx| click(ctx, tree, "close_anyway"));
+                    wait_for(|| app.update(|ctx| !visible(ctx, tree, "pane_3") && visible(ctx, tree, "pane_2"))).await;
                     app.update(|ctx| ctx.windows().close_window(tree, TerminationMode::ForceTerminate));
                     std::fs::write(&catalog, snapshot.to_string()).unwrap();
                 }
