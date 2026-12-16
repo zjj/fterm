@@ -24,6 +24,7 @@ pub(super) struct Input {
     anchor: usize,
     dragging: Rc<Cell<bool>>,
     scroll: Rc<Cell<f32>>,
+    mouse: MouseStateHandle,
 }
 
 impl From<&str> for Input {
@@ -124,6 +125,12 @@ impl Input {
 
     pub fn cancel_drag(&mut self) {
         self.dragging.set(false);
+    }
+
+    pub fn with_text_cursor(&self, field: Box<dyn Element>) -> Box<dyn Element> {
+        Hoverable::new(self.mouse.clone(), move |_| field)
+            .with_cursor(Cursor::IBeam)
+            .finish()
     }
 
     pub fn view(

@@ -1300,6 +1300,7 @@ impl Workspace {
                     .with_border(Border::all(1.).with_border_fill(Fill::Solid(border)))
                     .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
                     .finish();
+                let field = value.with_text_cursor(field);
                 if i == 4 {
                     let field = SavePosition::new(field, "workspace_directory_input")
                         .for_single_frame()
@@ -1855,25 +1856,29 @@ impl Workspace {
     fn controls(&self) -> Box<dyn Element> {
         let colors = self.colors;
         let m = &self.panel.controls;
-        let (searching, title) = if let Some((Target::End, input)) = &self.panel.edit {
-            (
-                true,
-                input.view(self.ui, 12., colors, &self.marked, None, true),
-            )
-        } else {
-            (
-                false,
+        let search = match &self.panel.edit {
+            Some((Target::End, input)) => Some(input),
+            _ => None,
+        };
+        let searching = search.is_some();
+        let title = search.map_or_else(
+            || {
                 Text::new_inline("Workspaces", self.ui, 12.)
                     .with_color(colors.muted)
                     .with_clip(ClipConfig::ellipsis())
-                    .copyable(),
-            )
-        };
+                    .copyable()
+            },
+            |input| input.view(self.ui, 12., colors, &self.marked, None, true),
+        );
         let title = Container::new(title)
             .with_uniform_padding(5.)
             .with_background_color(colors.overlay(if searching { 13 } else { 0 }))
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
             .finish();
+        let title = match search {
+            Some(input) => input.with_text_cursor(title),
+            None => title,
+        };
         let mut row = Flex::row()
             .with_spacing(4.)
             .with_cross_axis_alignment(CrossAxisAlignment::Center)

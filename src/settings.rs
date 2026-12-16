@@ -848,13 +848,14 @@ impl Workspace {
                 .finish(),
         );
         let input_field = |input: &crate::input::Input, font| {
-            Container::new(input.view(font, 14., c, &self.marked, None, true))
+            let field = Container::new(input.view(font, 14., c, &self.marked, None, true))
                 .with_horizontal_padding(12.)
                 .with_vertical_padding(10.)
                 .with_background_color(c.bg)
                 .with_border(Border::all(1.).with_border_fill(Fill::Solid(c.accent)))
                 .with_corner_radius(radius(8.))
-                .finish()
+                .finish();
+            input.with_text_cursor(field)
         };
         let mut col = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)

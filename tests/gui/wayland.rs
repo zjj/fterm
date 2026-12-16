@@ -5,7 +5,8 @@ use warpui::{
     Event, WindowId,
     r#async::Timer,
     keymap::Keystroke,
-    platform::{CapturedFrame, TerminationMode},
+    platform::{CapturedFrame, Cursor, TerminationMode},
+    presenter::CursorUpdate,
     windowing::System,
 };
 
@@ -472,7 +473,27 @@ pub fn run() -> anyhow::Result<()> {
                 app.update(|ctx| click(ctx, local, "new_workspace"));
                 wait_for(|| app.update(|ctx| visible(ctx, local, "named_tab_create"))).await;
                 app.update(|ctx| {
-                    let location = ctx.element_position_by_id_at_last_frame(local, "workspace_directory_input").unwrap().center();
+                    let bounds = |name| ctx.element_position_by_id_at_last_frame(local, name).unwrap();
+                    let padding = bounds("popup").origin() + vec2f(10., 10.);
+                    let directory = bounds("workspace_directory_input");
+                    let location = directory.center();
+                    let cursor_for = |position| {
+                        ctx.presenter(local).unwrap().borrow_mut().dispatch_event(
+                            Event::MouseMoved { position, cmd: false, shift: false, is_synthetic: false },
+                            ctx,
+                        ).cursor_update
+                    };
+                    for (area, position) in [
+                        ("center", location),
+                        ("text", vec2f(directory.origin().x() + 15., location.y())),
+                        ("padding", directory.origin() + vec2f(4., 4.)),
+                    ] {
+                        assert!(!matches!(cursor_for(padding), Some(CursorUpdate::Set { cursor: Cursor::IBeam, .. })));
+                        let update = cursor_for(position);
+                        assert!(matches!(update, Some(CursorUpdate::Set { cursor: Cursor::IBeam, .. })),
+                            "expected I-beam over the {area} of the inactive directory field");
+                    }
+                    assert!(matches!(cursor_for(padding), Some(CursorUpdate::Reset)));
                     let presenter = ctx.presenter(local).unwrap();
                     ctx.simulate_window_event(
                         Event::TypedCharacters { chars: "Local work".into() }, local, presenter,
