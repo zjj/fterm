@@ -227,6 +227,7 @@ make test-gui   # GUI 测试
 make release    # 发布构建
 make bundle     # 发布构建并打包
 make dmg        # macOS：生成 target/fterm-<版本>-macos-<架构>.dmg
+make signed-dmg # macOS：用唯一的 Developer ID Application 身份或指定的 SIGN_IDENTITY 签名
 make tar.gz     # Linux：生成 target/fterm-<版本>-linux-<架构>.tar.gz
 ```
 

@@ -3,9 +3,33 @@ set -eu
 cd "$(dirname "$0")"
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 case "$(uname -s):${1-}:$#" in
-    Darwin::0|Darwin:--dmg:1|Linux:--tar.gz:1) ;;
-    *) fail "Usage: sh $0 [--dmg (macOS) | --tar.gz (Linux)]; no argument builds a macOS .app." ;;
+    Darwin::0|Darwin:--dmg:1|Darwin:--signed-dmg:1|Linux:--tar.gz:1) ;;
+    *) fail "Usage: sh $0 [--dmg | --signed-dmg (macOS) | --tar.gz (Linux)]; no argument builds a macOS .app." ;;
 esac
+identity=${SIGN_IDENTITY:--}
+if [ "${1-}" = --signed-dmg ]; then
+    case "${SIGN_IDENTITY-}" in
+        -) fail "make signed-dmg does not support ad hoc signing (SIGN_IDENTITY=-)." ;;
+        '') identities=$(security find-identity -v -p codesigning) ||
+                fail "Could not list macOS code signing identities."
+            if identity=$(printf '%s\n' "$identities" | awk '
+                /^[[:space:]]*[0-9]+\)[[:space:]]+[[:xdigit:]]+[[:space:]]+"Developer ID Application: / &&
+                    length($2) == 40 && !seen[$2]++ { count++; hash = $2 }
+                END {
+                    if (count == 0) exit 2
+                    if (count > 1) exit 3
+                    print hash
+                }'); then
+                :
+            else
+                case "$?" in
+                    2) fail "No valid Developer ID Application signing identity found. Install one with its private key or set SIGN_IDENTITY." ;;
+                    3) fail "Multiple Developer ID Application signing identities found. Use security find-identity -v -p codesigning and set SIGN_IDENTITY to the desired identity." ;;
+                    *) fail "Could not select a macOS code signing identity." ;;
+                esac
+            fi ;;
+    esac
+fi
 binary="${CARGO_TARGET_DIR:-target}/release/fterm"
 [ -x "$binary" ] || fail "Release binary not found at $binary. Run make release first."
 version=$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' Cargo.toml)
@@ -40,7 +64,7 @@ case "${1-}" in
         exit ;;
     "") stage=$(mktemp -d "${TMPDIR:-/tmp}/fterm.XXXXXXXX")
         app="$stage/fterm.app" ;;
-    --dmg) stage=$(mktemp -d "$PWD/target/fterm-dmg.XXXXXXXX")
+    --dmg|--signed-dmg) stage=$(mktemp -d "$PWD/target/fterm-dmg.XXXXXXXX")
         trap 'rm -r "$stage"' EXIT
         app="$stage/payload/fterm.app" ;;
 esac
@@ -71,7 +95,6 @@ plutil -insert CFBundlePackageType -string APPL "$plist"
 plutil -insert CFBundleShortVersionString -string "$version" "$plist"
 plutil -insert CFBundleVersion -string "$build" "$plist"
 plutil -insert NSHighResolutionCapable -bool YES "$plist"
-identity=${SIGN_IDENTITY:--}
 if [ "$identity" = - ]; then
     codesign --force --sign - "$app"
 else
@@ -79,7 +102,7 @@ else
 fi
 codesign --verify --strict "$app"
 "$contents/MacOS/fterm" --version
-if [ "${1-}" = --dmg ]; then
+if [ "${1-}" = --dmg ] || [ "${1-}" = --signed-dmg ]; then
     ln -s /Applications "$stage/payload/Applications"
     image="$stage/fterm.dmg"
     hdiutil create -volname fterm -srcfolder "$stage/payload" -format UDZO -fs HFS+ "$image"
