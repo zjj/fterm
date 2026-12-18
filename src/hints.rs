@@ -282,6 +282,23 @@ mod tests {
     }
 
     #[test]
+    fn flattened_windows_keep_distinct_hints_when_tab_ids_overlap() {
+        let workspace = WorkspaceId::LEGACY_TMUX;
+        let plain = Source::local(workspace);
+        let managed = Source {
+            workspace,
+            connection: 1,
+        };
+        let tab = crate::Target::Tab(7);
+        let targets = [Target::Row(plain, tab), Target::Row(managed, tab)];
+        let mut mode = Mode::new(&targets).unwrap();
+        assert_eq!(mode.key(&key("b"), &targets[..1]), None);
+        assert_eq!(mode.key(&key("b"), &targets), Some(targets[1]));
+        let mut mode = Mode::new(&targets).unwrap();
+        assert_eq!(mode.key(&key("a"), &targets), Some(targets[0]));
+    }
+
+    #[test]
     fn hint_shortcut_does_not_reserve_terminal_control_j() {
         let mut key = Keystroke {
             ctrl: true,

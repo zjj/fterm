@@ -152,7 +152,11 @@ pub fn run() -> anyhow::Result<()> {
             });
             wait().await;
             let mut frame=rx.try_recv().expect("WarpUI Metal frame");
-            app.update(|ctx|assert!(ctx.element_position_by_id_at_last_frame(id,"unread_0_Tab(1)").is_none()));
+            app.update(|ctx| {
+                let foreground = ctx.windows().app_is_active() && ctx.windows().active_window() == Some(id);
+                assert_eq!(ctx.element_position_by_id_at_last_frame(id,"unread_0_Tab(1)").is_none(), foreground,
+                    "selecting a tab only clears unread state in the foreground");
+            });
             frame.ensure_rgba();
             assert!(frame.width>=1000 && frame.height>=600);
             let stride = frame.width as usize * 4;
@@ -268,6 +272,10 @@ pub fn run() -> anyhow::Result<()> {
             let automatic: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
             assert_eq!(automatic["line_spacing"]["adjustment"],0);
             app.update(|ctx|choose(ctx,id,"reset_settings"));
+            wait().await;
+            app.update(|ctx|choose(ctx,id,"nav_shell"));
+            wait().await;
+            app.update(|ctx|choose(ctx,id,"session_persistence_disabled"));
             wait().await;
             app.update(|ctx|choose(ctx,id,"settings_done"));
             wait().await;
@@ -933,6 +941,9 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             let reset: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
             assert_eq!(reset["theme"],"classic");
+            assert_eq!(reset["session_persistence"],"auto");
+            app.update(|ctx|choose(ctx,size_window,"session_persistence_disabled"));
+            wait().await;
             assert!(reset["shell"].is_null());
             let normal=app.update(|ctx|ctx.window_ids().find(|w|*w!=id && *w!=size_window).unwrap());
             app.update(|ctx|{
@@ -1314,6 +1325,8 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| {
                         let tab = ctx.element_position_by_id_at_last_frame(window, "tab_1").unwrap();
                         let count = ctx.element_position_by_id_at_last_frame(window, "tab_1_panes_2").unwrap();
+                        assert!(ctx.element_position_by_id_at_last_frame(window, format!("toggle_panes_{first_socket}_1_1")).is_none());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "pane_item_2").is_none());
                         assert_eq!(tab.height(), single_tab_height, "compact rows should stay one line after a split");
                         assert!(count.origin_x() > tab.origin_x() + 30.);
                         assert!(count.origin_x() + count.width() <= tab.origin_x() + tab.width());
@@ -1411,6 +1424,8 @@ pub fn run() -> anyhow::Result<()> {
                         .count();
                     assert!(green > 10, "switching back lost the rendered tmux text");
                     app.update(|ctx| choose(ctx, window, &first_add));
+                    wait().await;
+                    app.update(|ctx| choose(ctx, window, "advanced_terminal"));
                     wait().await;
                     app.update(|ctx| choose(ctx, window, "new_tmux"));
                     wait().await;
@@ -1608,7 +1623,7 @@ pub fn run() -> anyhow::Result<()> {
                 assert_eq!(saved["windows"].as_array().unwrap().len(), 0);
                 println!("Flat workspaces: creation, isolated terminals, switching and persistence passed");
                 if std::env::var_os("FTERM_TEST_TMUX_DIR").is_some() {
-                    for item in [second_add.as_str(), "new_tmux"] {
+                    for item in [second_add.as_str(), "advanced_terminal", "new_tmux"] {
                         app.update(|ctx| choose(ctx, window, item));
                         wait().await;
                     }
@@ -1636,6 +1651,51 @@ pub fn run() -> anyhow::Result<()> {
                     wait().await;
                     app.update(|ctx| assert!(ctx.element_position_by_id_at_last_frame(window, "pane_2").is_some()));
                     println!("The second workspace has its own tmux socket and background exit is isolated");
+                    for item in ["preferences", "nav_shell", "bash", "session_persistence_auto", "settings_done", second_add.as_str(), "new_tab_with_name"] {
+                        app.update(|ctx| choose(ctx, window, item));
+                        wait().await;
+                    }
+                    app.update(|ctx| {
+                        for event in [Event::TypedCharacters { chars: "Managed".into() }, key("enter")] {
+                            ctx.simulate_window_event(event, window, ctx.presenter(window).unwrap());
+                        }
+                    });
+                    wait().await;
+                    let windows = |format: &str| {
+                        let output = std::process::Command::new("tmux")
+                            .args(["-L", &socket, "list-windows", "-F", format]).output().unwrap();
+                        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                        String::from_utf8(output.stdout).unwrap()
+                    };
+                    assert_eq!(windows("#{window_name} #{pane_current_command}").trim(), "Managed bash");
+                    app.update(|ctx| {
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "tab_0").is_some());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, format!("{socket}_session_0")).is_none());
+                        choose(ctx, window, &second_add);
+                    });
+                    wait().await;
+                    app.update(|ctx| choose(ctx, window, "new_terminal"));
+                    wait().await;
+                    let identity = "#{window_id} #{pane_pid} #{pane_current_command}";
+                    let tabs = windows(identity);
+                    assert_eq!(tabs.lines().count(), 2);
+                    assert!(tabs.lines().all(|line| line.ends_with(" bash")));
+                    app.update(|ctx| {
+                        fterm::save_workspace(ctx).unwrap();
+                        ctx.windows().close_window(window, TerminationMode::ForceTerminate);
+                    });
+                    wait().await;
+                    app.update(|ctx| fterm::reopen(ctx, false));
+                    wait().await;
+                    assert_eq!(windows(identity), tabs);
+                    app.update(|ctx| {
+                        let restored = ctx.window_ids().next().unwrap();
+                        assert!(ctx.element_position_by_id_at_last_frame(restored, "tab_1").is_some());
+                    });
+                    assert!(std::process::Command::new("tmux")
+                        .args(["-L", &socket, "kill-server"]).status().unwrap().success());
+                    wait().await;
+                    println!("Automatic persistence: named first tab, flat sidebar, Bash and restore passed");
                 }
                 let index = menu.indexOfItemWithTitle(&NSString::from_str("About fterm"));
                 assert!(index >= 0, "missing About fterm menu item");

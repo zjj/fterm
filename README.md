@@ -41,7 +41,9 @@ Choose **Delete Workspace** to remove an unused workspace. A disconnected SSH wo
 
 Right-click a workspace, terminal, or tmux session to move it up or down among its peers. A tmux session carries its own order while it exists, without changing its name; ordinary terminal order lasts for the current window.
 
-Click `+` next to a folder to create a terminal or tmux session. Terminals (window with a `>_` prompt) and tmux sessions (split rectangle icon) share one list. Use `›` / `⌄` to expand or collapse workspaces, session windows, and split panes independently. Multiple connected sessions can stay expanded as you switch terminals. Click any window to switch directly. Right-click a tab to create a group.
+Choose **New Terminal** or **New Terminal with Name…** from a workspace’s `+` menu. **Settings → Shell → Session Persistence** defaults to **Automatic**: fterm uses tmux on the target host when available, or a regular shell on that same host if tmux is missing. Choose **Disabled** for regular shells by default. Changing this setting does not affect running or saved sessions. New tabs and splits in an existing terminal keep its type.
+
+Persistent tabs appear directly under the workspace. Select **Connect Persistent Terminals** to reconnect without adding a tab. Use **Advanced → New Plain Terminal** for a one-off regular shell or **Advanced → New tmux Session…** for a separate named session. Right-click a tab to create a group.
 
 Switching keeps background terminals running. Each workspace has its own tmux socket, so session names can repeat even on the same host.
 
@@ -53,7 +55,7 @@ Within a window, terminals, splits and tmux share the workspace connection. Remo
 
 ## tmux mode (experimental)
 
-Install tmux (3.8 recommended), then click an existing session in its workspace to attach. Use the workspace `+` to create a session or a connected session’s `+` to create a tmux window. Restoring a pane does not require `capture-pane -L`.
+With tmux (3.8 recommended), quitting fterm or closing an app window leaves tasks running. Explicitly closing a tab or pane ends its processes. This is not a backup: recovery requires the original session and server to remain alive. Connected named sessions have their own `+` to create a tmux window.
 
 On attach or reconnect, each pane restores up to 10,000 recent lines of scrollback retained by tmux, locally or over SSH. Scroll up, search, or copy as usual. Alternate-screen programs and failed history captures restore only the visible screen.
 

@@ -21,6 +21,10 @@ pub(super) const DEFAULT_SESSION: &str = "fterm";
 pub(super) enum Target {
     Open(String),
     Create(String),
+    Managed {
+        session: String,
+        tab: Option<String>,
+    },
     Attach(u64),
     Restore(String),
 }
@@ -61,11 +65,16 @@ pub(super) fn window_name_arg(name: &str) -> String {
     arg
 }
 
-pub(super) fn new_window(after: Option<u64>, name: Option<&str>) -> String {
+pub(super) fn new_window(after: Option<(u64, u64)>, name: Option<&str>) -> String {
     let mut command = match after {
-        Some(id) => format!("new-window -a -t @{id} -c '#{{pane_current_path}}'"),
-        None => "new-window".to_owned(),
+        // new-window accepts only a window target. Expand the directory of the
+        // locally focused pane, not the one last selected by another client.
+        Some((id, pane)) => format!(
+            "new-window -a -t @{id} -c '#{{P:#{{?#{{==:#{{pane_id}},%{pane}}},#{{pane_current_path}},}}}}'"
+        ),
+        None => "new-window -c '#{pane_current_path}'".to_owned(),
     };
+    command.push_str(" -P -F '#{window_id} #{pane_id}'");
     if let Some(name) = name {
         command.push_str(" -n ");
         command.push_str(&window_name_arg(name));
@@ -83,6 +92,39 @@ fn session_record(record: &str) -> Result<(u64, String)> {
 use crate::ssh::Transport;
 
 const SESSION_ORDER: &str = "@fterm-order";
+const MANAGED_SOCKET: &str = "FTERM_MANAGED_SOCKET";
+
+#[derive(Debug)]
+pub(super) struct MissingTmux;
+
+impl std::fmt::Display for MissingTmux {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("tmux was not found. Install tmux and reopen the workspace.")
+    }
+}
+
+impl std::error::Error for MissingTmux {}
+
+#[derive(Default)]
+pub(super) struct Sessions {
+    pub entries: Vec<(u64, String)>,
+    pub managed: Option<u64>,
+}
+
+impl Sessions {
+    pub fn new_target(&self, tab: Option<String>) -> Target {
+        if let Some(id) = self.managed {
+            return Target::Attach(id);
+        }
+        let mut session = "fterm-main".to_owned();
+        let mut suffix = 1;
+        while self.entries.iter().any(|(_, name)| *name == session) {
+            suffix += 1;
+            session = format!("fterm-main-{suffix}");
+        }
+        Target::Managed { session, tab }
+    }
+}
 
 fn execute<T>(
     socket: &str,
@@ -106,6 +148,10 @@ pub(super) fn list_sessions(
     socket: &str,
     remote: Option<&Transport>,
 ) -> Result<Vec<(u64, String)>> {
+    Ok(discover(socket, remote)?.entries)
+}
+
+pub(super) fn discover(socket: &str, remote: Option<&Transport>) -> Result<Sessions> {
     let output = execute(
         socket,
         remote,
@@ -113,7 +159,9 @@ pub(super) fn list_sessions(
             cmd.args([
                 "list-sessions",
                 "-F",
-                &format!("#{{{SESSION_ORDER}}}|#{{session_id}} #{{session_name}}"),
+                &format!(
+                    "#{{{SESSION_ORDER}}}|#{{{MANAGED_SOCKET}}}|#{{session_id}} #{{session_name}}"
+                ),
             ]);
         },
         |mut cmd| cmd.env("LC_ALL", "C").output(),
@@ -124,11 +172,18 @@ pub(super) fn list_sessions(
             || (reason.starts_with("error connecting to ")
                 && reason.contains("No such file or directory"))
         {
-            return Ok(Vec::new());
+            return Ok(Sessions::default());
+        }
+        if output.status.code() == Some(127)
+            && let Some(remote) = remote
+            && remote.tmux_missing()?
+        {
+            return Err(MissingTmux.into());
         }
         bail!("Cannot list tmux sessions: {}", reason.trim());
     }
     let mut sessions = Vec::new();
+    let mut managed = None;
     for line in std::str::from_utf8(&output.stdout)?.lines() {
         let (order, record) = line
             .split_once('|')
@@ -142,10 +197,23 @@ pub(super) fn list_sessions(
                     .context("Invalid tmux session order")?,
             )
         };
-        sessions.push((order, session_record(record)?));
+        let (marker, record) = record
+            .split_once('|')
+            .context("Missing tmux session marker")?;
+        let session = session_record(record)?;
+        if marker == socket {
+            ensure!(
+                managed.replace(session.0).is_none(),
+                "Multiple default tmux sessions"
+            );
+        }
+        sessions.push((order, session));
     }
     sessions.sort_by_key(|(order, _)| (order.is_none(), *order));
-    Ok(sessions.into_iter().map(|(_, session)| session).collect())
+    Ok(Sessions {
+        entries: sessions.into_iter().map(|(_, session)| session).collect(),
+        managed,
+    })
 }
 
 pub(super) fn move_session(
@@ -154,7 +222,9 @@ pub(super) fn move_session(
     session: u64,
     neighbor: u64,
 ) -> Result<()> {
-    let mut sessions = list_sessions(socket, remote)?;
+    let discovery = discover(socket, remote)?;
+    let mut sessions = discovery.entries;
+    sessions.retain(|(id, _)| Some(*id) != discovery.managed);
     let position = |id| {
         sessions
             .iter()
@@ -196,7 +266,7 @@ pub(super) fn move_session(
 const PANES: &str = concat!(
     "list-panes -s -F \"#{window_id} #{window_active} #{pane_id} #{pane_active} ",
     "#{window_visible_layout} #{pane_width} #{pane_height} #{pane_pid} ",
-    "#{automatic-rename}|#{window_name}\"",
+    "#{?FTERM_MANAGED_SOCKET,#{session_attached},1} #{automatic-rename}|#{window_name}\"",
 );
 const SCREEN: &str = concat!(
     "#{cursor_x}|#{cursor_y}|#{alternate_on}|#{cursor_flag}|#{bracket_paste_flag}|",
@@ -363,6 +433,27 @@ impl Commands {
         self.request(command, Request::Command)
     }
 
+    pub fn create(&self, command: String) -> Result<()> {
+        self.request(command, Request::Created)
+    }
+
+    pub fn select(&self, window: u64, pane: Option<u64>) -> Result<()> {
+        let command = match pane {
+            Some(id) => format!("select-pane -t %{id}"),
+            None => format!("select-window -t @{window}"),
+        };
+        self.request(command, Request::Select(window, pane))
+    }
+
+    pub fn navigate(&self, window: u64, pane: u64, direction: &str) -> Result<()> {
+        self.request(
+            format!(
+                "select-pane -t %{pane} {direction} ; display-message -p -t @{window} '#{{window_id}} #{{pane_id}}'"
+            ),
+            Request::Navigate,
+        )
+    }
+
     pub fn resize_viewport(&self, window: u64, columns: usize, rows: usize) -> Result<()> {
         self.request(
             format!("refresh-client -C @{window}:{columns}x{rows}"),
@@ -405,6 +496,7 @@ impl Commands {
 pub(super) struct Client(Commands);
 
 impl Client {
+    #[cfg(test)]
     pub fn start(
         socket: &str,
         target: Target,
@@ -423,7 +515,7 @@ impl Client {
         Self::connect_to(socket, target, shell, None, None)
     }
 
-    fn connect_to(
+    pub fn connect_to(
         socket: &str,
         target: Target,
         shell: Option<&str>,
@@ -546,7 +638,7 @@ fn with_binary<T>(mut run: impl FnMut(&str) -> std::io::Result<T>) -> Result<T> 
             Err(err) => return Err(err).with_context(|| format!("Cannot run {binary}")),
         }
     }
-    bail!("tmux was not found. Install tmux and reopen the workspace.")
+    Err(MissingTmux.into())
 }
 
 fn session_directory(directory: Option<&str>) -> String {
@@ -574,7 +666,10 @@ fn spawn(
     {
         target = Target::Attach(id);
     }
-    let mut directory = if let Target::Open(name) | Target::Create(name) = &mut target {
+    let mut directory = if let Target::Open(name)
+    | Target::Create(name)
+    | Target::Managed { session: name, .. } = &mut target
+    {
         validate_name(name)?;
         // new-session expands tmux formats even in argv.
         *name = name.replace('#', "##");
@@ -583,7 +678,10 @@ fn spawn(
         None
     };
     let name = match &mut target {
-        Target::Open(name) | Target::Create(name) | Target::Restore(name) => Some(name),
+        Target::Open(name)
+        | Target::Create(name)
+        | Target::Restore(name)
+        | Target::Managed { session: name, .. } => Some(name),
         Target::Attach(_) => None,
     };
     // tmux parses trailing command separators even in argv.
@@ -600,6 +698,17 @@ fn spawn(
             match &target {
                 Target::Open(name) => command.args(["new-session", "-A", "-s", name]),
                 Target::Create(name) => command.args(["new-session", "-s", name]),
+                Target::Managed { session, tab } => {
+                    command.args(["new-session", "-s", session]);
+                    if let Some(tab) = tab {
+                        let mut tab = tab.replace('#', "##");
+                        if tab.ends_with(';') {
+                            tab.insert(tab.len() - 1, '\\');
+                        }
+                        command.arg("-n").arg(tab);
+                    }
+                    command.arg("-e").arg(format!("{MANAGED_SOCKET}={socket}"))
+                }
                 Target::Attach(id) => command.args(["attach-session", "-t", &format!("${id}")]),
                 Target::Restore(name) => {
                     command.args(["attach-session", "-t", &format!("={name}")])
@@ -608,7 +717,9 @@ fn spawn(
             if let Some(path) = &directory {
                 command.args(["-c", path]);
             }
-            if let Some(shell) = shell {
+            if directory.is_some()
+                && let Some(shell) = shell
+            {
                 command.arg(shell);
             }
         },
@@ -625,6 +736,9 @@ fn spawn(
 #[derive(Debug)]
 enum Request {
     Attach,
+    Select(u64, Option<u64>),
+    Navigate,
+    Created,
     Resize(usize, usize),
     List,
     Screen(u64),
@@ -676,6 +790,7 @@ fn drive(
     let mut attached = false;
     let mut client_size_only = false;
     let mut session = None;
+    let mut selection = Selection::default();
     let mut dirty = false;
     for message in rx {
         match message {
@@ -780,7 +895,8 @@ fn drive(
                                 dirty = true;
                             }
                             Request::List => {
-                                let windows = windows(&data)?;
+                                let (shared, mut windows) = windows(&data)?;
+                                selection.apply(shared, &mut windows);
                                 known = windows
                                     .iter()
                                     .flat_map(|w| w.panes.iter().map(|p| p.id))
@@ -804,6 +920,22 @@ fn drive(
                                     }
                                 }
                                 publish(updates, Update::Windows(windows));
+                            }
+                            Request::Select(window, pane) => {
+                                selection.select(window, pane);
+                                dirty = true;
+                            }
+                            Request::Navigate => pending.push_front(Request::Created),
+                            Request::Created => {
+                                let [line] = data.as_slice() else {
+                                    bail!("Missing tmux selection");
+                                };
+                                let (window, pane) = std::str::from_utf8(line)?
+                                    .split_once(' ')
+                                    .context("Invalid tmux selection")?;
+                                selection
+                                    .select(prefixed(window, '@')?, Some(prefixed(pane, '%')?));
+                                dirty = true;
                             }
                             Request::Screen(id) => {
                                 // Earlier output is already represented by this atomic command group.
@@ -1097,7 +1229,7 @@ mod tests {
         let (client, updates) = Client::start(&socket.0, Target::Restore("dev".into()), None, None);
         client
             .commands()
-            .send(new_window(None, Some("early window")))
+            .create(new_window(None, Some("early window")))
             .unwrap();
         let windows = layout_when(&updates, |windows| windows.len() == 2);
         assert_eq!(
@@ -1128,7 +1260,7 @@ mod tests {
             "%begin 1",
             "%end 1",
             "%begin 2",
-            "@0 1 %0 1 fc5d,80x8,0,0,0 80 8 2632 1|sh",
+            "@0 1 %0 1 fc5d,80x8,0,0,0 80 8 2632 1 1|sh",
             "%end 2",
             r"%output %0 \033]0;pi@host:~\007[pi@host ~]$ ",
             "%begin 3",
@@ -1416,6 +1548,52 @@ mod tests {
     }
 
     #[test]
+    fn only_missing_executables_allow_automatic_fallback() {
+        let missing = with_binary::<()>(|_| Err(ErrorKind::NotFound.into())).unwrap_err();
+        assert!(missing.is::<MissingTmux>());
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::InvalidData] {
+            let failure = with_binary::<()>(|_| Err(kind.into())).unwrap_err();
+            assert!(!failure.is::<MissingTmux>());
+            assert_eq!(
+                failure.downcast_ref::<std::io::Error>().unwrap().kind(),
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn managed_session_ignores_name_collisions_and_reconnects_without_extra_windows() {
+        if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
+            return;
+        }
+        let socket = Socket::new();
+        assert!(discover(&socket.0, None).unwrap().entries.is_empty());
+        socket.run(&["new-session", "-d", "-s", "fterm-main"]);
+        let sessions = discover(&socket.0, None).unwrap();
+        assert_eq!(sessions.managed, None);
+        let target = sessions.new_target(Some("API".into()));
+        let (client, updates) = Client::connect(&socket.0, target, Some("exec /bin/sh -l"));
+        let windows = layout_when(&updates, |windows| windows.len() == 1);
+        let id = discover(&socket.0, None).unwrap().managed.unwrap();
+        let session = format!("${id}");
+        assert_eq!(
+            socket
+                .run(&["list-windows", "-t", &session, "-F", "#{window_name}"])
+                .trim(),
+            "API"
+        );
+        socket.run(&["rename-session", "-t", &session, "renamed"]);
+        drop(client);
+        let sessions = discover(&socket.0, None).unwrap();
+        assert_eq!(sessions.entries.len(), 2);
+        assert!(matches!(sessions.new_target(None), Target::Attach(found) if found == id));
+        let (_client, updates) =
+            Client::start(&socket.0, Target::Restore("renamed".into()), None, None);
+        let restored = layout_when(&updates, |windows| windows.len() == 1);
+        assert_eq!(restored[0].panes[0].id, windows[0].panes[0].id);
+    }
+
+    #[test]
     fn only_the_leading_tilde_expands_in_the_tmux_server_environment() {
         assert_eq!(session_directory(None), "#{HOME}");
         assert_eq!(session_directory(Some("~")), "#{HOME}");
@@ -1526,6 +1704,95 @@ mod tests {
         let remaining = layout_when(&a, |windows| windows[0].panes.len() == 2);
         assert_eq!(remaining[0].id, original[0].id);
         assert_eq!(remaining[0].panes[0].pid, original[0].panes[0].pid);
+    }
+
+    #[test]
+    fn managed_clients_keep_local_focus_across_shared_layout_changes() {
+        if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
+            eprintln!("Skipping real control-mode test: tmux not installed");
+            return;
+        }
+        let socket = Socket::new();
+        let cwd = std::env::current_dir().unwrap();
+        socket.run(&[
+            "new-session",
+            "-d",
+            "-s",
+            "dev",
+            "-e",
+            &format!("{MANAGED_SOCKET}={}", socket.0),
+            "-c",
+            cwd.to_str().unwrap(),
+            "sleep 120",
+        ]);
+        let attach = || Client::start(&socket.0, Target::Restore("dev".into()), None, None);
+        let (first, a) = attach();
+        layout_when(&a, |w| w.len() == 1);
+        let (second, b) = attach();
+        layout_when(&b, |w| w.len() == 1);
+        second
+            .commands()
+            .create("split-window -h -t %0 -c / -P -F '#{window_id} #{pane_id}' 'cat'".into())
+            .unwrap();
+        let split = layout_when(&a, |w| w[0].panes.len() == 2);
+        assert_eq!(split[0].focused, 0);
+        layout_when(&b, |w| w[0].focused == 1);
+
+        first
+            .commands()
+            .create(format!("{} 'cat'", new_window(Some((0, 0)), Some("local"))))
+            .unwrap();
+        let added = layout_when(&a, |w| w.len() == 2 && w[1].active);
+        assert_eq!(added[0].focused, 0);
+        let other = layout_when(&b, |w| w.len() == 2);
+        assert!(other[0].active);
+        assert_eq!(other[0].focused, 1);
+        assert_eq!(
+            socket
+                .run(&["display-message", "-p", "-t", "%2", "#{pane_current_path}"])
+                .trim(),
+            cwd.to_str().unwrap(),
+        );
+        first
+            .commands()
+            .input(added[1].focused, b"first\r")
+            .unwrap();
+        second
+            .commands()
+            .input(other[0].focused, b"second\r")
+            .unwrap();
+        for (pane, expected, unexpected) in [("%1", "second", "first"), ("%2", "first", "second")] {
+            let text = eventually(|| {
+                let text = socket.run(&["capture-pane", "-p", "-t", pane]);
+                text.contains(expected).then_some(text)
+            });
+            assert!(!text.contains(unexpected));
+        }
+
+        second.commands().navigate(0, 1, "-L").unwrap();
+        let navigated = layout_when(&b, |w| w[0].focused == 0);
+        assert!(navigated[0].active);
+        second.commands().select(0, Some(1)).unwrap();
+        layout_when(&b, |w| w[0].focused == 1);
+        first.commands().select(0, None).unwrap();
+        let selected = layout_when(&a, |w| w[0].active);
+        assert_eq!(selected[0].focused, 0);
+        socket.run(&["kill-window", "-t", "@1"]);
+        assert!(layout_when(&a, |w| w.len() == 1)[0].active);
+        assert!(layout_when(&b, |w| w.len() == 1)[0].active);
+        drop(second);
+        eventually(|| {
+            (socket
+                .run(&["display-message", "-p", "#{session_attached}"])
+                .trim()
+                == "1")
+                .then_some(())
+        });
+        socket.run(&["select-pane", "-t", "%0"]);
+        socket.run(&["rename-window", "-t", "@0", "solo"]);
+        layout_when(&a, |w| w[0].title.text == "solo" && w[0].focused == 0);
+        socket.run(&["select-pane", "-t", "%1"]);
+        layout_when(&a, |w| w[0].focused == 1);
     }
 
     #[test]
@@ -1669,8 +1936,63 @@ fn pane_size(width: &str, height: &str) -> Result<(usize, usize)> {
     Ok((width, height))
 }
 
-fn windows(lines: &[Vec<u8>]) -> Result<Vec<Window>> {
+#[derive(Default)]
+struct Focus {
+    local: Option<u64>,
+    server: Option<u64>,
+}
+
+impl Focus {
+    fn reconcile(&mut self, server: u64, shared: bool, valid: impl Fn(u64) -> bool) -> u64 {
+        // After another client detaches, don't jump back on an unrelated
+        // rename or resize. Follow subsequent single-client focus changes.
+        if !self.local.is_some_and(valid) || (!shared && self.server != Some(server)) {
+            self.local = Some(server);
+        }
+        self.server = Some(server);
+        self.local.unwrap()
+    }
+}
+
+#[derive(Default)]
+struct Selection {
+    window: Focus,
+    panes: HashMap<u64, Focus>,
+}
+
+impl Selection {
+    fn select(&mut self, window: u64, pane: Option<u64>) {
+        self.window.local = Some(window);
+        if let Some(pane) = pane {
+            self.panes.entry(window).or_default().local = Some(pane);
+        }
+    }
+
+    fn apply(&mut self, shared: bool, windows: &mut [Window]) {
+        let Some(active) = windows
+            .iter()
+            .find(|w| w.active)
+            .or_else(|| windows.first())
+        else {
+            return;
+        };
+        let exists = |id| windows.iter().any(|window| window.id == id);
+        let active = self.window.reconcile(active.id, shared, exists);
+        self.panes.retain(|id, _| exists(*id));
+        for window in windows {
+            window.active = window.id == active;
+            window.focused =
+                self.panes
+                    .entry(window.id)
+                    .or_default()
+                    .reconcile(window.focused, shared, |id| window.layout.contains(id));
+        }
+    }
+}
+
+fn windows(lines: &[Vec<u8>]) -> Result<(bool, Vec<Window>)> {
     let mut windows = Vec::<Window>::new();
+    let mut shared = false;
     let mut indices = HashMap::new();
     for line in lines {
         let line = std::str::from_utf8(line)?;
@@ -1685,12 +2007,14 @@ fn windows(lines: &[Vec<u8>]) -> Result<Vec<Window>> {
             width,
             height,
             pid,
+            attached,
             automatic,
         ] = fields.as_slice()
         else {
             bail!("Incomplete tmux pane record");
         };
         let window_id = prefixed(window, '@')?;
+        shared |= attached.parse::<usize>()? > 1;
         let id = prefixed(id, '%')?;
         let i = if let Some(&i) = indices.get(&window_id) {
             i
@@ -1735,7 +2059,7 @@ fn windows(lines: &[Vec<u8>]) -> Result<Vec<Window>> {
             window.id,
         );
     }
-    Ok(windows)
+    Ok((shared, windows))
 }
 
 #[derive(Clone, Debug)]
@@ -1752,6 +2076,13 @@ pub(super) enum Node {
 }
 
 impl Layout {
+    fn contains(&self, id: u64) -> bool {
+        match &self.kind {
+            Node::Pane(pane) => *pane == id,
+            Node::Split { children, .. } => children.iter().any(|child| child.contains(id)),
+        }
+    }
+
     fn parse(text: &str) -> Result<Self> {
         let (checksum, input) = text
             .split_once(',')

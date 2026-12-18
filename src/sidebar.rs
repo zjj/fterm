@@ -17,7 +17,9 @@ use crate::{
 };
 use pathfinder_geometry::vector::{Vector2F, vec2f};
 use std::any::Any;
-use warpui::{TypedActionView, color::ColorU, elements::*, text_layout::ClipConfig};
+use warpui::{
+    SingletonEntity, TypedActionView, color::ColorU, elements::*, text_layout::ClipConfig,
+};
 
 use crate::settings::{Colors, Preferences, SidebarSize};
 use crate::ssh;
@@ -74,6 +76,7 @@ pub(super) enum Menu {
     Error,
     Workspace(WorkspaceId, Vector2F),
     WorkspaceAdd(WorkspaceId, Vector2F),
+    Advanced(WorkspaceId, Vector2F),
     Session(WorkspaceId, u64, Vector2F),
     NewWorkspace,
     EditWorkspace(WorkspaceId),
@@ -199,6 +202,20 @@ pub(super) struct SessionView<'a> {
     groups: &'a [Group],
 }
 
+struct SidebarSession<'a> {
+    id: u64,
+    label: Option<&'a str>,
+    mouse: &'a MouseStateHandle,
+    view: Option<SessionView<'a>>,
+}
+
+impl SidebarSession<'_> {
+    fn matches_label(&self, query: &str) -> bool {
+        self.label
+            .is_some_and(|name| name.to_lowercase().contains(query))
+    }
+}
+
 struct Folder {
     workspace: WorkspaceConfig,
     connection: Option<ssh::Connection>,
@@ -209,6 +226,10 @@ struct Folder {
     label: MouseStateHandle,
     add: MouseStateHandle,
     sessions: Vec<(u64, String, MouseStateHandle)>,
+    managed: Option<u64>,
+    checked: bool,
+    pending_tabs: Vec<Option<String>>,
+    querying: bool,
     request: u64,
     error: Option<String>,
 }
@@ -219,6 +240,10 @@ impl Folder {
         self.connection = None;
         self.request += 1;
         self.sessions.clear();
+        self.managed = None;
+        self.checked = false;
+        self.pending_tabs.clear();
+        self.querying = false;
         self.collapsed = true;
         self.error = None;
     }
@@ -238,6 +263,10 @@ impl Folder {
             label: Default::default(),
             add: Default::default(),
             sessions: Vec::new(),
+            managed: None,
+            checked: false,
+            pending_tabs: Vec::new(),
+            querying: false,
             request: 0,
             error: None,
         }
@@ -256,8 +285,15 @@ fn move_options<T: Copy>(
         .filter_map(move |(neighbor, label)| Some((label, action(*items.get(neighbor?)?))))
 }
 
+struct Problem {
+    message: String,
+    retry: Option<Action>,
+    plain: Option<Action>,
+}
+
 pub struct Panel {
-    errors: std::collections::VecDeque<String>,
+    errors: std::collections::VecDeque<Problem>,
+    pub(super) fallback_notice: Option<WorkspaceId>,
     error_scroll: ClippedScrollStateHandle,
     error_pointer: MouseStateHandle,
     error_selection: SelectionHandle,
@@ -290,6 +326,7 @@ impl Default for Panel {
     fn default() -> Self {
         Self {
             errors: Default::default(),
+            fallback_notice: None,
             error_scroll: Default::default(),
             error_pointer: Default::default(),
             error_selection: Default::default(),
@@ -327,9 +364,37 @@ impl crate::Disclosure {
 }
 
 impl Panel {
+    pub(super) fn managed(&self, id: WorkspaceId) -> Option<u64> {
+        self.folder(id).managed
+    }
+
     pub(super) fn report_error(&mut self, message: String) {
-        if !self.errors.contains(&message) {
-            self.errors.push_back(message);
+        if !self.errors.iter().any(|e| e.message == message) {
+            self.errors.push_back(Problem {
+                message,
+                retry: None,
+                plain: None,
+            });
+        }
+    }
+
+    pub(super) fn launch_error(
+        &mut self,
+        id: WorkspaceId,
+        message: String,
+        retry: Action,
+        plain: Option<Action>,
+    ) {
+        let message = format!("{}\n{message}", self.folder(id).workspace.name);
+        if let Some(error) = self.errors.iter_mut().find(|e| e.message == message) {
+            error.retry = Some(retry);
+            error.plain = plain;
+        } else {
+            self.errors.push_back(Problem {
+                message,
+                retry: Some(retry),
+                plain,
+            });
         }
     }
 
@@ -339,7 +404,7 @@ impl Panel {
     }
 
     pub(super) fn current_error(&self) -> Option<&str> {
-        self.errors.front().map(String::as_str)
+        self.errors.front().map(|e| e.message.as_str())
     }
 
     pub(super) fn dismiss_error(&mut self) {
@@ -699,6 +764,9 @@ impl Workspace {
     ) -> bool {
         let id = match *action {
             Action::SelectWorkspace(id)
+            | Action::NewTerminal(id, ..)
+            | Action::PlainTerminal(id, ..)
+            | Action::RetryRestore(id, ..)
             | Action::ForSource(
                 Source {
                     workspace: id,
@@ -803,6 +871,62 @@ impl Workspace {
         self.query_sessions(id, false, ctx);
     }
 
+    pub(super) fn new_terminal(
+        &mut self,
+        id: WorkspaceId,
+        name: Option<String>,
+        ctx: &mut warpui::ViewContext<Self>,
+    ) {
+        self.select_workspace(id, ctx);
+        if self.prefs.session_persistence == crate::settings::SessionPersistence::Disabled {
+            self.switch_local();
+            self.add_tab(name.as_deref(), ctx);
+            return;
+        }
+        if self
+            .tmux
+            .as_ref()
+            .is_some_and(|tmux| matches!(tmux.launch_retry, Some(Action::NewTerminal(..))))
+        {
+            self.add_tab(name.as_deref(), ctx);
+            return;
+        }
+        if let Some(session) = self.panel.managed(id)
+            && self.session_view(id, session).is_some()
+        {
+            self.switch_tmux(tmux::Target::Attach(session), ctx);
+            self.add_tab(name.as_deref(), ctx);
+            return;
+        }
+        let folder = self.panel.folder_mut(id);
+        folder.pending_tabs.push(name);
+        if !folder.querying {
+            self.refresh_sessions(id, ctx);
+        }
+    }
+
+    fn fallback_to_shell(
+        &mut self,
+        id: WorkspaceId,
+        pending: Vec<Option<String>>,
+        ctx: &mut warpui::ViewContext<Self>,
+    ) {
+        if crate::Store::handle(ctx).update(ctx, |store, _| store.fallback_notices.insert(id)) {
+            self.panel.fallback_notice = Some(id);
+            ctx.spawn(
+                warpui::r#async::Timer::after(std::time::Duration::from_secs(6)),
+                move |view, _, ctx| {
+                    if view.panel.fallback_notice == Some(id) {
+                        view.panel.fallback_notice = None;
+                        ctx.notify();
+                    }
+                },
+            );
+        }
+        self.switch_local();
+        self.launch(crate::Launch::PlainTabs(pending), ctx);
+    }
+
     fn query_sessions(
         &mut self,
         id: WorkspaceId,
@@ -820,10 +944,11 @@ impl Workspace {
         };
         let folder = self.panel.folder_mut(id);
         folder.request += 1;
+        folder.querying = true;
         let request = folder.request;
         let socket = id.socket();
         ctx.spawn(
-            async move { tmux::list_sessions(&socket, remote.as_ref()) },
+            async move { tmux::discover(&socket, remote.as_ref()) },
             move |workspace, result, ctx| {
                 let deleting = deleting
                     && matches!(workspace.panel.menu, Some(Menu::Workspace(target, _)) if target == id);
@@ -833,18 +958,38 @@ impl Workspace {
                 if folder.request != request {
                     return;
                 }
+                folder.querying = false;
+                let mut pending = std::mem::take(&mut folder.pending_tabs);
+                if workspace.source.map(|s| s.workspace) != Some(id) {
+                    pending.clear();
+                }
+                folder.checked = true;
                 match result {
                     Ok(sessions) => {
                         folder.error = None;
-                        folder.sessions = sessions
+                        folder.managed = sessions.managed;
+                        let target = pending.first().map(|name| sessions.new_target(name.clone()));
+                        folder.sessions = sessions.entries
                             .into_iter()
                             .map(|(id, name)| (id, name, Default::default()))
                             .collect();
+                        if let Some(target) = target {
+                            workspace.open_managed(target, pending, ctx);
+                            ctx.notify();
+                            return;
+                        }
                     }
                     Err(err) => {
                         let message = format!("{err:#}");
-                        if deleting || folder.error.as_ref() != Some(&message) {
-                            folder.error = Some(message.clone());
+                        let changed = folder.error.as_ref() != Some(&message);
+                        folder.error = Some(message.clone());
+                        if err.is::<tmux::MissingTmux>() && !deleting {
+                            if !pending.is_empty() {
+                                workspace.fallback_to_shell(id, pending, ctx);
+                            }
+                        } else if let Some(name) = pending.into_iter().next() {
+                            workspace.panel.launch_error(id, message, Action::NewTerminal(id, name.clone()), Some(Action::PlainTerminal(id, name)));
+                        } else if deleting || changed {
                             workspace.panel.report_workspace_error(id, message);
                         }
                         ctx.notify();
@@ -868,11 +1013,10 @@ impl Workspace {
             || self.parked.iter().any(|(source, view)| {
                 source.workspace == id && (view.tmux.is_some() || !view.tabs.is_empty())
             })
-            || self
-                .panel
-                .folders
-                .iter()
-                .any(|folder| folder.workspace.id == id && folder.pending_ssh.is_some())
+            || self.panel.folders.iter().any(|folder| {
+                folder.workspace.id == id
+                    && (folder.pending_ssh.is_some() || !folder.pending_tabs.is_empty())
+            })
     }
 
     pub(super) fn delete_workspace(
@@ -947,6 +1091,7 @@ impl Workspace {
             Some(
                 Menu::Workspace(target, _)
                     | Menu::WorkspaceAdd(target, _)
+                    | Menu::Advanced(target, _)
                     | Menu::EditWorkspace(target)
                     | Menu::ChangeDirectory(target)
                     | Menu::NewTmux(target)
@@ -1045,6 +1190,7 @@ impl Workspace {
             .folder(workspace)
             .sessions
             .iter()
+            .filter(|(id, ..)| Some(*id) != self.panel.managed(workspace))
             .map(|(id, ..)| *id)
             .collect();
         let Some(index) = ids.iter().position(|&id| id == session) else {
@@ -1144,10 +1290,10 @@ impl Workspace {
             self.marked.clear();
             self.panel.cancel();
             if let Some(id) = workspace {
-                self.select_workspace(id, ctx);
-                self.switch_local();
+                self.new_terminal(id, Some(name), ctx);
+            } else {
+                self.add_tab(Some(&name), ctx);
             }
-            self.add_tab(Some(&name), ctx);
             return;
         }
         let Some(Menu::NewTmux(id)) = self.panel.menu else {
@@ -1359,11 +1505,11 @@ impl Workspace {
             let folder = self.panel.folder(id);
             col.add_child(label(folder.workspace.name.clone()));
             col.add_child(self.session_divider());
-            if matches!(menu, Menu::WorkspaceAdd(..)) {
+            if let Menu::WorkspaceAdd(_, pos) = menu {
                 col.add_child(item(
                     &mouse[0],
                     "New Terminal".into(),
-                    Action::ForSource(Source::local(id), Box::new(Action::Add)),
+                    Action::NewTerminal(id, None),
                     "new_terminal",
                 ));
                 col.add_child(item(
@@ -1372,11 +1518,12 @@ impl Workspace {
                     Action::Menu(Menu::NameTab(Some(id))),
                     "new_tab_with_name",
                 ));
+                col.add_child(self.session_divider());
                 col.add_child(item(
                     &mouse[2],
-                    "New tmux Session…".into(),
-                    Action::Menu(Menu::NewTmux(id)),
-                    "new_tmux",
+                    "Advanced  ›".into(),
+                    Action::Menu(Menu::Advanced(id, pos)),
+                    "advanced_terminal",
                 ));
             } else {
                 let summary = if self.panel.transport(id).is_err() {
@@ -1399,6 +1546,18 @@ impl Workspace {
                         .with_color(self.colors.muted)
                         .copyable(),
                 );
+                let status = if self.prefs.session_persistence
+                    == crate::settings::SessionPersistence::Disabled
+                {
+                    "Disabled"
+                } else if !folder.checked || self.panel.transport(id).is_err() {
+                    "Not checked"
+                } else if folder.error.is_some() {
+                    "Unavailable"
+                } else {
+                    "Active"
+                };
+                col.add_child(label(format!("Session persistence: {status}")));
                 if self.persistent {
                     col.add_child(self.session_divider());
                     col.add_child(item(
@@ -1430,6 +1589,25 @@ impl Workspace {
                     }
                 }
             }
+        } else if let Menu::Advanced(id, pos) = menu {
+            col.add_child(item(
+                &mouse[0],
+                "‹  Back".into(),
+                Action::Menu(Menu::WorkspaceAdd(id, pos)),
+                "terminal_back",
+            ));
+            col.add_child(item(
+                &mouse[1],
+                "New Plain Terminal".into(),
+                Action::PlainTerminal(id, None),
+                "new_plain",
+            ));
+            col.add_child(item(
+                &mouse[2],
+                "New tmux Session…".into(),
+                Action::Menu(Menu::NewTmux(id)),
+                "new_tmux",
+            ));
         } else if let Menu::NewTab(_) = menu {
             col.add_child(item(&mouse[0], "New Tab".into(), Action::Add, "new_tab"));
             col.add_child(item(
@@ -1478,10 +1656,7 @@ impl Workspace {
                 };
                 vec![(label, Action::SelectWorkspace(id))]
             }
-            (Some(id), _) => vec![
-                ("＋ New Terminal", Action::Add),
-                ("＋ New tmux Session…", Action::Menu(Menu::NewTmux(id))),
-            ],
+            (Some(id), _) => vec![("＋ New Terminal", Action::NewTerminal(id, None))],
             (None, Some((id, _))) => vec![("Reconnect via SSH", Action::SelectWorkspace(*id))],
             (None, None) => vec![("＋ New Workspace…", Action::Menu(Menu::NewWorkspace))],
         };
@@ -1645,6 +1820,40 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|p| p.to_string_lossy().to_lowercase().contains(&query))
     }
+
+    // Keep search activation in the same order as the visible tree. A connected
+    // managed session contributes only its windows, never its internal name.
+    fn sidebar_sessions<'a>(
+        &'a self,
+        folder: &'a Folder,
+    ) -> impl Iterator<Item = SidebarSession<'a>> {
+        let id = folder.workspace.id;
+        let managed = self.panel.managed(id);
+        let sessions = &folder.sessions;
+        sessions
+            .iter()
+            .filter(move |(session, ..)| Some(*session) == managed)
+            .chain(
+                sessions
+                    .iter()
+                    .filter(move |(session, ..)| Some(*session) != managed),
+            )
+            .map(move |(session, name, mouse)| {
+                let view = self.session_view(id, *session);
+                let label = if Some(*session) == managed {
+                    view.is_none().then_some("Connect Persistent Terminals")
+                } else {
+                    Some(name.as_str())
+                };
+                SidebarSession {
+                    id: *session,
+                    label,
+                    mouse,
+                    view,
+                }
+            })
+    }
+
     pub fn commit(&mut self, ctx: &mut warpui::ViewContext<Self>) {
         if let Some((Target::End, _)) = self.panel.edit {
             let query = self.panel.query().to_lowercase();
@@ -1656,11 +1865,11 @@ impl Workspace {
                         Box::new(Action::Click(Target::Tab(tab.id))),
                     ));
                 }
-                for (session, name, _) in &folder.sessions {
-                    if name.to_lowercase().contains(&query) {
-                        return Some(Action::OpenTmux(id, *session));
+                for session in self.sidebar_sessions(folder) {
+                    if session.matches_label(&query) {
+                        return Some(Action::OpenTmux(id, session.id));
                     }
-                    if let Some(view) = self.session_view(id, *session)
+                    if let Some(view) = session.view
                         && let Some(tab) = view.tabs.iter().find(|tab| self.matches(tab))
                     {
                         return Some(Action::ForSource(
@@ -2025,10 +2234,10 @@ impl Workspace {
                 unread,
             ),
             TreeRow::Tab(tab) => {
-                let image = if source.connection == 0 {
-                    "terminal.svg"
+                let image = if tab.tmux_title.is_some() {
+                    "tmux.svg"
                 } else {
-                    "window.svg"
+                    "terminal.svg"
                 };
                 (
                     Target::Tab(tab.id),
@@ -2055,6 +2264,16 @@ impl Workspace {
         {
             let pane = tab.focused();
             let mut col = Flex::column().with_main_axis_size(MainAxisSize::Min);
+            let persistence = if source.connection == 0 {
+                "Session Persistence: Off (plain shell)"
+            } else {
+                "Session Persistence: Active (tmux)"
+            };
+            col.add_child(
+                Text::new_inline(persistence, self.ui, 12.)
+                    .with_color(colors.fg)
+                    .copyable(),
+            );
             for (field, _) in FIELDS {
                 if split_count.is_some() && field == Field::Directory {
                     continue;
@@ -2428,7 +2647,7 @@ impl Workspace {
             ("OK", "error_ok", Action::Dismiss),
             colors.accent,
         );
-        let body = Flex::column()
+        let mut body = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
             .with_spacing(14.)
@@ -2444,9 +2663,24 @@ impl Workspace {
                 )
                 .finish(),
             )
-            .with_child(actions)
-            .finish();
-        self.dialog_frame(body)
+            .with_child(actions);
+        if let Some(problem) = self.panel.errors.front()
+            && let Some(retry) = &problem.retry
+        {
+            body.add_child(
+                self.dialog_actions(
+                    problem
+                        .plain
+                        .as_ref()
+                        .map_or(("Cancel", "cancel_retry", Action::Dismiss), |plain| {
+                            ("Open Plain Terminal", "open_plain", plain.clone())
+                        }),
+                    ("Retry", "retry_terminal", retry.clone()),
+                    colors.accent,
+                ),
+            );
+        }
+        self.dialog_frame(body.finish())
     }
 
     fn dialog_actions(
@@ -2730,9 +2964,10 @@ impl Workspace {
             )
         };
         let (body, position) = match menu {
-            Menu::Workspace(_, pos) | Menu::WorkspaceAdd(_, pos) | Menu::NewTab(pos) => {
-                (self.creation_menu(menu), at(pos))
-            }
+            Menu::Workspace(_, pos)
+            | Menu::WorkspaceAdd(_, pos)
+            | Menu::Advanced(_, pos)
+            | Menu::NewTab(pos) => (self.creation_menu(menu), at(pos)),
             Menu::NewWorkspace
             | Menu::CheckingDirectory(_)
             | Menu::DirectoryError(_)
@@ -2866,6 +3101,17 @@ impl Workspace {
     }
 
     fn compact_session(&self, tabs: &[Tab], groups: &[Group]) -> bool {
+        if let (Some(id), Some(session)) = (
+            self.workspace_id(),
+            self.tmux.as_ref().and_then(|t| t.session),
+        ) && self.panel.managed(id) == Some(session)
+        {
+            return false;
+        }
+        self.compact_windows(tabs, groups)
+    }
+
+    fn compact_windows(&self, tabs: &[Tab], groups: &[Group]) -> bool {
         tabs.len() == 1
             && groups.is_empty()
             && tabs[0].panes.len() == 1
@@ -2894,7 +3140,13 @@ impl Workspace {
         .finish()
     }
 
-    fn tab_list(&self, source: crate::Source, tabs: &[Tab], groups: &[Group]) -> Box<dyn Element> {
+    fn tab_list(
+        &self,
+        source: crate::Source,
+        tabs: &[Tab],
+        groups: &[Group],
+        nested: bool,
+    ) -> Box<dyn Element> {
         let colors = self.colors;
         let scale = self.prefs.sidebar_size.factor();
         let foreground = self.source == Some(source);
@@ -2964,7 +3216,7 @@ impl Workspace {
                 &title,
                 (!metadata.is_empty()).then(|| metadata.join(" · ")),
             );
-            let has_panes = t.panes.len() > 1;
+            let has_panes = !tmux_split && t.panes.len() > 1;
             let group_indent = if t.group.is_some() { TREE_INDENT } else { 0. };
             let row = if has_panes {
                 Flex::row()
@@ -3025,8 +3277,6 @@ impl Workspace {
                                 item,
                                 &if foreground {
                                     format!("pane_item_{id}")
-                                } else if source.connection != 0 {
-                                    format!("parked_{}_pane_{id}", source.connection)
                                 } else {
                                     format!("local_pane_{id}")
                                 },
@@ -3041,7 +3291,7 @@ impl Workspace {
             }
         }
         Container::new(list.finish())
-            .with_padding_left(scale * TREE_INDENT * if source.connection == 0 { 1. } else { 2. })
+            .with_padding_left(scale * TREE_INDENT * if nested { 2. } else { 1. })
             .finish()
     }
 
@@ -3068,24 +3318,21 @@ impl Workspace {
             let collapsed = folder.collapsed && query.is_empty();
             let (tabs, groups) = self.local_view(id);
             let local_matches = !collapsed && tabs.iter().any(|t| self.matches(t));
-            let sessions = folder
-                .sessions
-                .iter()
-                .filter_map(|(session, name, mouse)| {
-                    if collapsed {
-                        return None;
-                    }
-                    let view = self.session_view(id, *session);
-                    (query.is_empty()
-                        || name.to_lowercase().contains(&query)
-                        || view
+            let mut sessions = (!collapsed)
+                .then(|| self.sidebar_sessions(folder))
+                .into_iter()
+                .flatten()
+                .filter(|session| {
+                    query.is_empty()
+                        || session.matches_label(&query)
+                        || session
+                            .view
                             .as_ref()
-                            .is_some_and(|v| v.tabs.iter().any(|t| self.matches(t))))
-                    .then_some((session, name, mouse, view))
+                            .is_some_and(|v| v.tabs.iter().any(|t| self.matches(t)))
                 })
-                .collect::<Vec<_>>();
+                .peekable();
             if !local_matches
-                && sessions.is_empty()
+                && sessions.peek().is_none()
                 && !folder.workspace.name.to_lowercase().contains(&query)
             {
                 continue;
@@ -3096,13 +3343,25 @@ impl Workspace {
                 .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
                 .with_child(self.folder_header(folder, collapsed));
             if local_matches {
-                list.add_child(self.tab_list(crate::Source::local(id), tabs, groups));
+                list.add_child(self.tab_list(crate::Source::local(id), tabs, groups, false));
             }
-            for (session, name, mouse, view) in sessions {
+            for SidebarSession {
+                id: session,
+                label,
+                mouse,
+                view,
+            } in sessions
+            {
+                let Some(name) = label else {
+                    if let Some(view) = view {
+                        list.add_child(self.tab_list(view.source, view.tabs, view.groups, false));
+                    }
+                    continue;
+                };
                 let selected = view.as_ref().is_some_and(|v| Some(v.source) == self.source);
                 let single = view
                     .as_ref()
-                    .is_some_and(|v| self.compact_session(v.tabs, v.groups));
+                    .is_some_and(|v| self.compact_windows(v.tabs, v.groups));
                 let row = if let Some(view) = view.as_ref().filter(|_| single) {
                     self.row(
                         view.source,
@@ -3112,7 +3371,7 @@ impl Workspace {
                         None,
                     )
                 } else {
-                    let label = Text::new_inline(name.clone(), self.ui, 12. * scale)
+                    let label = Text::new_inline(name.to_owned(), self.ui, 12. * scale)
                         .with_color(colors.fg)
                         .with_clip(ClipConfig::ellipsis())
                         .copyable();
@@ -3132,7 +3391,7 @@ impl Workspace {
                         label,
                         None,
                     );
-                    let session = *session;
+                    let managed = self.panel.managed(id) == Some(session);
                     let row = Hoverable::new(mouse.clone(), move |state| {
                         layout::pane_row(
                             content,
@@ -3149,7 +3408,9 @@ impl Workspace {
                     })
                     .with_defer_events_to_children()
                     .on_right_click(move |ctx, _, pos| {
-                        ctx.dispatch_typed_action(Action::Menu(Menu::Session(id, session, pos)))
+                        if !managed {
+                            ctx.dispatch_typed_action(Action::Menu(Menu::Session(id, session, pos)))
+                        }
                     })
                     .finish();
                     crate::hints::anchor(self, row, crate::hints::Target::TmuxSession(id, session))
@@ -3218,7 +3479,7 @@ impl Workspace {
                 if let Some(view) = windows
                     && view.tmux.window_list.expanded(&self.panel)
                 {
-                    list.add_child(self.tab_list(view.source, view.tabs, view.groups));
+                    list.add_child(self.tab_list(view.source, view.tabs, view.groups, true));
                 }
             }
             let region = Hoverable::new(folder.region.clone(), move |_| {

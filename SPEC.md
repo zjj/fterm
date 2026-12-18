@@ -58,12 +58,12 @@
 | tmux 会话 | 每个会话一行，分格图标。展开工作区时刷新专用 socket 上的会话，包括未连接的会话；点击切换或连接。已连接会话的 `+` 在对应会话中新建 tmux window。 |
 | New tmux Session… | 输入新名称，回车创建，Esc 取消。支持中文和空格，不接受空名称、点、冒号或控制字符。重名时提示，不覆盖或重连已有会话。 |
 
-`fterm --tmux "项目 A"` 在兼容原 `fterm` socket 的工作区创建或重连指定名称的会话，省略名称则使用 `fterm`。命令行也可用 `tmux -L fterm attach -t '=项目 A'` 连接。以 tmux 3.8 为基准，使用工作区专用 socket 和 tmux 默认 Shell，不读取或修改默认 socket 上的会话。未安装 tmux、启动失败或连接中断时显示原因。`--tmux` 不与 `-e` 或 `--hold` 混用。
+`fterm --tmux "项目 A"` 在兼容原 `fterm` socket 的工作区创建或重连指定名称的会话，省略名称则使用 `fterm`。命令行也可用 `tmux -L fterm attach -t '=项目 A'` 连接。以 tmux 3.8 为基准，使用工作区专用 socket，本地新会话、标签和分屏尊重启动 Shell 与登录模式，远程使用远端 Shell。不读取或修改默认 socket 上的会话。显式使用 tmux 时未安装、启动失败或连接中断均显示原因。`--tmux` 不与 `-e` 或 `--hold` 混用。
 
 | fterm 界面 | 对应行为 |
 | --- | --- |
 | 会话展开 | 所有已连接的会话可同时展开。`›` / `⌄` 只切换对应列表，不切换右侧终端。切换工作区、会话或普通终端保留各列表的展开和收起状态；点击后台会话的窗口可直接切换。状态仅在本窗口运行期间保留。Compact 下未分组、自动命名且只有一个窗格的单窗口会话合并为一行，仍可右键操作窗口。仍使用 fterm 界面，不显示 tmux 的状态栏或分隔线。 |
-| 左侧标签 | 每个标签对应一个 tmux window，使用单窗口图标，与会话的分格图标区分。多窗格标签在名称后显示数量（如 `API (5 panes)`），不显示工作目录。`⌘T` 新建并选中对应窗口；若初始布局尚未加载，则在连接就绪后新建。按 tmux window ID 跟踪，不依赖名称或序号。 |
+| 左侧标签 | 默认和命名会话的 tmux 标签均使用分格图标，普通终端使用 `>_` 图标。tmux 标签不显示窗格展开箭头或窗格子行，Panes 视图也只展开普通终端的窗格列表。tmux 多窗格标签在名称后显示数量（如 `API (5 panes)`），不显示工作目录。`⌘T` 新建并选中对应窗口；若初始布局尚未加载，则在连接就绪后新建。按 tmux window ID 跟踪，不依赖名称或序号。 |
 | 标签内分屏 | 每个窗格对应一个 tmux pane。`⌘D` 向右拆分，`⌘⇧D` 向下拆分；也可按 `Ctrl+B` 后按 `%` 向右拆分、按 `"` 向下拆分，或按方向键切换窗格。`Esc` 取消前缀，连按两次 `Ctrl+B` 将一次 `Ctrl+B` 发送给当前窗格。拖动分隔线调整 tmux 布局，输入只发送到目标 pane。 |
 | 侧栏分组 | tmux window 名称采用 `组名 :: 标签名`，只识别第一个两侧带空格的 ` :: `。`支付 :: API :: 日志` 显示在「支付」组中，标签为「API :: 日志」；`模块::函数` 不分组。相同组名的标签集中显示。 |
 
@@ -91,6 +91,10 @@ tmux 窗格使用共同的终端字体和字号，不做单窗格缩放；拖动
 
 ### 本地偏好设置
 
+Settings → Shell → **Session Persistence**（`session_persistence`）默认 **Automatic**（`auto`）。工作区新建、空态及原本自动打开 Shell 的场景，在目标主机优先使用 tmux。只在确认找不到 tmux 时自动使用同一主机的普通终端并短暂提示；其他故障显示原因。**Disabled**（`disabled`）默认新建普通终端。切换不影响现有终端、显式命令或恢复。工作区右键菜单显示持久化状态。
+
+每个工作区用专用 socket 和会话标记识别默认会话，不按显示名接管已有会话。首次新建使用首个 window，此后每次新建增加一个 window。已连接的默认会话直接展示标签，未连接时可点击 **Connect Persistent Terminals**。多个窗口共享默认会话的任务和布局，标签选择和窗格焦点各自独立。恢复只重连，不创建替代会话。
+
 Settings → Window → **Notify when a background terminal rings**（`notify_on_bell`）默认关闭。开启后，每个标签首次变为未读时发送一条无声系统通知，只显示工作区与标签名称及固定正文；点击通知激活对应窗口和标签。未读期间不重复通知。macOS 需运行应用包并授权，Linux 使用本地 D-Bus 桌面通知服务。权限或服务不可用时仍显示侧栏标记，不弹出应用内错误。
 
 Settings → Shortcuts → Show keyboard hints 显示当前快捷键（默认 macOS `⌘⇧J`，Linux `Ctrl+Shift+J`）。点击后按新组合立即保存到 `settings.json` 并同步所有窗口，Esc 取消，Default 单独恢复默认键。使用 Ctrl+Shift 或 Ctrl+Alt 加英文字母，macOS 也支持含 ⌘ 的字母组合。与 fterm 已有快捷键冲突时提示重试，不覆盖原设置。
@@ -108,7 +112,7 @@ Settings → Font → Terminal font 列出本机安装的等宽字体，点击�
 窗口尺寸、终端字体、主题与启动 Shell 首次修改时写入配置目录中的 `settings.json`（路径见[工作区恢复](#工作区恢复)），通过同目录临时文件原子替换。示例：
 
 ```json
-{"window_size":[1200,720],"notify_on_bell":false,"font_family":"Menlo","font_size":13,"line_spacing":{"adjustment":0},"theme":"dracula","shell":"/bin/zsh","login_shell":true}
+{"window_size":[1200,720],"notify_on_bell":false,"font_family":"Menlo","font_size":13,"line_spacing":{"adjustment":0},"theme":"dracula","shell":"/bin/zsh","login_shell":true,"session_persistence":"auto"}
 ```
 
 `theme` 支持 `classic`、`dark`、`light`、`dracula`、`solarized-dark`、`solarized-light`、`gruvbox-dark`、`gruvbox-light`。`shell` 为 `null` 时使用系统默认；自定义路径（例如 `/opt/homebrew/bin/bash`）不解析命令行或脚本参数。手动编辑后重启应用。配置无法解析时提示错误、使用默认值且不覆盖原文件。已保存的程序被移除时提示并使用系统 Shell。
@@ -171,7 +175,7 @@ Workspaces     +
 | 编辑工作区 | 右键文件夹选择 **Edit Workspace…** 修改名称和默认启动目录。回车保存，Esc 取消。沿用创建时的名称校验。保存成功后同步所有窗口；不切换工作区，不改变 ID、SSH 配置、tmux socket 或现有连接。未连接的远程工作区也可直接编辑。 |
 | 删除工作区 | 文件夹菜单选择 **Delete Workspace**。所有窗口均无该工作区的普通终端、tmux 连接或待处理 SSH 操作时，本地和已连接的远程工作区仍须重新查询确认专用 socket 没有 tmux 会话。SSH 未连接时若各窗口均无已知会话，可直接删除，不发起 SSH 连接。删除只移除配置和恢复记录，不终止远端进程；所有窗口同步移除该工作区，原先选中它的窗口回到未选状态。 |
 | 文件夹 | 圆角边框圈出每个工作区及其可见条目。右键标题或框内空白处显示该工作区的信息和管理操作，不提供新建；标签、分组和 tmux 会话优先打开自己的菜单。左侧箭头只展开或折叠该目录，不切换终端；点击其他工作区名称切到上次活动的内容，点击当前工作区名称切换折叠。目录不必先激活，点击其中的终端或会话直接切换。 |
-| 新建终端 / 标签 | 点击文件夹右侧的 `+` 打开新建菜单，**New Terminal** 始终新建普通终端。`⌘T` 在普通终端中新增标签，在 tmux 中新建 window。新建普通终端优先使用工作区默认启动目录；本地未设置默认目录时，后续标签继承同工作区普通终端视图的目录。分屏继承当前窗格目录；不从 tmux 或其他工作区继承。 |
+| 新建终端 / 标签 | 工作区 `+` 下的 **New Terminal** 和 **New Terminal with Name…** 按持久化偏好新建；**Advanced** 提供 **New Plain Terminal** 和 **New tmux Session…**。`⌘T` 在普通终端中新增普通标签，在 tmux 中新建 window，空态按偏好新建。普通终端优先使用工作区默认启动目录；本地未设置默认目录时，后续标签继承同工作区普通终端视图的目录。分屏继承当前窗格目录。 |
 | 新建 / 连接 tmux | **New tmux Session…** 在当前工作区的 socket 创建并连接；选择已有会话只连接，不新建。名称校验沿用现有 tmux 规则；同一 socket 内重名时报错，不同工作区可使用同名会话。未安装 tmux、列表失败、创建或连接失败时显示原因，不改在其他工作区执行。 |
 | 排序 | 右键工作区或 tmux 会话可上移、下移。工作区顺序随工作区目录保存；tmux 会话把顺序保存在自身的 `@fterm-order` 选项，自动发现时读取，不写入 `workspace.json`、不改名。没有排序字段的会话排在后面；会话消失后排序字段也随之消失。普通终端可拖拽，也可右键在同组或未分组终端中上移、下移，顺序只在当前窗口保留。普通终端与 tmux 会话各自排序。 |
 | 切换 | 切换工作区或其内部视图不关闭后台 PTY、不主动断开已连接的 tmux；切回保留标签、分组、选中窗格和滚动位置。标签快捷键、终端查找、分组和分屏仅作用于当前视图；待提交的输入法预编辑、查找和 tmux 前缀不带到新视图。 |

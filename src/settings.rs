@@ -371,6 +371,14 @@ impl SidebarSize {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionPersistence {
+    #[default]
+    Auto,
+    Disabled,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
@@ -386,6 +394,7 @@ pub struct Preferences {
     pub(super) hint_shortcut: crate::hints::Shortcut,
     pub shell: Option<String>,
     pub login_shell: bool,
+    pub session_persistence: SessionPersistence,
     pub notify_on_bell: bool,
 }
 impl Default for Preferences {
@@ -405,6 +414,7 @@ impl Default for Preferences {
             hint_shortcut: Default::default(),
             shell: None,
             login_shell: true,
+            session_persistence: SessionPersistence::Auto,
             notify_on_bell: false,
         }
     }
@@ -540,6 +550,7 @@ pub(super) fn save_json(value: &impl Serialize, path: &Path) -> Result<()> {
 
 pub struct Store {
     pub(super) path: PathBuf,
+    pub(super) fallback_notices: std::collections::HashSet<crate::workspace::WorkspaceId>,
     #[cfg(target_os = "linux")]
     pub(super) borderless: bool,
     pub prefs: Preferences,
@@ -588,6 +599,7 @@ pub fn install(ctx: &mut AppContext, path: PathBuf) {
         let font_warning = resolve_font(&mut prefs, default_mono);
         Store {
             path,
+            fallback_notices: Default::default(),
             #[cfg(target_os = "linux")]
             borderless: false,
             prefs,
@@ -635,6 +647,7 @@ pub struct SettingsPanel {
     font_scroll: ClippedScrollStateHandle,
     themes: [MouseStateHandle; 8],
     shells: [MouseStateHandle; 5],
+    session_persistence: [MouseStateHandle; 2],
     done: MouseStateHandle,
     reset: MouseStateHandle,
     login: MouseStateHandle,
@@ -1343,6 +1356,49 @@ impl Workspace {
                             .finish(),
                     );
                 }
+                col.add_child(text("Session Persistence", 17., c.fg));
+                col.add_child(text(
+                    "Keep terminal sessions alive after quitting fterm.",
+                    13.,
+                    c.muted,
+                ));
+                for (mouse, (mode, id, label, description)) in
+                    self.settings.session_persistence.iter().zip([
+                        (
+                            SessionPersistence::Auto,
+                            "session_persistence_auto",
+                            "Automatic (Recommended)",
+                            "Use tmux when available, otherwise use a regular shell.",
+                        ),
+                        (
+                            SessionPersistence::Disabled,
+                            "session_persistence_disabled",
+                            "Disabled",
+                            "Start new terminals without tmux.",
+                        ),
+                    ])
+                {
+                    let selected = prefs.session_persistence == mode;
+                    let details = Flex::column()
+                        .with_spacing(4.)
+                        .with_child(text(label, 14., c.fg))
+                        .with_child(text(description, 13., c.muted))
+                        .finish();
+                    col.add_child(item(
+                        mouse,
+                        id,
+                        selected,
+                        Flex::row()
+                            .with_spacing(8.)
+                            .with_child(text(if selected { "●" } else { "○" }, 14., c.accent))
+                            .with_child(Expanded::new(1., details).finish())
+                            .finish(),
+                        Action::Apply(Preferences {
+                            session_persistence: mode,
+                            ..prefs.clone()
+                        }),
+                    ));
+                }
             }
         }
         let scroll = if self.settings.choosing_font {
@@ -1528,6 +1584,31 @@ mod tests {
         assert!(loaded.save(&path).is_err());
         fs::write(&path, br#"{"line_spacing":13}"#).unwrap();
         assert!(Preferences::load(&path).is_err());
+    }
+
+    #[test]
+    fn session_persistence_migrates_and_round_trips() {
+        let mut prefs: Preferences = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(prefs.session_persistence, SessionPersistence::Auto);
+        for (mode, value) in [
+            (SessionPersistence::Disabled, "disabled"),
+            (Preferences::default().session_persistence, "auto"),
+        ] {
+            prefs.session_persistence = mode;
+            let json = serde_json::to_value(&prefs).unwrap();
+            assert_eq!(json["session_persistence"], value);
+            assert_eq!(serde_json::from_value::<Preferences>(json).unwrap(), prefs);
+        }
+    }
+
+    #[test]
+    fn invalid_session_persistence_is_not_silently_defaulted() {
+        for json in [
+            r#"{"session_persistence":"always"}"#,
+            r#"{"session_persistence":false}"#,
+        ] {
+            assert!(serde_json::from_str::<Preferences>(json).is_err());
+        }
     }
 
     #[test]

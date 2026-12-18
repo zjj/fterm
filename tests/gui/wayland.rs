@@ -208,7 +208,7 @@ pub fn run() -> anyhow::Result<()> {
         let settings = dir.path().join("settings.json");
         std::fs::write(
             &settings,
-            br#"{"font_size":24,"line_spacing":6,"character_spacing":2}"#,
+            br#"{"font_size":24,"line_spacing":6,"character_spacing":2,"session_persistence":"disabled"}"#,
         )
         .unwrap();
         fterm::install_settings(ctx, settings);
@@ -912,8 +912,12 @@ pub fn run() -> anyhow::Result<()> {
                     wait_for(|| app.update(|ctx| visible(ctx, tree, "tab_2"))).await;
                     server.run(&["split-window", "-d", "-t", "%2"]);
                     let panes = format!("toggle_panes_{}_1_2", server.0);
-                    wait_for(|| app.update(|ctx| visible(ctx, tree, &panes) && visible(ctx, tree, "pane_3"))).await;
-                    for control in ["sidebar_add", toggle.as_str(), panes.as_str()] {
+                    wait_for(|| app.update(|ctx| visible(ctx, tree, "tab_2_panes_2") && visible(ctx, tree, "pane_3"))).await;
+                    app.update(|ctx| {
+                        assert!(!visible(ctx, tree, &panes));
+                        assert!(!visible(ctx, tree, "pane_item_3"));
+                    });
+                    for control in ["sidebar_add", toggle.as_str()] {
                         app.update(|ctx| {
                             right_click(ctx, tree, control, false);
                             while rx.try_recv().is_ok() {}
@@ -923,15 +927,11 @@ pub fn run() -> anyhow::Result<()> {
                         wait_for(|| rx.try_recv().is_ok()).await;
                         app.update(|ctx| assert!(!visible(ctx, tree, "popup"), "{control} opened a menu"));
                     }
-                    app.update(|ctx| click(ctx, tree, &panes));
-                    wait_for(|| app.update(|ctx| visible(ctx, tree, "pane_item_3"))).await;
-                    app.update(|ctx| right_click(ctx, tree, "pane_item_3", false));
-                    wait_for(|| app.update(|ctx| visible(ctx, tree, "popup"))).await;
                     app.update(|ctx| {
-                        assert!(visible(ctx, tree, "option_0_Close Pane"));
-                        assert!(!visible(ctx, tree, "edit_workspace"));
-                        assert!(!visible(ctx, tree, "delete_workspace"));
-                        click(ctx, tree, "option_0_Close Pane");
+                        click(ctx, tree, "pane_3");
+                        assert!(ctx.simulate_window_event(
+                            key("ctrl-shift-W", Some("w")), tree, ctx.presenter(tree).unwrap(),
+                        ));
                     });
                     wait_for(|| app.update(|ctx| visible(ctx, tree, "close_anyway"))).await;
                     app.update(|ctx| click(ctx, tree, "close_anyway"));

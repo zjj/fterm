@@ -146,6 +146,30 @@ fn directory_command(path: &str, interactive: bool) -> String {
 }
 
 impl Transport {
+    pub fn tmux_missing(&self) -> Result<bool> {
+        // An SSH failure or a broken executable must not silently change the backend.
+        let check = r#"command -v tmux >/dev/null && exit 1
+IFS=:
+set -f
+for dir in $PATH; do
+    test -e "${dir:-.}/tmux" && exit 1
+done
+exit 0"#;
+        let output = Command::new("/usr/bin/ssh")
+            .args(self.args(false))
+            .arg(format!("sh -c {}", quote(check)))
+            .stdin(Stdio::null())
+            .output()?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => anyhow::bail!(
+                "Cannot check remote tmux: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }
+    }
+
     pub fn shell_args(&self, directory: Option<&str>) -> Vec<String> {
         let mut args = self.args(true);
         if let Some(path) = directory.filter(|p| !matches!(*p, "~" | "~/")) {
