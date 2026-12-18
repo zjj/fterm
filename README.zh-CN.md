@@ -23,7 +23,7 @@ fterm 是一款面向 macOS 和 Linux（原生 Wayland）的终端工作区，�
 
 ## 键盘提示：不用鼠标，直接跳转
 
-macOS 按 **`⌘⇧J`**，Linux 按 **`Ctrl+Shift+J`**，可见的工作区、标签、分组、tmux 会话和分屏窗格就会显示字母提示。输入目标的完整提示即可跳转，不用按回车。以下图为例，按 **`E`** 聚焦测试窗格，按 **`B`** 切换到另一个终端标签。
+macOS 按 **`⌘⇧J`**，Linux 按 **`Ctrl+Shift+J`**，可见的工作区、标签、分组、tmux 会话和分屏窗格就会显示字母提示。输入目标的完整提示即可执行对应操作，不用按回车。**View options** 旁的侧栏开关也会显示提示，方便收起侧栏给终端腾出空间；收起后再次进入提示模式，就能用提示键展开。
 
 ![同一个 fterm 窗口开启键盘提示后，黄色 A–C 标出侧栏条目，D–F 标出分屏窗格](assets/keyboard-hints.png)
 
@@ -131,7 +131,7 @@ Linux Wayland 下，可用 `./target/debug/fterm --borderless` 启动，不显�
 | 向右 / 向下分屏 | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+Alt+D` |
 | 关闭当前窗格 | `⌘W` | `Ctrl+Shift+W` |
 | 在当前窗格中查找 | `⌘F` | `Ctrl+Shift+F` |
-| 显示键盘提示（工作区、标签、分组、tmux 会话、分屏窗格，可在 Settings → Shortcuts 修改） | `⌘⇧J` | `Ctrl+Shift+J` |
+| 显示键盘提示（侧栏开关、工作区、标签、分组、tmux 会话、分屏窗格，可在 Settings → Shortcuts 修改） | `⌘⇧J` | `Ctrl+Shift+J` |
 | 打开设置 | `⌘,` | `Ctrl+Shift+,` |
 | 复制 / 粘贴 | `⌘C` / `⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 

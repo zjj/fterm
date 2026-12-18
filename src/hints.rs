@@ -16,6 +16,7 @@ use warpui::{
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Target {
+    SidebarToggle,
     Workspace(WorkspaceId),
     Row(Source, crate::Target),
     TmuxSession(WorkspaceId, u64),
@@ -25,11 +26,16 @@ pub(super) enum Target {
 impl Target {
     pub(super) fn action(self, workspace: &Workspace) -> Action {
         match self {
+            Self::SidebarToggle => Action::Toggle,
             Self::Workspace(id) => workspace.workspace_title_action(id),
             Self::Row(source, target) => Action::Click(target).for_row(source, workspace.source),
             Self::TmuxSession(workspace, session) => Action::OpenTmux(workspace, session),
             Self::Pane(_, _, id) => Action::Focus(id),
         }
+    }
+
+    fn badge_size(self) -> Vector2F {
+        vec2f(if self == Self::SidebarToggle { 24. } else { 30. }, 18.)
     }
 }
 
@@ -170,7 +176,7 @@ pub(super) fn anchor(
                     .with_color(ColorU::new(36, 27, 8, 255))
                     .finish(),
             )
-            .with_horizontal_padding(5.)
+            .with_horizontal_padding(if target == Target::SidebarToggle { 2. } else { 5. })
             .with_background_color(ColorU::new(255, 215, 106, 255))
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
             .finish()
@@ -198,7 +204,7 @@ impl Element for Anchor {
         app: &AppContext,
     ) -> Vector2F {
         if let Some(badge) = &mut self.badge {
-            badge.layout(SizeConstraint::strict(vec2f(30., 18.)), ctx, app);
+            badge.layout(SizeConstraint::strict(self.target.badge_size()), ctx, app);
         }
         self.child.layout(constraint, ctx, app)
     }
@@ -213,16 +219,25 @@ impl Element for Anchor {
     fn paint(&mut self, origin: Vector2F, ctx: &mut PaintContext, app: &AppContext) {
         self.child.paint(origin, ctx, app);
         let Some(size) = self.size() else { return };
-        let badge_size = vec2f(30., 18.);
-        if size.x() < badge_size.x() + 10. || size.y() < badge_size.y() + 8. {
-            return;
-        }
-        let y = if matches!(self.target, Target::Pane(..)) {
-            4.
+        let badge_size = self.target.badge_size();
+        let space = size - badge_size;
+        let offset = if self.target == Target::SidebarToggle {
+            if space.x() < 0. || space.y() < 0. {
+                return;
+            }
+            space * 0.5
         } else {
-            (size.y() - badge_size.y()) / 2.
+            if space.x() < 10. || space.y() < 8. {
+                return;
+            }
+            let y = if matches!(self.target, Target::Pane(..)) {
+                4.
+            } else {
+                space.y() / 2.
+            };
+            vec2f(space.x() - 5., y)
         };
-        let at = origin + vec2f(size.x() - badge_size.x() - 5., y);
+        let at = origin + offset;
         let point = Point::from_vec2f(at, ctx.scene.z_index());
         if ctx.scene.visible_rect(point, badge_size) != Some(RectF::new(at, badge_size)) {
             return;

@@ -389,7 +389,7 @@ pub fn run() -> anyhow::Result<()> {
                 app.update(|ctx| {
                     for event in [
                         Event::TypedCharacters { chars: "discarded".into() },
-                        key("b", Some("b")),
+                        key("c", Some("c")),
                     ] {
                         assert!(ctx.simulate_window_event(event, window_id, ctx.presenter(window_id).unwrap()));
                     }
@@ -639,7 +639,7 @@ pub fn run() -> anyhow::Result<()> {
                 wait_for(|| rx.try_recv().is_ok_and(has_badges)).await;
                 app.update(|ctx| {
                     assert!(ctx.simulate_window_event(
-                        key("a", Some("a")), remote, ctx.presenter(remote).unwrap(),
+                        key("b", Some("b")), remote, ctx.presenter(remote).unwrap(),
                     ));
                 });
                 wait_for(|| app.update(|ctx| visible(ctx, remote, "error_ok"))).await;
@@ -902,10 +902,10 @@ pub fn run() -> anyhow::Result<()> {
                         let bounds = |name: &str| ctx.element_position_by_id_at_last_frame(tree, name);
                         let alpha_y = bounds(&alpha).unwrap().origin_y();
                         let header = format!("workspace_{}", server.0);
-                        let index = [header.as_str(), "tab_1", beta.as_str()].into_iter().filter(|name| {
+                        let index = ["sidebar_toggle", header.as_str(), "tab_1", beta.as_str()].into_iter().filter(|name| {
                             bounds(name).is_some_and(|row| row.origin_y() < alpha_y)
                         }).count();
-                        let alpha_hint = ["a", "b", "c", "d"][index];
+                        let alpha_hint = ["a", "b", "c", "d", "e"][index];
                         assert!(ctx.simulate_window_event(
                             key("ctrl-shift-J", Some("j")), tree, ctx.presenter(tree).unwrap(),
                         ));

@@ -2054,6 +2054,28 @@ impl Workspace {
         .finish();
         SavePosition::new(button, "view_options").finish()
     }
+
+    fn sidebar_toggle(&self) -> Box<dyn Element> {
+        let icon_name = if self.panel.hidden {
+            "left-panel-open.svg"
+        } else {
+            "left-panel-close.svg"
+        };
+        let control = button(
+            self.colors,
+            &self.panel.controls[0],
+            icon(self.colors, icon_name, 16.),
+            Action::Toggle,
+        );
+        crate::hints::anchor(
+            self,
+            SavePosition::new(control, "sidebar_toggle")
+                .for_single_frame()
+                .finish(),
+            crate::hints::Target::SidebarToggle,
+        )
+    }
+
     fn sidebar_footer(&self) -> Box<dyn Element> {
         let gear = button(
             self.colors,
@@ -2147,12 +2169,7 @@ impl Workspace {
                 .finish(),
             )
             .with_child(self.settings_button())
-            .with_child(button(
-                colors,
-                &m[0],
-                icon(colors, "left-panel-close.svg", 16.),
-                Action::Toggle,
-            ));
+            .with_child(self.sidebar_toggle());
         Container::new(row.finish())
             .with_horizontal_padding(8.)
             .with_vertical_padding(4.)
@@ -3301,12 +3318,7 @@ impl Workspace {
         let scale = self.prefs.sidebar_size.factor();
         if self.panel.hidden {
             return Flex::column()
-                .with_child(button(
-                    colors,
-                    &self.panel.controls[0],
-                    icon(colors, "left-panel-open.svg", 16.),
-                    Action::Toggle,
-                ))
+                .with_child(self.sidebar_toggle())
                 .finish();
         }
         let mut tree = Flex::column()

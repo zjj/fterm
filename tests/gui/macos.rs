@@ -331,6 +331,45 @@ pub fn run() -> anyhow::Result<()> {
             reset.ensure_rgba();
             assert!(sample(&reset.data)==original,"initial Menlo text differs from re-rasterized text");
             println!("Startup {}x{} at {backing}x, Menlo to Monaco glyph and font size changes passed",startup.width,startup.height);
+            for opening in [false, true] {
+                let (hint_tx, hint_rx) = async_channel::bounded(1);
+                let (toggle, pane_width) = app.update(|ctx| {
+                    let bounds = |name| ctx.element_position_by_id_at_last_frame(id, name).unwrap();
+                    let toggle = bounds("sidebar_toggle");
+                    if !opening {
+                        let options = bounds("view_options");
+                        assert!(toggle.origin_x() >= options.origin_x() + options.width());
+                    }
+                    let pane_width = bounds("pane_1").width();
+                    assert!(ctx.simulate_window_event(key("cmd-shift-J"), id, ctx.presenter(id).unwrap()));
+                    ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(
+                        Box::new(move |frame| hint_tx.try_send(frame).unwrap()),
+                    );
+                    ctx.invalidate_all_views();
+                    (toggle, pane_width)
+                });
+                wait().await;
+                let mut frame = hint_rx.try_recv().expect("frame with sidebar hint");
+                frame.ensure_rgba();
+                let hint_pixels = frame.data.chunks_exact(frame.width as usize * 4)
+                    .skip((toggle.origin_y() * backing) as usize)
+                    .take((toggle.height() * backing) as usize)
+                    .flat_map(|row| row.chunks_exact(4)
+                        .skip((toggle.origin_x() * backing) as usize)
+                        .take((toggle.width() * backing) as usize))
+                    .filter(|p| p[0] > 245 && (205..=225).contains(&p[1]) && (95..=115).contains(&p[2]))
+                    .count();
+                assert!(hint_pixels > 25, "missing hint on sidebar toggle (opening={opening})");
+                app.update(|ctx| {
+                    assert!(ctx.simulate_window_event(key("a"), id, ctx.presenter(id).unwrap()));
+                });
+                wait().await;
+                app.update(|ctx| {
+                    assert_eq!(ctx.element_position_by_id_at_last_frame(id, "local_clock").is_some(), opening);
+                    let width = ctx.element_position_by_id_at_last_frame(id, "pane_1").unwrap().width();
+                    assert!(if opening { width < pane_width } else { width > pane_width });
+                });
+            }
             app.update(|ctx|{
                 choose(ctx,id,"view_options");
                 if let Some(path)=std::env::var_os("FTERM_VIEW_FRAME") {

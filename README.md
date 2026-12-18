@@ -23,7 +23,7 @@ The `f` comes from Mary Shelley's *Frankenstein*, and `term` is short for *termi
 
 ## Keyboard hints: jump without the mouse
 
-Press **`⌘⇧J`** on macOS or **`Ctrl+Shift+J`** on Linux to label visible workspaces, tabs, groups, tmux sessions, and split panes. Type the full label to activate its target without pressing Enter. In the example below, **`E`** focuses the test runner while **`B`** switches to the other terminal tab.
+Press **`⌘⇧J`** on macOS or **`Ctrl+Shift+J`** on Linux to label visible workspaces, tabs, groups, tmux sessions, and split panes. Type the full label to activate its target without pressing Enter. The sidebar toggle next to **View options** also gets a label so you can give the terminal more space. After collapsing the sidebar, enter hint mode again to label the expand button.
 
 ![The same fterm window with yellow keyboard hints A–C on sidebar rows and D–F on split panes](assets/keyboard-hints.png)
 
@@ -131,7 +131,7 @@ Open **Settings → Shortcuts** for the complete fterm shortcut reference for yo
 | Split right / down | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+Alt+D` |
 | Close the active pane | `⌘W` | `Ctrl+Shift+W` |
 | Search the active pane | `⌘F` | `Ctrl+Shift+F` |
-| Show keyboard hints for workspaces, tabs, groups, tmux sessions, and split panes (change in Settings → Shortcuts) | `⌘⇧J` | `Ctrl+Shift+J` |
+| Show keyboard hints for the sidebar toggle, workspaces, tabs, groups, tmux sessions, and split panes (change in Settings → Shortcuts) | `⌘⇧J` | `Ctrl+Shift+J` |
 | Open Settings | `⌘,` | `Ctrl+Shift+,` |
 | Copy / paste | `⌘C` / `⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 
