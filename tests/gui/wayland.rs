@@ -335,6 +335,7 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| {
                         visible(ctx, window_id, "about_github")
                             && visible(ctx, window_id, "about_issue")
+                            && !visible(ctx, window_id, "restore_page_defaults")
                     })
                 })
                 .await;
@@ -396,8 +397,12 @@ pub fn run() -> anyhow::Result<()> {
                 });
                 wait_for(|| rx.try_recv().is_ok_and(|frame| !has_badges(frame))).await;
                 app.update(|ctx| click(ctx, window_id, "preferences"));
-                wait_for(|| app.update(|ctx| visible(ctx, window_id, "default_hint_shortcut"))).await;
-                app.update(|ctx| click(ctx, window_id, "default_hint_shortcut"));
+                wait_for(|| app.update(|ctx| visible(ctx, window_id, "restore_page_defaults"))).await;
+                app.update(|ctx| click(ctx, window_id, "restore_page_defaults"));
+                wait_for(|| {
+                    let prefs: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
+                    prefs["hint_shortcut"]["key"] == "j"
+                }).await;
                 app.update(|ctx| click(ctx, window_id, "settings_done"));
                 wait_for(|| app.update(|ctx| !visible(ctx, window_id, "popup"))).await;
                 app.update(|ctx| {

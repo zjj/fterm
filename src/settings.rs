@@ -536,6 +536,39 @@ impl Preferences {
         }
         save_json(self, path)
     }
+
+    fn with_page_defaults(&self, page: Page) -> Option<Self> {
+        let defaults = Self::default();
+        Some(match page {
+            Page::Theme => Self {
+                theme: defaults.theme,
+                ..self.clone()
+            },
+            Page::Font => Self {
+                font_family: defaults.font_family,
+                font_size: defaults.font_size,
+                line_spacing: defaults.line_spacing,
+                character_spacing: defaults.character_spacing,
+                ..self.clone()
+            },
+            Page::Window => Self {
+                window_size: defaults.window_size,
+                notify_on_bell: defaults.notify_on_bell,
+                ..self.clone()
+            },
+            Page::Shell => Self {
+                shell: defaults.shell,
+                login_shell: defaults.login_shell,
+                session_persistence: defaults.session_persistence,
+                ..self.clone()
+            },
+            Page::Shortcuts => Self {
+                hint_shortcut: defaults.hint_shortcut,
+                ..self.clone()
+            },
+            Page::About => return None,
+        })
+    }
 }
 
 pub(super) fn save_json(value: &impl Serialize, path: &Path) -> Result<()> {
@@ -633,7 +666,6 @@ pub struct SettingsPanel {
     navigation: [MouseStateHandle; 6],
     about_links: [MouseStateHandle; crate::about::LINKS.len()],
     hint_shortcut: MouseStateHandle,
-    default_hint_shortcut: MouseStateHandle,
     fonts: Vec<(String, MouseStateHandle)>,
     pub choosing_font: bool,
     font: MouseStateHandle,
@@ -715,6 +747,11 @@ impl Workspace {
         }
         self.save_preferences(prefs, ctx);
     }
+    pub fn restore_page_defaults(&mut self, page: Page, ctx: &mut ViewContext<Self>) {
+        if let Some(prefs) = Store::as_ref(ctx).prefs.with_page_defaults(page) {
+            self.save_preferences(prefs, ctx);
+        }
+    }
     pub fn save_preferences(&mut self, mut prefs: Preferences, ctx: &mut ViewContext<Self>) {
         #[cfg(target_os = "macos")]
         let enable_notifications = prefs.notify_on_bell && !self.prefs.notify_on_bell;
@@ -749,7 +786,9 @@ impl Workspace {
                 }
                 self.settings.choosing_font = false;
                 self.settings.error = None;
-                self.settings.edit = None;
+                if self.settings.edit.take().is_some() {
+                    self.marked.clear();
+                }
             }
             Err(e) if self.settings.edit.is_some() => {
                 self.settings.error = Some(format!("Not saved: {e:#}"));
@@ -817,28 +856,9 @@ impl Workspace {
             SavePosition::new(row, id).for_single_frame().finish()
         };
         let mut panel = Flex::column()
-            .with_spacing(16.)
+            .with_spacing(14.)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
-        panel.add_child(
-            Flex::row()
-                .with_spacing(12.)
-                .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_child(
-                    ConstrainedBox::new(Icon::new("gear.svg", c.accent).finish())
-                        .with_width(24.)
-                        .with_height(24.)
-                        .finish(),
-                )
-                .with_child(Expanded::new(1., text("Settings", 24., c.fg)).finish())
-                .with_child(item(
-                    &self.settings.done,
-                    "settings_done",
-                    false,
-                    text("Done", 13., accent_ink),
-                    Action::Dismiss,
-                ))
-                .finish(),
-        );
+        panel.add_child(text("Settings", 26., c.fg));
         let mut navigation = Flex::row().with_spacing(4.);
         for (mouse, (page, label, id)) in self.settings.navigation.iter().zip([
             (Page::Theme, "Theme", "nav_theme"),
@@ -881,7 +901,7 @@ impl Workspace {
         };
         let mut col = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
-            .with_spacing(if self.settings.page == Page::Theme {
+            .with_spacing(if matches!(self.settings.page, Page::Theme | Page::Shell) {
                 10.
             } else {
                 14.
@@ -909,25 +929,16 @@ impl Workspace {
                             text(&binding, 13., c.fg),
                             Action::EditSetting(Field::HintShortcut),
                         ))
-                        .with_child(item(
-                            &self.settings.default_hint_shortcut,
-                            "default_hint_shortcut",
-                            false,
-                            text("Default", 12., c.fg),
-                            Action::Apply(Preferences {
-                                hint_shortcut: Default::default(),
-                                ..prefs.clone()
-                            }),
-                        ))
                         .finish(),
                 );
-                let help = if cfg!(target_os = "macos") {
-                    "Click the shortcut and press ⌘, Ctrl+Shift or Ctrl+Option with a letter."
+                let help = if !recording {
+                    "Display key labels for visible items in the workspace."
+                } else if cfg!(target_os = "macos") {
+                    "Use a letter with ⌘, Ctrl+Shift, or Ctrl+Option. Esc cancels."
                 } else {
-                    "Click the shortcut and press Ctrl+Shift or Ctrl+Alt with a letter."
+                    "Use a letter with Ctrl+Shift or Ctrl+Alt. Esc cancels."
                 };
                 col.add_child(text(help, 13., c.muted));
-                col.add_child(text("Press Esc to cancel.", 13., c.muted));
             }
             Page::Font => {
                 let mut fonts = Flex::row()
@@ -1032,7 +1043,7 @@ impl Workspace {
                             .finish(),
                     );
                     col.add_child(text(
-                        "Auto follows the font and size. Reset clears the adjustment.",
+                        "Automatic spacing follows the font and size.",
                         12.,
                         c.muted,
                     ));
@@ -1072,7 +1083,7 @@ impl Workspace {
                             .finish(),
                     );
                     col.add_child(text(
-                        "Character spacing adds space between columns without stretching glyphs.",
+                        "Adds space between columns without scaling glyphs.",
                         12.,
                         c.muted,
                     ));
@@ -1108,13 +1119,13 @@ impl Workspace {
                 if let Some((Field::Size, input)) = &self.settings.edit {
                     col.add_child(input_field(input, self.ui));
                     col.add_child(text(
-                        "Type 1200x720 (width x height). Return to save, Esc to cancel.",
+                        "Enter dimensions in points, e.g. 1200x720. Return applies; Esc cancels.",
                         12.,
                         c.muted,
                     ));
                 } else {
                     col.add_child(text(
-                        "Applies to new and restored windows. Open windows keep their size.",
+                        "New and restored windows open at this size.",
                         13.,
                         c.muted,
                     ));
@@ -1269,13 +1280,10 @@ impl Workspace {
                 col.add_child(links.finish());
             }
             Page::Shell => {
-                col.add_child(text("Startup shell", 17., c.fg));
-                col.add_child(text(
-                    "Applies to new windows, tabs and panes. Running shells stay open.",
-                    13.,
-                    c.muted,
-                ));
-                let mut shell_row = Flex::row().with_spacing(8.);
+                let mut shell_row = Flex::row()
+                    .with_spacing(8.)
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_child(Expanded::new(1., text("Startup shell", 17., c.fg)).finish());
                 let fish = [
                     "/opt/homebrew/bin/fish",
                     "/usr/local/bin/fish",
@@ -1321,19 +1329,12 @@ impl Workspace {
                 if let Some((Field::Shell, input)) = &self.settings.edit {
                     col.add_child(input_field(input, self.mono));
                     col.add_child(text(
-                        "Enter an absolute executable path. Return to save, Esc to cancel.",
+                        "Enter an absolute path to the shell. Return to apply, Esc to cancel.",
                         12.,
                         c.muted,
                     ));
-                } else {
-                    col.add_child(text(
-                        prefs
-                            .shell
-                            .as_deref()
-                            .unwrap_or("Uses the system default login shell"),
-                        13.,
-                        c.muted,
-                    ));
+                } else if let Some(path) = &prefs.shell {
+                    col.add_child(text(path, 13., c.muted));
                 }
                 if prefs.shell.is_some() {
                     col.add_child(
@@ -1356,12 +1357,17 @@ impl Workspace {
                             .finish(),
                     );
                 }
-                col.add_child(text("Session Persistence", 17., c.fg));
-                col.add_child(text(
-                    "Keep terminal sessions alive after quitting fterm.",
-                    13.,
-                    c.muted,
-                ));
+                col.add_child(
+                    Flex::column()
+                        .with_spacing(4.)
+                        .with_child(text("Session Persistence", 17., c.fg))
+                        .with_child(text(
+                            "Keep terminal sessions alive after quitting fterm.",
+                            13.,
+                            c.muted,
+                        ))
+                        .finish(),
+                );
                 for (mouse, (mode, id, label, description)) in
                     self.settings.session_persistence.iter().zip([
                         (
@@ -1429,23 +1435,55 @@ impl Workspace {
         if let Some(error) = &self.settings.error {
             panel.add_child(text(error, 12., c.fg));
         }
-        if self.settings.page != Page::About {
-            panel.add_child(
-                Flex::row()
-                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                    .with_child(
-                        Expanded::new(1., text("Changes are saved locally", 12., c.muted)).finish(),
-                    )
-                    .with_child(item(
-                        &self.settings.reset,
-                        "reset_settings",
-                        false,
-                        text("Restore all defaults", 12., c.fg),
-                        Action::Apply(Preferences::default()),
-                    ))
-                    .finish(),
-            );
+        let page = self.settings.page;
+        let restore_label = match page {
+            Page::Theme => Some("Restore Default Theme"),
+            Page::Font => Some("Restore Font Defaults"),
+            Page::Window => Some("Restore Window Defaults"),
+            Page::Shell => Some("Restore Shell Defaults"),
+            Page::Shortcuts => Some("Restore Default Shortcuts"),
+            Page::About => None,
+        };
+        let mut footer = Flex::row()
+            .with_main_axis_size(MainAxisSize::Max)
+            .with_main_axis_alignment(if restore_label.is_some() {
+                MainAxisAlignment::SpaceBetween
+            } else {
+                MainAxisAlignment::End
+            })
+            .with_cross_axis_alignment(CrossAxisAlignment::Center);
+        if let Some(label) = restore_label {
+            footer.add_child(item(
+                &self.settings.reset,
+                "restore_page_defaults",
+                false,
+                text(label, 13., c.fg),
+                Action::RestorePageDefaults(page),
+            ));
         }
+        footer.add_child(item(
+            &self.settings.done,
+            "settings_done",
+            false,
+            text("Done", 13., accent_ink),
+            Action::Dismiss,
+        ));
+        panel.add_child(
+            Flex::column()
+                .with_spacing(8.)
+                .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+                .with_child(
+                    ConstrainedBox::new(
+                        Rect::new()
+                            .with_background(Fill::Solid(c.overlay(36)))
+                            .finish(),
+                    )
+                    .with_height(1.)
+                    .finish(),
+                )
+                .with_child(footer.finish())
+                .finish(),
+        );
         ConstrainedBox::new(
             Container::new(panel.finish())
                 .with_uniform_padding(24.)
@@ -1464,6 +1502,61 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_a_page_preserves_preferences_outside_it() {
+        let prefs = Preferences {
+            theme: Theme::Dracula,
+            font_family: "Custom Mono".into(),
+            font_size: 20,
+            line_spacing: LineSpacing::Fixed(4),
+            character_spacing: 2,
+            window_size: [1200, 720],
+            notify_on_bell: true,
+            shell: Some("/bin/sh".into()),
+            login_shell: false,
+            session_persistence: SessionPersistence::Disabled,
+            hint_shortcut: warpui::keymap::Keystroke::parse("ctrl-shift-K")
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            sidebar_size: SidebarSize::Large,
+            ..Preferences::default()
+        };
+        let original = serde_json::to_value(&prefs).unwrap();
+        let defaults = serde_json::to_value(Preferences::default()).unwrap();
+        let pages: [(Page, &[&str]); 5] = [
+            (Page::Theme, &["theme"]),
+            (
+                Page::Font,
+                &[
+                    "font_family",
+                    "font_size",
+                    "line_spacing",
+                    "character_spacing",
+                ],
+            ),
+            (Page::Window, &["window_size", "notify_on_bell"]),
+            (
+                Page::Shell,
+                &["shell", "login_shell", "session_persistence"],
+            ),
+            (Page::Shortcuts, &["hint_shortcut"]),
+        ];
+        for (page, fields) in pages {
+            let mut expected = original.clone();
+            for &field in fields {
+                expected[field] = defaults[field].clone();
+            }
+            let restored = prefs.with_page_defaults(page).unwrap();
+            assert_eq!(
+                serde_json::to_value(restored).unwrap(),
+                expected,
+                "{page:?}"
+            );
+        }
+        assert!(prefs.with_page_defaults(Page::About).is_none());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

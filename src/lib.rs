@@ -113,6 +113,7 @@ enum Action {
     ConfirmClose,
     Settings,
     Apply(Preferences),
+    RestorePageDefaults(settings::Page),
     EditSetting(settings::Field),
     ToggleFonts,
     SettingsPage(settings::Page),
@@ -2344,6 +2345,7 @@ impl TypedActionView for Workspace {
                 self.show_settings();
             }
             Action::Apply(ref prefs) => self.save_preferences(prefs.clone(), ctx),
+            Action::RestorePageDefaults(page) => self.restore_page_defaults(page, ctx),
             Action::ToggleFonts => self.toggle_fonts(),
             Action::SettingsPage(page) => self.select_settings_page(page),
             Action::OpenAboutLink(url) => {

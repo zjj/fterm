@@ -182,8 +182,9 @@ pub fn run() -> anyhow::Result<()> {
                 assert!(ctx.element_position_by_id_at_last_frame(id,"font_picker").is_none());
                 let bounds = |name| ctx.element_position_by_id_at_last_frame(id, name).unwrap();
                 let last = bounds("Gruvbox Light");
-                let footer = bounds("reset_settings");
+                let footer = bounds("restore_page_defaults");
                 assert!(last.origin_y() + last.height() <= footer.origin_y(), "theme cards overlap the footer");
+                assert!(footer.origin_x() + footer.width() < bounds("settings_done").origin_x());
                 if let Some(path) = std::env::var_os("FTERM_THEME_FRAME") {
                     ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(Box::new(move |mut frame| {
                         frame.ensure_rgba();
@@ -220,7 +221,7 @@ pub fn run() -> anyhow::Result<()> {
             });
             wait().await;
             assert_eq!(saved_hint(), custom);
-            app.update(|ctx| choose(ctx, id, "default_hint_shortcut"));
+            app.update(|ctx| choose(ctx, id, "restore_page_defaults"));
             wait().await;
             assert_eq!(saved_hint()["key"], "j");
             app.update(|ctx| choose(ctx, id, "nav_font"));
@@ -271,7 +272,7 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             let automatic: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
             assert_eq!(automatic["line_spacing"]["adjustment"],0);
-            app.update(|ctx|choose(ctx,id,"reset_settings"));
+            app.update(|ctx|choose(ctx,id,"restore_page_defaults"));
             wait().await;
             app.update(|ctx|choose(ctx,id,"nav_shell"));
             wait().await;
@@ -829,7 +830,7 @@ pub fn run() -> anyhow::Result<()> {
                 let title=ctx.element_position_by_id_at_last_frame(size_window,"about_title").unwrap();
                 let icon=ctx.element_position_by_id_at_last_frame(size_window,"about_icon").unwrap();
                 assert!(icon.origin_x()+icon.width()<title.origin_x());
-                assert!(ctx.element_position_by_id_at_last_frame(size_window,"reset_settings").is_none());
+                assert!(ctx.element_position_by_id_at_last_frame(size_window,"restore_page_defaults").is_none());
                 for link in ["about_github", "about_issue"] {
                     assert!(ctx.element_position_by_id_at_last_frame(size_window,link).is_some());
                 }
@@ -863,6 +864,9 @@ pub fn run() -> anyhow::Result<()> {
             assert_eq!(saved["shell"],"/bin/bash");
             let (tx,rx)=async_channel::bounded(1);
             app.update(|ctx|{
+                let bounds = |name| ctx.element_position_by_id_at_last_frame(size_window, name).unwrap();
+                let disabled = bounds("session_persistence_disabled");
+                assert!(disabled.origin_y() + disabled.height() <= bounds("restore_page_defaults").origin_y(), "shell options overlap the footer");
                 ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(Box::new(move|frame|tx.try_send(frame).unwrap()));
                 if let Some(path)=std::env::var_os("FTERM_SETTINGS_FRAME") {
                     ctx.windows().platform_window(size_window).unwrap().as_ctx().request_frame_capture(Box::new(move|mut frame|{
@@ -937,14 +941,22 @@ pub fn run() -> anyhow::Result<()> {
                 choose(ctx,size_window,"preferences");
             });
             wait().await;
-            app.update(|ctx|choose(ctx,size_window,"reset_settings"));
+            app.update(|ctx|choose(ctx,size_window,"restore_page_defaults"));
+            wait().await;
+            let reset: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+            assert_eq!(reset["theme"],"light");
+            assert_eq!(reset["session_persistence"],"auto");
+            assert_eq!(reset["login_shell"],true);
+            assert!(reset["shell"].is_null());
+            app.update(|ctx|choose(ctx,size_window,"session_persistence_disabled"));
+            wait().await;
+            app.update(|ctx|choose(ctx,size_window,"nav_theme"));
+            wait().await;
+            app.update(|ctx|choose(ctx,size_window,"restore_page_defaults"));
             wait().await;
             let reset: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
             assert_eq!(reset["theme"],"classic");
-            assert_eq!(reset["session_persistence"],"auto");
-            app.update(|ctx|choose(ctx,size_window,"session_persistence_disabled"));
-            wait().await;
-            assert!(reset["shell"].is_null());
+            assert_eq!(reset["session_persistence"],"disabled");
             let normal=app.update(|ctx|ctx.window_ids().find(|w|*w!=id && *w!=size_window).unwrap());
             app.update(|ctx|{
                 for e in [Event::TypedCharacters{chars:"cd /private/tmp".into()},key("enter")] {
@@ -1000,8 +1012,6 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             let prefs: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
             assert_eq!(prefs["notify_on_bell"],true);
-            app.update(|ctx|choose(ctx,size_window,"notify_on_bell"));
-            wait().await;
             app.update(|ctx|choose(ctx,size_window,"window_size"));
             wait().await;
             app.update(|ctx|{
@@ -1032,10 +1042,12 @@ pub fn run() -> anyhow::Result<()> {
                 let ((w,h),width,height)=rx.try_recv().unwrap();
                 assert_eq!((width as f32,height as f32),(w as f32*scale,h as f32*scale));
             }
-            app.update(|ctx|choose(ctx,size_window,"default_size"));
+            app.update(|ctx|choose(ctx,size_window,"restore_page_defaults"));
             wait().await;
             let defaults: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
             assert_eq!(defaults["window_size"],serde_json::json!([1040,660]));
+            assert_eq!(defaults["notify_on_bell"],false);
+            assert_eq!(defaults["session_persistence"],"disabled");
             let active=app.update(|ctx|{
                 let active=ctx.windows().active_window();
                 ctx.terminate_app(TerminationMode::Cancellable,None);
