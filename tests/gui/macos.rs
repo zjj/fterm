@@ -198,6 +198,16 @@ pub fn run() -> anyhow::Result<()> {
                 choose(ctx,id,"nav_shortcuts");
             });
             wait().await;
+            if let Some(path) = std::env::var_os("FTERM_SHORTCUTS_FRAME") {
+                app.update(|ctx| {
+                    ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(Box::new(move |mut frame| {
+                        frame.ensure_rgba();
+                        image::save_buffer(path,&frame.data,frame.width,frame.height,image::ColorType::Rgba8).unwrap();
+                    }));
+                    ctx.invalidate_all_views();
+                });
+                wait().await;
+            }
             app.update(|ctx| choose(ctx, id, "hint_shortcut"));
             wait().await;
             let saved_hint = || {
@@ -224,6 +234,37 @@ pub fn run() -> anyhow::Result<()> {
             app.update(|ctx| choose(ctx, id, "restore_page_defaults"));
             wait().await;
             assert_eq!(saved_hint()["key"], "j");
+            let (nav, done) = app.update(|ctx| {
+                let bounds = |name| ctx.element_position_by_id_at_last_frame(id, name).unwrap();
+                let nav = bounds("nav_shortcuts");
+                let done = bounds("settings_done");
+                let shortcuts = bounds("shortcut_group_Customizable");
+                let tabs = bounds("shortcut_group_Tabs & Panes");
+                let mouse = bounds("shortcut_group_Mouse Shortcuts");
+                assert!(shortcuts.origin_y() > nav.origin_y() + nav.height());
+                assert!(tabs.origin_y() + tabs.height() < done.origin_y());
+                assert!(mouse.origin_y() > done.origin_y());
+                assert!(ctx.simulate_window_event(
+                    Event::ScrollWheel {
+                        position: shortcuts.center(),
+                        delta: vec2f(0., -4000.),
+                        precise: true,
+                        modifiers: Default::default(),
+                    },
+                    id,
+                    ctx.presenter(id).unwrap(),
+                ));
+                (nav, done)
+            });
+            wait().await;
+            app.update(|ctx| {
+                let bounds = |name| ctx.element_position_by_id_at_last_frame(id, name).unwrap();
+                assert_eq!(bounds("nav_shortcuts"), nav);
+                assert_eq!(bounds("settings_done"), done);
+                let mouse = bounds("shortcut_group_Mouse Shortcuts");
+                assert!(mouse.origin_y() >= nav.origin_y() + nav.height());
+                assert!(mouse.origin_y() + mouse.height() < done.origin_y());
+            });
             app.update(|ctx| choose(ctx, id, "nav_font"));
             wait().await;
             app.update(|ctx|choose(ctx,id,"font_picker"));

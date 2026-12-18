@@ -84,7 +84,7 @@ impl Shortcut {
     }
 
     pub(super) fn displayed(&self) -> String {
-        self.0.displayed()
+        crate::shortcuts::key_label(&self.0)
     }
 }
 

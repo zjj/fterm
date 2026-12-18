@@ -117,6 +117,8 @@ Linux Wayland 下，可用 `./target/debug/fterm --borderless` 启动，不显�
 
 ## 常用快捷键
 
+在 **Settings → Shortcuts** 可查看当前平台的完整 fterm 快捷键列表，包括文本输入、终端查找和 tmux 操作。
+
 | 操作 | macOS | Linux |
 | --- | --- | --- |
 | 新建窗口 / 标签 | `⌘N` / `⌘T` | `Ctrl+Shift+N` / `Ctrl+Shift+T` |

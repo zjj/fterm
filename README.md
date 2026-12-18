@@ -117,6 +117,8 @@ By default, `make dmg` packages an ad hoc-signed app. To distribute it publicly 
 
 ## Common keyboard shortcuts
 
+Open **Settings → Shortcuts** for the complete fterm shortcut reference for your platform, including text fields, terminal search, and tmux.
+
 | Action | macOS | Linux |
 | --- | --- | --- |
 | New window / tab | `⌘N` / `⌘T` | `Ctrl+Shift+N` / `Ctrl+Shift+T` |

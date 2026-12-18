@@ -22,6 +22,7 @@ use warpui::{
 };
 
 use crate::settings::{Colors, Preferences, SidebarSize};
+use crate::shortcuts::AppChord;
 use crate::ssh;
 use crate::workspace::{self, WorkspaceConfig, WorkspaceId};
 
@@ -2830,7 +2831,7 @@ impl Workspace {
                 0,
                 "Copy",
                 false,
-                Action::Key(crate::clipboard_shortcut("c"), None),
+                Action::Key(AppChord::Primary.keystroke("c"), None),
             ));
         } else {
             col.add_child(self.option(0, "Select all", false, Action::SelectAll));
@@ -2839,7 +2840,7 @@ impl Workspace {
             1,
             "Paste",
             false,
-            Action::Key(crate::clipboard_shortcut("v"), None),
+            Action::Key(AppChord::Primary.keystroke("v"), None),
         ));
         col.add_child(self.option(
             2,

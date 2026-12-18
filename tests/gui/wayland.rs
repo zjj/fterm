@@ -403,6 +403,31 @@ pub fn run() -> anyhow::Result<()> {
                     let prefs: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
                     prefs["hint_shortcut"]["key"] == "j"
                 }).await;
+                let (nav, done) = app.update(|ctx| {
+                    let bounds = |name| ctx.element_position_by_id_at_last_frame(window_id, name).unwrap();
+                    let nav = bounds("nav_shortcuts");
+                    let done = bounds("settings_done");
+                    assert!(bounds("shortcut_group_Mouse Shortcuts").origin_y() > done.origin_y());
+                    assert!(ctx.simulate_window_event(
+                        Event::ScrollWheel {
+                            position: bounds("shortcut_group_Customizable").center(),
+                            delta: vec2f(0., -4000.),
+                            precise: true,
+                            modifiers: Default::default(),
+                        },
+                        window_id,
+                        ctx.presenter(window_id).unwrap(),
+                    ));
+                    (nav, done)
+                });
+                wait_for(|| app.update(|ctx| {
+                    let bounds = |name| ctx.element_position_by_id_at_last_frame(window_id, name).unwrap();
+                    let mouse = bounds("shortcut_group_Mouse Shortcuts");
+                    mouse.origin_y() > nav.origin_y() + nav.height()
+                        && mouse.origin_y() + mouse.height() < done.origin_y()
+                        && bounds("nav_shortcuts") == nav
+                        && bounds("settings_done") == done
+                })).await;
                 app.update(|ctx| click(ctx, window_id, "settings_done"));
                 wait_for(|| app.update(|ctx| !visible(ctx, window_id, "popup"))).await;
                 app.update(|ctx| {

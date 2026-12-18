@@ -2,7 +2,7 @@
 mod ansi;
 
 use crate::{
-    Action, Workspace,
+    Action, Workspace, shortcuts,
     sidebar::{CopyableText, Menu},
 };
 use alacritty_terminal::tty;
@@ -909,19 +909,50 @@ impl Workspace {
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
         match self.settings.page {
             Page::Shortcuts => {
+                let group = |name| {
+                    Flex::column()
+                        .with_spacing(6.)
+                        .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+                        .with_child(
+                            SavePosition::new(
+                                text(name, 16., c.fg),
+                                &format!("shortcut_group_{name}"),
+                            )
+                            .for_single_frame()
+                            .finish(),
+                        )
+                };
+                let row = |label| {
+                    Flex::row()
+                        .with_spacing(6.)
+                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                        .with_child(Expanded::new(1., text(label, 13., c.fg)).finish())
+                };
+                let with_rows = |mut section: Flex, rows: shortcuts::Rows| {
+                    for &(label, bindings) in rows {
+                        let mut entry = row(label);
+                        for binding in bindings {
+                            entry.add_child(
+                                Container::new(text(&binding.displayed(), 12., c.fg))
+                                    .with_horizontal_padding(8.)
+                                    .with_vertical_padding(4.)
+                                    .with_corner_radius(radius(5.))
+                                    .with_background_color(c.overlay(11))
+                                    .finish(),
+                            );
+                        }
+                        section.add_child(entry.finish());
+                    }
+                    section.finish()
+                };
                 let recording = matches!(self.settings.edit, Some((Field::HintShortcut, _)));
                 let binding = if recording {
                     "Press shortcut…".to_owned()
                 } else {
                     prefs.hint_shortcut.displayed()
                 };
-                col.add_child(
-                    Flex::row()
-                        .with_spacing(8.)
-                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                        .with_child(
-                            Expanded::new(1., text("Show keyboard hints", 17., c.fg)).finish(),
-                        )
+                let mut hints = group("Customizable").with_child(
+                    row("Show keyboard hints")
                         .with_child(item(
                             &self.settings.hint_shortcut,
                             "hint_shortcut",
@@ -931,14 +962,18 @@ impl Workspace {
                         ))
                         .finish(),
                 );
-                let help = if !recording {
-                    "Display key labels for visible items in the workspace."
-                } else if cfg!(target_os = "macos") {
-                    "Use a letter with ⌘, Ctrl+Shift, or Ctrl+Option. Esc cancels."
-                } else {
-                    "Use a letter with Ctrl+Shift or Ctrl+Alt. Esc cancels."
-                };
-                col.add_child(text(help, 13., c.muted));
+                if recording {
+                    let help = if cfg!(target_os = "macos") {
+                        "Use a letter with ⌘, Ctrl+Shift, or Ctrl+Option. Esc cancels."
+                    } else {
+                        "Use a letter with Ctrl+Shift or Ctrl+Alt. Esc cancels."
+                    };
+                    hints.add_child(text(help, 13., c.muted));
+                }
+                col.add_child(hints.finish());
+                for &(name, rows) in shortcuts::GROUPS {
+                    col.add_child(with_rows(group(name), rows));
+                }
             }
             Page::Font => {
                 let mut fonts = Flex::row()

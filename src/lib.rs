@@ -13,6 +13,7 @@ pub use settings::install as install_settings;
 #[cfg(target_os = "macos")]
 #[path = "../vendor/alacritty/alacritty/src/macos/proc.rs"]
 mod proc;
+mod shortcuts;
 mod sidebar;
 mod ssh;
 #[path = "../vendor/warp/app/src/workspace/tab_group.rs"]
@@ -2637,17 +2638,6 @@ fn is_app_shortcut(key: &Keystroke) -> bool {
     }
 }
 
-fn clipboard_shortcut(key: &str) -> Keystroke {
-    let binding = if cfg!(target_os = "macos") {
-        format!("cmd-{key}")
-    } else {
-        format!("ctrl-shift-{}", key.to_ascii_uppercase())
-    };
-    let mut shortcut = Keystroke::parse(binding).expect("valid clipboard shortcut");
-    shortcut.key.make_ascii_lowercase();
-    shortcut
-}
-
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn wayland_shortcuts_leave_terminal_control_keys_available() {
@@ -2657,7 +2647,9 @@ fn wayland_shortcuts_leave_terminal_control_keys_available() {
         ));
     }
     for key in ["c", "v"] {
-        assert!(is_app_shortcut(&clipboard_shortcut(key)));
+        assert!(is_app_shortcut(
+            &shortcuts::AppChord::Primary.keystroke(key)
+        ));
     }
 }
 

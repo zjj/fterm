@@ -97,7 +97,7 @@ Settings → Shell → **Session Persistence**（`session_persistence`）默认 
 
 Settings → Window → **Notify when a background terminal rings**（`notify_on_bell`）默认关闭。开启后，每个标签首次变为未读时发送一条无声系统通知，只显示工作区与标签名称及固定正文；点击通知激活对应窗口和标签。未读期间不重复通知。macOS 需运行应用包并授权，Linux 使用本地 D-Bus 桌面通知服务。权限或服务不可用时仍显示侧栏标记，不弹出应用内错误。
 
-Settings → Shortcuts → Show keyboard hints 显示当前快捷键（默认 macOS `⌘⇧J`，Linux `Ctrl+Shift+J`）。点击后按新组合立即保存到 `settings.json` 并同步所有窗口，Esc 取消，Restore Default Shortcuts 恢复默认键。使用 Ctrl+Shift 或 Ctrl+Alt 加英文字母，macOS 也支持含 ⌘ 的字母组合。与 fterm 已有快捷键冲突时提示重试，不覆盖原设置。
+Settings → Shortcuts 按用途列出当前平台的 fterm 快捷键，包括应用、标签和窗格、终端查找、文本输入、对话框、tmux 前缀及带修饰键的鼠标操作。固定键位仅供查看，不包含 Shell 和终端程序自身的绑定。Show keyboard hints 显示当前快捷键（默认 macOS `⌘⇧J`，Linux `Ctrl+Shift+J`）。点击后按新组合立即保存到 `settings.json` 并同步所有窗口，Esc 取消，Restore Default Shortcuts 恢复默认键。使用 Ctrl+Shift 或 Ctrl+Alt 加英文字母，macOS 也支持含 ⌘ 的字母组合。与 fterm 已有快捷键冲突时提示重试，不覆盖原设置。
 
 在 Settings → Window → New window size 点击当前尺寸，输入 `1200x720`，回车保存、Esc 取消。宽 640–8192、高 400–8192，单位为 macOS 逻辑点。Default 单独恢复 1040×660。仅影响新建和启动时恢复的窗口，不调整已有窗口，也不记忆拖动后的大小。
 
