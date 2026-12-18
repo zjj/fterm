@@ -729,6 +729,10 @@ fn approve(ctx: &mut AppContext, window: Option<WindowId>, system: bool) -> Appr
 
 pub(super) fn callbacks() -> AppCallbacks {
     AppCallbacks {
+        on_active_window_changed: Some(Box::new(crate::bell::activated)),
+        on_become_active: Some(Box::new(crate::bell::activated)),
+        #[cfg(target_os = "macos")]
+        on_notification_clicked: Some(Box::new(crate::bell::clicked)),
         on_new_window_requested: Some(Box::new(|ctx| open(ctx, None, false))),
         on_should_close_window: Some(Box::new(|id, ctx| approve(ctx, Some(id), false))),
         on_should_terminate_app: Some(Box::new(|source, ctx| {

@@ -1,7 +1,9 @@
 mod about;
+mod bell;
 mod grid;
 mod hints;
 mod input;
+mod links;
 mod native;
 mod panes;
 mod picker;
@@ -143,7 +145,8 @@ enum Action {
     Key(Keystroke, Option<String>),
     Text(String),
     Marked(String, usize),
-    Mouse(u64, f32, f32, Pointer, bool),
+    HoverLink(u64, Option<links::Hit>),
+    Mouse(u64, f32, f32, Pointer, bool, bool),
     ZoomPane(u64, f32, bool),
 }
 
@@ -212,6 +215,7 @@ struct Disclosure {
 }
 
 struct Tab {
+    bell: bell::Bell,
     pane_list: Disclosure,
     id: u64,
     root: PaneNode,
@@ -299,6 +303,7 @@ struct Workspace {
     active: u64,
     panel: Panel,
     grid_pressed: Option<u64>,
+    link: Option<links::Hit>,
     resizing: Option<warpui::EntityId>,
     ui: FamilyId,
     mono: FamilyId,
@@ -464,6 +469,7 @@ fn open_window(
             next: 1,
             panel: Panel::default(),
             grid_pressed: None,
+            link: None,
             resizing: None,
             ui,
             mono,
@@ -520,9 +526,17 @@ fn event_sender(
     ctx.spawn_stream_local(
         events,
         move |view: &mut Workspace, (id, event), ctx| {
+            if matches!(event, Event::Bell) {
+                view.ring(source, id, ctx);
+                return;
+            }
+            let exited = matches!(event, Event::Exit);
             view.in_source(source, |view, foreground| {
                 view.on_event(id, event, ctx, foreground)
-            })
+            });
+            if exited {
+                view.read_current(ctx);
+            }
         },
         |_, _| {},
     );
@@ -573,6 +587,7 @@ impl Workspace {
     }
 
     fn reset_terminal_ui(&mut self) {
+        self.link = None;
         self.tmux_prefix = false;
         self.find = None;
         self.grid_pressed = None;
@@ -653,6 +668,14 @@ impl Workspace {
         };
         let is_remote = remote.is_some();
         let (client, updates) = tmux::Client::start(&workspace.socket(), target, remote, directory);
+        if !is_remote
+            && let Err(err) = client
+                .commands()
+                .send("refresh-client -B 'fterm-cwd:%*:#{pane_current_path}'".into())
+        {
+            self.panel
+                .report_error(format!("Cannot track tmux directories: {err}"));
+        }
         let source = Source {
             workspace,
             connection: self.next_source,
@@ -730,6 +753,7 @@ impl Workspace {
                 }
             }
             self.parked.remove(&source);
+            self.read_current(ctx);
             self.refresh_sessions(source.workspace, ctx);
             ctx.notify();
             return;
@@ -761,7 +785,26 @@ impl Workspace {
             }
             tmux::Update::Windows(windows) => {
                 self.sync_tmux(windows, foreground);
+                if foreground {
+                    self.read_current(ctx);
+                }
                 ctx.notify();
+                return;
+            }
+            tmux::Update::History(id, mut grid) => {
+                if let Some(i) = self.owner(id) {
+                    let session = &self.tabs[i].pane(id).session;
+                    let GridSize(cols, rows, _) = session.size.get();
+                    grid.resize(true, rows, cols);
+                    *session.grid.lock().grid_mut() = *grid;
+                }
+                return;
+            }
+            tmux::Update::Directory(id, path) => {
+                if let Some(i) = self.owner(id) {
+                    self.tabs[i].pane(id).session.update_tmux_directory(path);
+                    self.on_event(id, Event::Wakeup, ctx, foreground);
+                }
                 return;
             }
             tmux::Update::Output(id, bytes) => {
@@ -784,6 +827,19 @@ impl Workspace {
         let Some(tmux) = &self.tmux else { return };
         let commands = tmux.client.commands();
         let previous = self.current_pane().map(|pane| pane.id);
+        let retained: std::collections::HashSet<_> = windows
+            .iter()
+            .flat_map(|window| window.panes.iter().map(move |pane| (window.id, pane.id)))
+            .collect();
+        for tab in &mut self.tabs {
+            if tab
+                .panes
+                .iter()
+                .any(|pane| !retained.contains(&(tab.id, pane.id)))
+            {
+                tab.bell.clear();
+            }
+        }
         let mut panes: HashMap<_, _> = self
             .tabs
             .iter_mut()
@@ -866,6 +922,7 @@ impl Workspace {
                 self.tabs.insert(
                     i,
                     Tab {
+                        bell: Default::default(),
                         pane_list: self.panel.pane_list(),
                         id: window.id,
                         root: PaneNode::from_tmux(&window.layout),
@@ -1029,6 +1086,7 @@ impl Workspace {
         }
     }
     fn select(&mut self, id: u64) {
+        self.link = None;
         self.find = None;
         let Some(i) = self.index(id) else { return };
         if let Some(g) = self.tabs[i].group.and_then(|g| self.group_mut(g)) {
@@ -1296,6 +1354,7 @@ impl Workspace {
         self.tabs.insert(
             index,
             Tab {
+                bell: Default::default(),
                 pane_list: self.panel.pane_list(),
                 id,
                 root: PaneNode::Leaf(id),
@@ -1345,6 +1404,7 @@ impl Workspace {
         }
         let tab = &mut self.tabs[i];
         let focused = tab.focused == id;
+        tab.bell.clear();
         tab.remove_pane(id);
         if foreground && tab.id == self.active {
             self.panel.cancel();
@@ -1429,6 +1489,15 @@ impl Workspace {
         let tab = self.tabs[i].panes.iter_mut().find(|p| p.id == id).unwrap();
         match event {
             Event::Wakeup => {
+                if visible
+                    && let Some(hit) = &mut self.link
+                    && hit.valid
+                    && hit.pane == id
+                    && !hit.unchanged(&tab.session)
+                {
+                    hit.valid = false;
+                    ctx.notify();
+                }
                 let mut directory_changed = false;
                 if let Some(cwd) = tab.session.directory()
                     && tab.directory.as_ref() != Some(&cwd)
@@ -1914,6 +1983,15 @@ impl View for Workspace {
 impl TypedActionView for Workspace {
     type Action = Action;
     fn handle_action(&mut self, action: &Action, ctx: &mut ViewContext<Self>) {
+        if let Action::HoverLink(id, hit) = action {
+            if (hit.is_some() || self.link.as_ref().is_some_and(|old| old.pane == *id))
+                && self.link != *hit
+            {
+                self.link = hit.clone();
+                ctx.notify();
+            }
+            return;
+        }
         if self.hints.is_some() && !self.can_hint() {
             self.hints = None;
         }
@@ -2212,7 +2290,7 @@ impl TypedActionView for Workspace {
                         .report_error(format!("Cannot resize terminal font: {err}")),
                 }
             }
-            Action::Mouse(id, x, y, event, shift) => {
+            Action::Mouse(id, x, y, event, shift, open) => {
                 if self.panel.menu.is_some() {
                     return;
                 }
@@ -2243,6 +2321,28 @@ impl TypedActionView for Workspace {
                     }
                 }
                 let t = self.tabs[i].pane(id);
+                if open {
+                    let previous = self.link.take().filter(|hit| hit.pane == id);
+                    let current = t.session.link_at(id, vec2f(x, y));
+                    if previous.is_some() || current.is_some() {
+                        self.grid_pressed = None;
+                        match current {
+                            Some(hit) if previous.as_ref().is_none_or(|old| old.matches(&hit)) => {
+                                hit.open(ctx)
+                            }
+                            _ => self
+                                .panel
+                                .report_error("The link is no longer available.".into()),
+                        }
+                        ctx.notify();
+                        return;
+                    }
+                }
+                if matches!(event, Pointer::Scroll(_))
+                    && let Some(hit) = &mut self.link
+                {
+                    hit.valid = false;
+                }
                 match t.session.pointer(x, y, event, shift) {
                     Some(PointerAction::Copy(text)) => ctx.clipboard().write(ClipboardContent {
                         plain_text: text,
@@ -2297,6 +2397,7 @@ impl TypedActionView for Workspace {
                 self.panel_action(action)
             }
         }
+        self.read_current(ctx);
         ctx.notify();
     }
 }

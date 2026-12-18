@@ -212,17 +212,22 @@ pub fn run() -> anyhow::Result<()> {
         )
         .unwrap();
         fterm::install_settings(ctx, settings);
+        let link_file = dir.path().join("link target");
+        std::fs::write(&link_file, "").unwrap();
         // Use a solid terminal color unavailable in the normal UI to prove EGL actually drew.
         let shell = tty::Shell::new(
             "/bin/sh".into(),
             vec![
                 "-c".into(),
                 "until [ \"$(stty size | cut -d' ' -f2)\" -ge 8 ]; do sleep 0.05; done; \
+                 printf '\\033]8;;%s\\007' \"$2\"; \
                  printf '\\033[38;2;0;0;0;48;2;250;0;199m H │─── %s\\033[0m\\r\\n' '' '' '' ''; \
+                 printf '\\033]8;;\\007'; \
                  IFS= read -r line && printf '%s' \"$line\" > \"$1\"; read next"
                     .into(),
                 "fterm-gui".into(),
                 dir.path().join("input").to_str().unwrap().into(),
+                url::Url::from_file_path(&link_file).unwrap().into(),
             ],
         );
         fterm::open(ctx, Some(shell), false);
@@ -289,8 +294,42 @@ pub fn run() -> anyhow::Result<()> {
                     false
                 })
                 .await;
+                let position = app.update(|ctx| {
+                    let position = ctx.element_position_by_id_at_last_frame(window_id, "pane_1").unwrap().origin() + vec2f(26., 10.);
+                    ctx.simulate_window_event(Event::MouseMoved { position, cmd: false, shift: false, is_synthetic: false }, window_id, ctx.presenter(window_id).unwrap());
+                    position
+                });
+                wait_for(|| app.update(|ctx| visible(ctx, window_id, "terminal_link"))).await;
+                std::fs::remove_file(link_file).unwrap();
+                app.update(|ctx| {
+                    let modifiers = warpui::event::ModifiersState { ctrl: true, ..Default::default() };
+                    for event in [
+                        Event::LeftMouseDown { position, modifiers, click_count: 1, is_first_mouse: false },
+                        Event::LeftMouseUp { position, modifiers },
+                    ] {
+                        ctx.simulate_window_event(event, window_id, ctx.presenter(window_id).unwrap());
+                    }
+                });
+                wait_for(|| app.update(|ctx| visible(ctx, window_id, "error_ok"))).await;
+                app.update(|ctx| click(ctx, window_id, "error_ok"));
+                wait_for(|| app.update(|ctx| !visible(ctx, window_id, "error_ok"))).await;
                 app.update(|ctx| click(ctx, window_id, "preferences"));
                 wait_for(|| app.update(|ctx| visible(ctx, window_id, "settings_done"))).await;
+                app.update(|ctx| click(ctx, window_id, "nav_window"));
+                wait_for(|| app.update(|ctx| visible(ctx, window_id, "notify_on_bell"))).await;
+                for enabled in [true, false] {
+                    let before = app.update(|ctx| {
+                        let button = ctx.element_position_by_id_at_last_frame(window_id, "notify_on_bell").unwrap();
+                        click(ctx, window_id, "notify_on_bell");
+                        button.width()
+                    });
+                    wait_for(|| {
+                        let prefs: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
+                        prefs["notify_on_bell"] == enabled && app.update(|ctx| {
+                            ctx.element_position_by_id_at_last_frame(window_id, "notify_on_bell").is_some_and(|button| button.width() != before)
+                        })
+                    }).await;
+                }
                 app.update(|ctx| click(ctx, window_id, "nav_about"));
                 wait_for(|| {
                     app.update(|ctx| {

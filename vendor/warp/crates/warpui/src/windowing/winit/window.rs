@@ -715,6 +715,16 @@ pub(super) struct Window {
     capture_callback: RefCell<Option<FrameCaptureCallback>>,
 }
 
+#[cfg(target_os = "linux")]
+pub fn native_window(window: &dyn platform::Window) -> Option<Arc<winit::window::Window>> {
+    let window = window.as_any().downcast_ref::<Window>()?;
+    window
+        .inner
+        .borrow()
+        .as_ref()
+        .map(|inner| inner.window.clone())
+}
+
 impl Window {
     pub fn new(callbacks: WindowCallbacks) -> Self {
         Self {

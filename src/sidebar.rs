@@ -9,6 +9,7 @@ const CHEVRON_SIZE: f32 = 12.;
 const DISCLOSURE_WIDTH: f32 = CHEVRON_SIZE + 2. * BUTTON_PADDING;
 const TREE_ICON_INSET: f32 = 2.;
 
+use crate::bell::Bell;
 use crate::input::{FormField, Input};
 use crate::{
     Action, Group, Pane, Source, Tab, TabGroup, Target, Workspace, panes::Direction, tmux,
@@ -57,7 +58,7 @@ impl DropTargetData for Target {
 struct TreeRows;
 
 enum TreeRow<'a> {
-    Group(&'a Group, bool),
+    Group(&'a Group, bool, bool),
     Tab(&'a Tab),
     CompactSession(&'a Tab, &'a MouseStateHandle),
 }
@@ -105,6 +106,25 @@ const FIELDS: [(Field, &str); 3] = [
 ];
 
 impl Tab {
+    fn sidebar_title(&self, field: Field) -> (Field, String) {
+        let split = self.tmux_split_count().is_some();
+        let primary =
+            if split || self.manual_title().is_some() || self.focused().field(field).is_none() {
+                Field::Command
+            } else {
+                field
+            };
+        let mut title = if primary == Field::Command {
+            self.title().to_owned()
+        } else {
+            self.focused().field(primary).unwrap_or_default()
+        };
+        if !split && self.panes.len() > 1 {
+            title = format!("{}  ·  {title}", self.panes.len());
+        }
+        (primary, title)
+    }
+
     fn tmux_split_count(&self) -> Option<usize> {
         (self.tmux_title.is_some() && self.panes.len() > 1).then_some(self.panes.len())
     }
@@ -1490,10 +1510,30 @@ impl Workspace {
         }
     }
 
+    pub(super) fn notification_title(&self, id: WorkspaceId, tab: &Tab) -> String {
+        let name = &self.panel.folder(id).workspace.name;
+        let title = match &self.tmux {
+            Some(tmux) if self.compact_session(&self.tabs, &self.groups) => tmux.name.clone(),
+            _ => tab.sidebar_title(self.panel.primary).1,
+        };
+        format!("{name} — {title}")
+    }
+
     fn folder_header(&self, folder: &Folder, collapsed: bool) -> Box<dyn Element> {
         let colors = self.colors;
         let scale = self.prefs.sidebar_size.factor();
         let id = folder.workspace.id;
+        let tabs = self
+            .tabs
+            .iter()
+            .filter(|_| self.workspace_id() == Some(id))
+            .chain(
+                self.parked
+                    .iter()
+                    .filter(|(source, _)| source.workspace == id)
+                    .flat_map(|(_, view)| &view.tabs),
+            );
+        let unread = Bell::folded(collapsed, tabs.map(|tab| &tab.bell));
         let active = self.workspace_id() == Some(id);
         let action = self.workspace_title_action(id);
         let name = &folder.workspace.name;
@@ -1527,7 +1567,12 @@ impl Workspace {
         let title = Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_spacing(6. * scale)
-            .with_child(icon(colors, "folder.svg", 16. * scale))
+            .with_child(self.tree_icon(
+                "folder.svg",
+                unread,
+                &folder.label,
+                &format!("workspace_{}", id.socket()),
+            ))
             .with_child(Expanded::new(1., text.copyable()).finish())
             .finish();
         let title = Hoverable::new(folder.label.clone(), move |state| {
@@ -1903,6 +1948,63 @@ impl Workspace {
             .with_vertical_padding(4.)
             .finish()
     }
+    fn tree_icon(
+        &self,
+        image: &'static str,
+        unread: bool,
+        mouse: &MouseStateHandle,
+        key: &str,
+    ) -> Box<dyn Element> {
+        let scale = self.prefs.sidebar_size.factor();
+        let icon = icon(self.colors, image, 16. * scale);
+        if !unread {
+            return icon;
+        }
+        let colors = self.colors;
+        let font = self.ui;
+        let dot = Text::new_inline("●", font, 10. * scale)
+            .with_color(colors.accent)
+            .finish();
+        let dot = if mouse.lock().unwrap().is_hovered() {
+            let label = Container::new(
+                Text::new_inline("Unread terminal bell", font, 12.)
+                    .with_color(colors.fg)
+                    .finish(),
+            )
+            .with_background_color(colors.bg)
+            .with_uniform_padding(6.)
+            .finish();
+            Stack::new()
+                .with_child(dot)
+                .with_positioned_overlay_child(
+                    label,
+                    OffsetPositioning::offset_from_parent(
+                        vec2f(4., -6.),
+                        ParentOffsetBounds::WindowByPosition,
+                        ParentAnchor::TopRight,
+                        ChildAnchor::BottomLeft,
+                    ),
+                )
+                .finish()
+        } else {
+            dot
+        };
+        Stack::new()
+            .with_child(icon)
+            .with_positioned_overlay_child(
+                SavePosition::new(dot, &format!("unread_{key}"))
+                    .for_single_frame()
+                    .finish(),
+                OffsetPositioning::offset_from_parent(
+                    vec2f(0., 2.),
+                    ParentOffsetBounds::WindowByPosition,
+                    ParentAnchor::TopRight,
+                    ChildAnchor::Center,
+                ),
+            )
+            .finish()
+    }
+
     fn row(
         &self,
         source: Source,
@@ -1914,12 +2016,13 @@ impl Workspace {
         let colors = self.colors;
         let foreground = self.source == Some(source);
         let scale = self.prefs.sidebar_size.factor();
-        let (target, tab, mouse, image) = match item {
-            TreeRow::Group(group, collapsed) => (
+        let (target, tab, mouse, image, unread) = match item {
+            TreeRow::Group(group, collapsed, unread) => (
                 Target::Group(group.data.id),
                 None,
                 &group.mouse,
                 chevron(collapsed),
+                unread,
             ),
             TreeRow::Tab(tab) => {
                 let image = if source.connection == 0 {
@@ -1927,11 +2030,21 @@ impl Workspace {
                 } else {
                     "window.svg"
                 };
-                (Target::Tab(tab.id), Some(tab), &tab.mouse, image)
+                (
+                    Target::Tab(tab.id),
+                    Some(tab),
+                    &tab.mouse,
+                    image,
+                    tab.bell.unread,
+                )
             }
-            TreeRow::CompactSession(tab, mouse) => {
-                (Target::Tab(tab.id), Some(tab), mouse, "tmux.svg")
-            }
+            TreeRow::CompactSession(tab, mouse) => (
+                Target::Tab(tab.id),
+                Some(tab),
+                mouse,
+                "tmux.svg",
+                tab.bell.unread,
+            ),
         };
         let expanded = self.panel.expanded && tab.is_some();
         let split_count = tab.and_then(Tab::tmux_split_count);
@@ -2005,16 +2118,22 @@ impl Workspace {
                 .with_color(colors.muted)
                 .copyable()
         });
+        let image = self.tree_icon(
+            image,
+            unread,
+            mouse,
+            &format!("{}_{target:?}", source.connection),
+        );
         let content = if !expanded && let Some(detail) = subtitle {
             Flex::row()
                 .with_spacing(8.)
                 .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_child(icon(colors, image, 16. * scale))
+                .with_child(image)
                 .with_child(Expanded::new(1., title).finish())
                 .with_child(ConstrainedBox::new(detail).with_max_width(70.).finish())
                 .finish()
         } else {
-            layout::compact_content(icon(colors, image, 16. * scale), title, subtitle)
+            layout::compact_content(image, title, subtitle)
         };
         let current = self.source;
         let scoped = move |action: Action| action.for_row(source, current);
@@ -2793,7 +2912,16 @@ impl Workspace {
                         && self.current().is_some_and(|a| a.group == t.group);
                     let header = self.row(
                         source,
-                        TreeRow::Group(g, collapsed),
+                        TreeRow::Group(
+                            g,
+                            collapsed,
+                            Bell::folded(
+                                collapsed,
+                                tabs.iter()
+                                    .filter(|tab| tab.group == t.group)
+                                    .map(|tab| &tab.bell),
+                            ),
+                        ),
                         active,
                         g.data.name.as_deref().unwrap_or("New Group"),
                         None,
@@ -2810,22 +2938,7 @@ impl Workspace {
             let pane = t.focused();
             let tmux_split = t.tmux_split_count().is_some();
             let show_field = |field| !tmux_split || field != Field::Directory;
-            let primary = if tmux_split
-                || t.manual_title().is_some()
-                || pane.field(self.panel.primary).is_none()
-            {
-                Field::Command
-            } else {
-                self.panel.primary
-            };
-            let mut title = if primary == Field::Command {
-                t.title().to_owned()
-            } else {
-                pane.field(primary).unwrap_or_default()
-            };
-            if !tmux_split && t.panes.len() > 1 {
-                title = format!("{}  ·  {title}", t.panes.len());
-            }
+            let (primary, title) = t.sidebar_title(self.panel.primary);
             let metadata = if self.panel.expanded {
                 FIELDS
                     .iter()
@@ -3003,8 +3116,22 @@ impl Workspace {
                         .with_color(colors.fg)
                         .with_clip(ClipConfig::ellipsis())
                         .copyable();
-                    let content =
-                        layout::compact_content(icon(colors, "tmux.svg", 16. * scale), label, None);
+                    let unread = view.as_ref().is_some_and(|v| {
+                        Bell::folded(
+                            !v.tmux.window_list.expanded(&self.panel),
+                            v.tabs.iter().map(|tab| &tab.bell),
+                        )
+                    });
+                    let content = layout::compact_content(
+                        self.tree_icon(
+                            "tmux.svg",
+                            unread,
+                            mouse,
+                            &format!("{}_session_{session}", id.socket()),
+                        ),
+                        label,
+                        None,
+                    );
                     let session = *session;
                     let row = Hoverable::new(mouse.clone(), move |state| {
                         layout::pane_row(

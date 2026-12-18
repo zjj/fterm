@@ -1,3 +1,11 @@
+use alacritty_terminal::{
+    Term,
+    event::VoidListener,
+    grid::{Dimensions, Grid},
+    term::Config,
+    term::cell::Cell,
+    vte::ansi::Processor,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -194,7 +202,7 @@ const SCREEN: &str = concat!(
     "#{cursor_x}|#{cursor_y}|#{alternate_on}|#{cursor_flag}|#{bracket_paste_flag}|",
     "#{keypad_cursor_flag}|#{keypad_flag}|#{insert_flag}|#{wrap_flag}|",
     "#{mouse_standard_flag}|#{mouse_button_flag}|#{mouse_all_flag}|",
-    "#{mouse_sgr_flag}|#{mouse_utf8_flag}",
+    "#{mouse_sgr_flag}|#{mouse_utf8_flag}|#{pane_width}|#{pane_height}|#{history_size}",
 );
 
 #[derive(Debug)]
@@ -209,6 +217,7 @@ pub(super) struct Pane {
 struct Screen {
     cursor: [usize; 2],
     modes: [Option<bool>; 12],
+    history: Option<Result<crate::GridSize>>,
 }
 
 impl Screen {
@@ -218,7 +227,10 @@ impl Screen {
         };
         // Older tmux versions expand unsupported mode formats to empty fields.
         let fields: Vec<_> = std::str::from_utf8(line)?.split('|').collect();
-        ensure!(fields.len() == 14, "Incomplete tmux screen record");
+        ensure!(
+            matches!(fields.len(), 14 | 17),
+            "Incomplete tmux screen record"
+        );
         let mut modes = [None; 12];
         for (mode, flag) in modes.iter_mut().zip(&fields[2..]) {
             *mode = match *flag {
@@ -229,6 +241,19 @@ impl Screen {
             };
         }
         Ok(Self {
+            history: match &fields[14..] {
+                [width, height, history]
+                    if modes[0] != Some(true) && !matches!(*history, "" | "0") =>
+                {
+                    Some(pane_size(width, height).and_then(|(width, height)| {
+                        history
+                            .parse::<usize>()
+                            .context("Invalid tmux history size")?;
+                        Ok(crate::GridSize(width, height, [0; 2]))
+                    }))
+                }
+                _ => None,
+            },
             cursor: [
                 fields[0].parse().context("Invalid tmux cursor column")?,
                 fields[1].parse().context("Invalid tmux cursor row")?,
@@ -264,6 +289,36 @@ impl Screen {
 }
 
 #[derive(Debug)]
+struct Snapshot {
+    screen: Screen,
+    visible: Vec<Vec<u8>>,
+    prefix: Vec<u8>,
+}
+
+fn history_grid(size: crate::GridSize, lines: Vec<Vec<u8>>) -> Result<Box<Grid<Cell>>> {
+    // -J joins soft wraps. Let Alacritty wrap them and evict old rows at its normal limit.
+    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let mut parser = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+    for (i, line) in lines.into_iter().enumerate() {
+        if i != 0 {
+            parser.advance(&mut term, b"\r\n");
+        }
+        let bytes = unescape(&line)?;
+        std::str::from_utf8(&bytes).context("Invalid tmux history text")?;
+        parser.advance(&mut term, &bytes);
+    }
+    ensure!(
+        term.history_size() > 0 && term.grid().cursor.point.line == term.bottommost_line(),
+        "Incomplete tmux history"
+    );
+    parser.advance(&mut term, b"\x1b[0m");
+    Ok(Box::new(std::mem::replace(
+        term.grid_mut(),
+        Grid::new(1, 1, 0),
+    )))
+}
+
+#[derive(Debug)]
 pub(super) struct Window {
     pub id: u64,
     pub active: bool,
@@ -284,6 +339,8 @@ pub(super) struct WindowTitle {
 pub(super) enum Update {
     Session(u64, String),
     Windows(Vec<Window>),
+    Directory(u64, std::path::PathBuf),
+    History(u64, Box<Grid<Cell>>),
     Output(u64, Vec<u8>),
     Error(String),
     Ended,
@@ -572,7 +629,8 @@ enum Request {
     List,
     Screen(u64),
     Capture(u64, Screen),
-    PendingEscape(u64, Vec<u8>),
+    PendingEscape(u64, Snapshot),
+    History(u64, Snapshot),
     Command,
     Guard,
     Layout,
@@ -614,7 +672,7 @@ fn drive(
     let mut frame: Option<(Vec<u8>, Vec<Vec<u8>>)> = None;
     let mut live = HashMap::<u64, PaneOutput>::new();
     let mut known = HashSet::new();
-    let mut capturing = HashSet::new();
+    let mut capturing = HashMap::<u64, Option<Vec<u8>>>::new();
     let mut attached = false;
     let mut client_size_only = false;
     let mut session = None;
@@ -641,7 +699,34 @@ fn drive(
                     let request = pending
                         .pop_front()
                         .context("Unexpected tmux command reply")?;
-                    if failed {
+                    if let Request::History(id, mut snapshot) = request {
+                        let buffered = capturing.remove(&id).flatten().unwrap_or_default();
+                        if known.contains(&id) {
+                            if let Some(size) = snapshot.screen.history.take() {
+                                let result = if failed {
+                                    Err(anyhow!("{}", String::from_utf8_lossy(&data.join(&b'\n'))))
+                                } else {
+                                    size.and_then(|size| history_grid(size, data))
+                                };
+                                match result {
+                                    Ok(grid) => {
+                                        publish(updates, Update::History(id, grid));
+                                        snapshot.visible.clear();
+                                    }
+                                    Err(err) => publish(
+                                        updates,
+                                        Update::Error(format!(
+                                            "Cannot restore history for tmux pane %{id}: {err}"
+                                        )),
+                                    ),
+                                }
+                            }
+                            let mut bytes = snapshot.screen.restore(snapshot.visible)?;
+                            bytes.extend(snapshot.prefix);
+                            bytes.extend(buffered);
+                            live.entry(id).or_default().publish(updates, id, bytes);
+                        }
+                    } else if failed {
                         let reason = String::from_utf8_lossy(&data.join(&b'\n')).into_owned();
                         match request {
                             Request::Attach => bail!("Cannot open tmux workspace: {reason}"),
@@ -658,7 +743,7 @@ fn drive(
                             request @ (Request::Screen(id)
                             | Request::Capture(id, _)
                             | Request::PendingEscape(id, _)) => {
-                                capturing.remove(&id);
+                                let buffered = capturing.remove(&id).flatten().unwrap_or_default();
                                 dirty = true;
                                 if known.contains(&id) {
                                     publish(
@@ -669,7 +754,14 @@ fn drive(
                                     );
                                     let output = live.entry(id).or_default();
                                     if let Request::PendingEscape(_, snapshot) = request {
-                                        output.publish(updates, id, snapshot);
+                                        output.publish(
+                                            updates,
+                                            id,
+                                            snapshot.screen.restore(snapshot.visible)?,
+                                        );
+                                    }
+                                    if !buffered.is_empty() {
+                                        output.publish(updates, id, buffered);
                                     }
                                 }
                             }
@@ -695,10 +787,16 @@ fn drive(
                                     .collect();
                                 live.retain(|pane, _| known.contains(pane));
                                 for pane in windows.iter().flat_map(|w| &w.panes) {
-                                    if !live.contains_key(&pane.id) && capturing.insert(pane.id) {
+                                    if !live.contains_key(&pane.id)
+                                        && !capturing.contains_key(&pane.id)
+                                    {
+                                        capturing.insert(pane.id, None);
+                                        // Capture the fallback and pending bytes in the same command
+                                        // group, before the optional history command can fail.
+                                        let limit = Config::default().scrolling_history;
                                         queued.push_back((
                                             format!(
-                                                "display-message -p -t %{0} \"{SCREEN}\" ; capture-pane -p -e -C -t %{0} ; capture-pane -p -P -C -t %{0}",
+                                                "display-message -p -t %{0} \"{SCREEN}\" ; capture-pane -p -e -C -t %{0} ; capture-pane -p -P -C -t %{0} ; capture-pane -p -e -C -J -S '#{{?alternate_on,0,-{limit}}}' -t %{0}",
                                                 pane.id,
                                             ),
                                             Request::Screen(pane.id),
@@ -708,14 +806,21 @@ fn drive(
                                 publish(updates, Update::Windows(windows));
                             }
                             Request::Screen(id) => {
+                                // Earlier output is already represented by this atomic command group.
+                                capturing.insert(id, Some(Vec::new()));
                                 pending.push_front(Request::Capture(id, Screen::parse(&data)?))
                             }
                             Request::Capture(id, screen) => {
-                                pending
-                                    .push_front(Request::PendingEscape(id, screen.restore(data)?));
+                                pending.push_front(Request::PendingEscape(
+                                    id,
+                                    Snapshot {
+                                        screen,
+                                        visible: data,
+                                        prefix: Vec::new(),
+                                    },
+                                ));
                             }
                             Request::PendingEscape(id, mut snapshot) => {
-                                capturing.remove(&id);
                                 if known.contains(&id) {
                                     // Resume the terminal parser where live output will pick up.
                                     let prefix = match data.as_slice() {
@@ -723,7 +828,7 @@ fn drive(
                                         _ => Err(anyhow::anyhow!("Invalid pending escape record")),
                                     };
                                     match prefix {
-                                        Ok(bytes) => snapshot.extend(bytes),
+                                        Ok(bytes) => snapshot.prefix = bytes,
                                         Err(err) => publish(
                                             updates,
                                             Update::Error(format!(
@@ -731,9 +836,10 @@ fn drive(
                                             )),
                                         ),
                                     }
-                                    live.entry(id).or_default().publish(updates, id, snapshot);
                                 }
+                                pending.push_front(Request::History(id, snapshot));
                             }
+                            Request::History(..) => unreachable!(),
                             Request::Guard => pending.push_front(Request::Layout),
                             Request::Layout if !data.is_empty() => publish(
                                 updates,
@@ -758,6 +864,18 @@ fn drive(
                     let id = prefixed(std::str::from_utf8(id)?, '%')?;
                     if let Some(output) = live.get_mut(&id) {
                         output.publish(updates, id, unescape(&bytes[1..])?);
+                    } else if let Some(Some(buffer)) = capturing.get_mut(&id) {
+                        buffer.extend(unescape(&bytes[1..])?);
+                    }
+                } else if let Some(record) = line.strip_prefix(b"%subscription-changed fterm-cwd ")
+                {
+                    if let Ok(record) = std::str::from_utf8(record)
+                        && let Some((fields, path)) = record.split_once(" : ")
+                        && let Some(pane) = fields.split_ascii_whitespace().nth(3)
+                        && let Ok(id) = prefixed(pane, '%')
+                        && known.contains(&id)
+                    {
+                        publish(updates, Update::Directory(id, path.into()));
                     }
                 } else if let Some(record) = line
                     .strip_prefix(b"%session-changed ")
@@ -1001,6 +1119,10 @@ mod tests {
     }
 
     fn replay_capture(prefix: &[&str]) -> (String, Vec<String>) {
+        replay_history(prefix, "13|2|0||1|0||0|1|0|0|0|1|", &["%end 6"])
+    }
+
+    fn replay_history(prefix: &[&str], screen: &str, history: &[&str]) -> (String, Vec<String>) {
         let (tx, rx) = mpsc::channel();
         for line in [
             "%begin 1",
@@ -1010,7 +1132,7 @@ mod tests {
             "%end 2",
             r"%output %0 \033]0;pi@host:~\007[pi@host ~]$ ",
             "%begin 3",
-            "13|2|0||1|0||0|1|0|0|0|1|",
+            screen,
             "%end 3",
             "%begin 4",
             "0 jobs",
@@ -1026,7 +1148,8 @@ mod tests {
         ]
         .into_iter()
         .chain(prefix.iter().copied())
-        .chain(["%end 5", "%output %0 pwd"])
+        .chain(["%end 5", "%output %0 pwd", "%begin 6"])
+        .chain(history.iter().copied())
         {
             tx.send(Incoming::Line(line.as_bytes().to_vec())).unwrap();
         }
@@ -1072,6 +1195,97 @@ mod tests {
         assert!(!text.contains("\x1b[?25"));
         assert!(!text.contains("\x1b[?1005"));
         assert!(text.ends_with("pwd"));
+    }
+
+    #[test]
+    fn failed_history_keeps_visible_pending_and_buffered_bytes() {
+        let (expected, _) = replay_capture(&[r"\033]0;"]);
+        for history in [
+            ["unsupported", "%error 6"],
+            [r"\999", "%end 6"],
+            ["short", "%end 6"],
+        ] {
+            let (bytes, errors) =
+                replay_history(&[r"\033]0;"], "13|2|0||1|0||0|1|0|0|0|1||80|8|5", &history);
+            assert_eq!(bytes, expected);
+            assert!(bytes.ends_with("\x1b]0;pwd"));
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains("history for tmux pane %0"));
+        }
+    }
+
+    #[test]
+    fn history_preserves_wrapping_styles_blanks_and_caps_scrollback() {
+        use alacritty_terminal::{
+            grid::Dimensions,
+            index::{Column, Line},
+            term::cell::Flags,
+        };
+        let size = crate::GridSize(6, 2, [8, 16]);
+        let mut lines = vec![b"old".to_vec(); Config::default().scrolling_history + 1];
+        lines.extend([
+            r"\033[1;4m中文abnext".as_bytes().to_vec(),
+            vec![],
+            b"end".to_vec(),
+        ]);
+        let grid = history_grid(size, lines).unwrap();
+        assert_eq!(grid.history_size(), Config::default().scrolling_history);
+        assert_eq!(grid.display_offset(), 0);
+        assert_eq!(grid[Line(-2)][Column(0)].c, '中');
+        assert!(
+            grid[Line(-2)][Column(0)]
+                .flags
+                .contains(Flags::BOLD | Flags::UNDERLINE)
+        );
+        assert!(grid[Line(-2)][Column(5)].flags.contains(Flags::WRAPLINE));
+        assert_eq!(grid[Line(-1)][Column(0)].c, 'n');
+        assert_eq!(grid[Line(0)][Column(0)].c, ' ');
+        assert_eq!(grid[Line(1)][Column(0)].c, 'e');
+        assert!(history_grid(size, vec![br"\999".to_vec()]).is_err());
+        let alt = Screen::parse(&[b"0|0|1||1|0||0|1|0|0|0|1||6|2|99".to_vec()]).unwrap();
+        assert!(alt.history.is_none());
+    }
+
+    #[test]
+    fn real_history_reconnect_has_no_duplicate_visible_rows() {
+        use alacritty_terminal::{grid::Dimensions, index::Line};
+        if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
+            return;
+        }
+        let socket = Socket::new();
+        socket.run(&["new-session", "-d", "-s", "hist", "exec sleep 120"]);
+        socket.run(&["set-option", "-t", "hist", "history-limit", "5000"]);
+        socket.run(&[
+            "new-window",
+            "-d",
+            "-t",
+            "hist",
+            "seq 1 5100; exec sleep 120",
+        ]);
+        eventually(|| {
+            socket
+                .run(&["capture-pane", "-p", "-t", "%1"])
+                .contains("5100")
+                .then_some(())
+        });
+        for _ in 0..2 {
+            let (client, updates) =
+                Client::connect(&socket.0, Target::Restore("hist".into()), None);
+            let grid = until(&updates, |update| match update {
+                Update::History(1, grid) => Some(grid),
+                _ => None,
+            });
+            let expected = socket.run(&["capture-pane", "-p", "-S", "-10000", "-t", "%1"]);
+            assert!(grid.history_size() > 4000 && grid.history_size() <= 5000);
+            assert_eq!(expected.lines().count(), grid.total_lines());
+            for (i, line) in expected.lines().enumerate() {
+                let row = &grid[Line(i as i32 - grid.history_size() as i32)];
+                let text: String = row[..].iter().map(|cell| cell.c).collect();
+                assert_eq!(text.trim_end(), line);
+            }
+            drop(client);
+            eventually(|| socket.run(&["list-clients"]).is_empty().then_some(()));
+        }
     }
 
     #[test]
@@ -1444,6 +1658,17 @@ mod tests {
     }
 }
 
+fn pane_size(width: &str, height: &str) -> Result<(usize, usize)> {
+    let (width, height) = (width.parse()?, height.parse()?);
+    ensure!(
+        (1..=10_000).contains(&width)
+            && (1..=10_000).contains(&height)
+            && width * height <= 1_000_000,
+        "Unsupported tmux pane dimensions: {width}x{height}"
+    );
+    Ok((width, height))
+}
+
 fn windows(lines: &[Vec<u8>]) -> Result<Vec<Window>> {
     let mut windows = Vec::<Window>::new();
     let mut indices = HashMap::new();
@@ -1490,13 +1715,7 @@ fn windows(lines: &[Vec<u8>]) -> Result<Vec<Window>> {
         if *focused == "1" {
             window.focused = id;
         }
-        let (width, height) = (width.parse()?, height.parse()?);
-        ensure!(
-            (1..=10_000).contains(&width)
-                && (1..=10_000).contains(&height)
-                && width * height <= 1_000_000,
-            "Unsupported tmux pane dimensions: {width}x{height}"
-        );
+        let (width, height) = pane_size(width, height)?;
         window.panes.push(Pane {
             id,
             width,

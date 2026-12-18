@@ -21,3 +21,5 @@ use event_loop::EventLoop;
 use window::Window;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use window::get_os_window_manager_name;
+#[cfg(target_os = "linux")]
+pub use window::native_window;

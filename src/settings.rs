@@ -386,6 +386,7 @@ pub struct Preferences {
     pub(super) hint_shortcut: crate::hints::Shortcut,
     pub shell: Option<String>,
     pub login_shell: bool,
+    pub notify_on_bell: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -404,6 +405,7 @@ impl Default for Preferences {
             hint_shortcut: Default::default(),
             shell: None,
             login_shell: true,
+            notify_on_bell: false,
         }
     }
 }
@@ -639,6 +641,7 @@ pub struct SettingsPanel {
     custom: MouseStateHandle,
     size: MouseStateHandle,
     default_size: MouseStateHandle,
+    notify_on_bell: MouseStateHandle,
     pub edit: Option<(Field, crate::input::Input)>,
     pub error: Option<String>,
     scroll: ClippedScrollStateHandle,
@@ -700,6 +703,8 @@ impl Workspace {
         self.save_preferences(prefs, ctx);
     }
     pub fn save_preferences(&mut self, mut prefs: Preferences, ctx: &mut ViewContext<Self>) {
+        #[cfg(target_os = "macos")]
+        let enable_notifications = prefs.notify_on_bell && !self.prefs.notify_on_bell;
         let result = Store::handle(ctx).update(ctx, |store, ctx| -> Result<()> {
             if let Some(error) = &store.error {
                 anyhow::bail!("{error}");
@@ -725,6 +730,10 @@ impl Workspace {
         });
         match result {
             Ok(()) => {
+                #[cfg(target_os = "macos")]
+                if enable_notifications {
+                    crate::bell::request_permission(ctx);
+                }
                 self.settings.choosing_font = false;
                 self.settings.error = None;
                 self.settings.edit = None;
@@ -1097,6 +1106,36 @@ impl Workspace {
                         c.muted,
                     ));
                 }
+                col.add_child(
+                    Flex::row()
+                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                        .with_child(
+                            Expanded::new(
+                                1.,
+                                text("Notify when a background terminal rings", 14., c.fg),
+                            )
+                            .finish(),
+                        )
+                        .with_child(item(
+                            &self.settings.notify_on_bell,
+                            "notify_on_bell",
+                            prefs.notify_on_bell,
+                            text(
+                                if prefs.notify_on_bell {
+                                    "✓  On"
+                                } else {
+                                    "Off"
+                                },
+                                13.,
+                                c.fg,
+                            ),
+                            Action::Apply(Preferences {
+                                notify_on_bell: !prefs.notify_on_bell,
+                                ..prefs.clone()
+                            }),
+                        ))
+                        .finish(),
+                );
             }
             Page::Theme => {
                 for (row_index, pair) in THEMES.chunks(2).enumerate() {
@@ -1498,8 +1537,11 @@ mod tests {
         fs::write(&file, br#"{"theme":"dark"}"#).unwrap();
         let mut prefs = Preferences::load(&file).unwrap();
         assert_eq!(prefs.window_size, [1040, 660]);
+        assert!(!prefs.notify_on_bell);
+        prefs.notify_on_bell = true;
         prefs.window_size = [1200, 720];
         prefs.save(&file).unwrap();
+        assert!(Preferences::load(&file).unwrap().notify_on_bell);
         prefs.window_size = [1200, 0];
         assert!(prefs.save(&file).is_err());
         assert_eq!(Preferences::load(&file).unwrap().window_size, [1200, 720]);

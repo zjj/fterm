@@ -17,6 +17,7 @@ The `f` comes from Mary Shelley's *Frankenstein*, and `term` is short for *termi
 - **Vertical tabs**: Search, group, and drag tabs to reorder them in a collapsible sidebar. Click `+` to create a named tab.
 - **Nested splits**: Each pane runs its own shell. Drag the dividers to resize panes.
 - **Terminal search**: Search the active pane's screen contents and scrollback.
+- **Background bells**: A dot marks an unread tab or its collapsed parent. Bring the tab to the foreground to clear it. Enable **Settings → Window → Notify when a background terminal rings** for one desktop notification per unread tab. Click the notification to return to that tab.
 - **Experimental tmux mode**: Switch between sessions in the same window using fterm's own sidebar, tabs, and splits, without a nested tmux interface.
 - **Local settings**: Click the gear at the bottom of the sidebar to choose a theme, monospace font, font size, line spacing, and startup shell. The clock beside it shows the local date and time (`YYYY-MM-DD HH:MM`). The app itself works offline.
 
@@ -53,6 +54,8 @@ Within a window, terminals, splits and tmux share the workspace connection. Remo
 ## tmux mode (experimental)
 
 Install tmux (3.8 recommended), then click an existing session in its workspace to attach. Use the workspace `+` to create a session or a connected session’s `+` to create a tmux window. Restoring a pane does not require `capture-pane -L`.
+
+On attach or reconnect, each pane restores up to 10,000 recent lines of scrollback retained by tmux, locally or over SSH. Scroll up, search, or copy as usual. Alternate-screen programs and failed history captures restore only the visible screen.
 
 | tmux | In fterm |
 | --- | --- |
@@ -125,6 +128,8 @@ By default, `make dmg` packages an ad hoc-signed app. To distribute it publicly 
 Runtime errors such as SSH disconnections appear in a dialog. Drag to select text and use the copy shortcut to copy the selection, or the full message if nothing is selected. **Copy** always copies the full message. Press Esc to dismiss it. `Shift` + right-click text in the sidebar, menus, settings, or dialogs to copy it.
 
 Drag to select text, double-click to select a word, or double-click and drag to select whole words. Releasing the left mouse button copies the selected text to the clipboard. Middle-click to paste. If a program such as Vim has captured the mouse, hold `Shift` to select or paste in fterm.
+
+Hover over a link to check its actual target, then **⌘-click** on macOS or **Ctrl-click** on Linux to open it. HTTP, HTTPS, mailto and OSC 8 links are supported. Local workspaces also recognize existing files and directories, including `~/`, relative paths and `src/main.rs:42` (opens the file, not the line). SSH workspaces never open local paths. Hold `Shift` to select instead.
 
 On both platforms, press `Ctrl+B` followed by an arrow key to switch tmux panes, or press `Ctrl+B` followed by `%` or `"` to split right or down, respectively.
 

@@ -103,7 +103,7 @@ pub fn run() -> anyhow::Result<()> {
         let settings_dir=tempfile::Builder::new().prefix("fterm-test-").tempdir().unwrap();
         let settings_path=settings_dir.path().join("settings.json");
         fterm::install_settings(ctx,settings_path.clone());
-        let shell=tty::Shell::new("/bin/sh".into(),vec!["-c".into(),"printf '\\033]2;Local shell\\007\\033[32mReady\\033[m\\r\\n'; read line; printf '\\033]2;%s\\007' \"$line\"; read next".into()]);
+        let shell=tty::Shell::new("/bin/sh".into(),vec!["-c".into(),"printf '\\033]2;Local shell\\007\\033[32m\\033]8;;https://example.org\\007Ready\\033]8;;\\007\\033[m\\r\\n'; read line; printf '\\033]2;%s\\007\\007' \"$line\"; read next".into()]);
         fterm::open(ctx,Some(shell),false);
         let id=ctx.window_ids().next().unwrap();
         let weak=ctx.weak_app();
@@ -129,6 +129,12 @@ pub fn run() -> anyhow::Result<()> {
             let mut ready=ready_rx.try_recv().expect("startup text before user input");
             ready.ensure_rgba();
             app.update(|ctx|{
+                let position = ctx.element_position_by_id_at_last_frame(id,"pane_1").unwrap().origin()+vec2f(4.,5.);
+                ctx.simulate_window_event(Event::MouseMoved {position,cmd:false,shift:false,is_synthetic:false},id,ctx.presenter(id).unwrap());
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"terminal_link").is_some());
                 let tab=ctx.element_position_by_id_at_last_frame(id,"tab_1").expect("first Warp tab");
                 assert!(tab.width()>180. && tab.width()<=248. && tab.height()>30.,"{tab:?}");
                 for event in [Event::TypedCharacters{chars:"Session A".into()},key("enter"),key("cmd-t")] {
@@ -138,6 +144,7 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             app.update(|ctx|{
                 let tab=ctx.element_position_by_id_at_last_frame(id,"tab_2").expect("second Warp tab");
+                assert!(ctx.element_position_by_id_at_last_frame(id,"unread_0_Tab(1)").is_some());
                 assert!(tab.origin().y()>ctx.element_position_by_id_at_last_frame(id,"tab_1").unwrap().origin().y());
                 assert!(ctx.simulate_window_event(key("cmd-1"),id,ctx.presenter(id).unwrap()));
                 ctx.windows().platform_window(id).unwrap().as_ctx().request_frame_capture(Box::new(move|frame|tx.try_send(frame).unwrap()));
@@ -145,6 +152,7 @@ pub fn run() -> anyhow::Result<()> {
             });
             wait().await;
             let mut frame=rx.try_recv().expect("WarpUI Metal frame");
+            app.update(|ctx|assert!(ctx.element_position_by_id_at_last_frame(id,"unread_0_Tab(1)").is_none()));
             frame.ensure_rgba();
             assert!(frame.width>=1000 && frame.height>=600);
             let stride = frame.width as usize * 4;
@@ -441,9 +449,11 @@ pub fn run() -> anyhow::Result<()> {
             assert!(!settings_path.with_file_name("workspace.json").exists());
             let remote_file = settings_path.with_file_name("workspace.json");
             let ssh_fixture = std::env::var("FTERM_TEST_SSH_HOST").ok();
+            let destination = ssh_fixture.as_deref().unwrap_or("example.invalid");
+            let (user, host) = destination.split_once('@').unwrap_or(("", destination));
             std::fs::write(&remote_file, serde_json::json!({
                 "version":4,
-                "workspaces":[{"id":42,"name":"Server","ssh":{"host":ssh_fixture.as_deref().unwrap_or("example.invalid"),"user":"","port":null}}],
+                "workspaces":[{"id":42,"name":"Server","ssh":{"host":host,"user":user,"port":null}}],
                 "windows":[{"workspace":42,"hidden":true,"tmux_session":"dev"}]
             }).to_string()).unwrap();
             let deferred = app.update(|ctx| {
@@ -473,6 +483,15 @@ pub fn run() -> anyhow::Result<()> {
                     assert!(ctx.element_position_by_id_at_last_frame(deferred, "pane_0").is_some(),
                         "remote tmux was not restored after selecting the folder during SSH authentication");
                 });
+                if let Ok(marker) = std::env::var("FTERM_TEST_SSH_HISTORY") {
+                    wait().await;
+                    app.update(|ctx| {
+                        for event in [key("cmd-f"), Event::TypedCharacters { chars: marker.clone() }, key("cmd-c")] {
+                            ctx.simulate_window_event(event, deferred, ctx.presenter(deferred).unwrap());
+                        }
+                        assert_eq!(ctx.clipboard().read().plain_text, marker);
+                    });
+                }
             }
             app.update(|ctx| {
                 ctx.windows().close_window(deferred, TerminationMode::ForceTerminate);
@@ -966,6 +985,12 @@ pub fn run() -> anyhow::Result<()> {
             });
             app.update(|ctx|choose(ctx,size_window,"nav_window"));
             wait().await;
+            app.update(|ctx|choose(ctx,size_window,"notify_on_bell"));
+            wait().await;
+            let prefs: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+            assert_eq!(prefs["notify_on_bell"],true);
+            app.update(|ctx|choose(ctx,size_window,"notify_on_bell"));
+            wait().await;
             app.update(|ctx|choose(ctx,size_window,"window_size"));
             wait().await;
             app.update(|ctx|{
@@ -1122,6 +1147,9 @@ pub fn run() -> anyhow::Result<()> {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_2").is_some());
                         fterm::save_workspace(ctx).unwrap();
                         assert!(catalog()["windows"].as_array().unwrap().is_empty());
+                        for event in [Event::TypedCharacters { chars: "printf '\\a'".into() }, key("enter")] {
+                            ctx.simulate_window_event(event, window, ctx.presenter(window).unwrap());
+                        }
                         assert!(ctx.simulate_window_event(key("cmd-1"), window, ctx.presenter(window).unwrap()));
                         choose(ctx, window, &first_toggle);
                     });
@@ -1129,11 +1157,15 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "tab_1").is_none());
                         assert!(ctx.element_position_by_id_at_last_frame(window, "pane_1").is_some());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, format!("unread_{first_row}")).is_some());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "unread_0_Tab(2)").is_none());
                         choose(ctx, window, &first_toggle);
                     });
                     wait().await;
                     app.update(|ctx| {
                         let folder = ctx.element_position_by_id_at_last_frame(window, &first_row).unwrap();
+                        assert!(ctx.element_position_by_id_at_last_frame(window, format!("unread_{first_row}")).is_none());
+                        assert!(ctx.element_position_by_id_at_last_frame(window, "unread_0_Tab(2)").is_some());
                         let local = ctx.element_position_by_id_at_last_frame(window, "tab_1").unwrap();
                         let tmux = ctx.element_position_by_id_at_last_frame(window, &session_a).unwrap();
                         assert!(folder.origin_y() < local.origin_y() && local.origin_y() < tmux.origin_y());
@@ -1478,6 +1510,11 @@ pub fn run() -> anyhow::Result<()> {
                     });
                     wait().await;
                     assert!(tmux_text(&["list-clients"]).is_empty());
+                    tmux_text(&["send-keys", "-t", "%0", "-l", "printf 'FT-HISTORY-%s\\n' marker; seq 1 200"]);
+                    tmux_text(&["send-keys", "-t", "%0", "Enter"]);
+                    wait().await;
+                    assert!(!tmux_text(&["capture-pane", "-p", "-t", "%0"]).contains("FT-HISTORY-marker"));
+                    assert!(tmux_text(&["capture-pane", "-p", "-S", "-500", "-t", "%0"]).contains("FT-HISTORY-marker"));
                     let restored = app.update(|ctx| {
                         assert_eq!(ctx.window_ids().count(), 0);
                         fterm::reopen(ctx, false);
@@ -1490,6 +1527,10 @@ pub fn run() -> anyhow::Result<()> {
                         assert!(ctx.element_position_by_id_at_last_frame(restored, "pane_6").is_some());
                         assert!(ctx.element_position_by_id_at_last_frame(restored, "tab_0").unwrap().origin_x() >= 20.,
                             "tmux group was not restored from the window name");
+                        for event in [key("cmd-f"), Event::TypedCharacters { chars: "FT-HISTORY-marker".into() }, key("cmd-c")] {
+                            ctx.simulate_window_event(event, restored, ctx.presenter(restored).unwrap());
+                        }
+                        assert_eq!(ctx.clipboard().read().plain_text, "FT-HISTORY-marker");
                         ctx.windows().close_window(restored, TerminationMode::ForceTerminate);
                     });
                     assert_eq!(tmux_text(&["display-message", "-p", "-t", "%0", "#{pane_pid}"]), pid);

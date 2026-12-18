@@ -486,9 +486,12 @@ pub unsafe extern "C-unwind" fn warp_on_notification_send_error(
     callback: *mut c_void,
 ) {
     unsafe {
-        let notification_error = super::notification::send_error_from_native(error_type, error_msg);
-        if let Ok(notification_error) = notification_error {
-            let callback = Box::from_raw(callback as *mut NotificationSendErrorCallback);
+        let callback = Box::from_raw(callback as *mut NotificationSendErrorCallback);
+        // A nil message completes a successful send and releases the one-shot callback.
+        if !error_msg.is_null()
+            && let Ok(notification_error) =
+                super::notification::send_error_from_native(error_type, error_msg)
+        {
             callback(notification_error);
         }
     }

@@ -258,6 +258,7 @@ impl Element for TmuxViewport {
 }
 
 pub struct Grid {
+    pub link: Option<crate::links::Hit>,
     prefs: crate::Preferences,
     theme: crate::Colors,
     id: u64,
@@ -287,6 +288,7 @@ impl Grid {
         marked: (String, usize),
     ) -> Self {
         Self {
+            link: None,
             theme: prefs.theme.colors(),
             prefs,
             id,
@@ -390,6 +392,11 @@ impl Element for Grid {
                 ));
             }
             composing |= cell.point.line == p.line && point.column.0 == start;
+            let highlighted = self.link.as_ref().is_some_and(|hit| {
+                hit.valid
+                    && hit.size == self.session.size.get()
+                    && hit.cells.contains(&(point.line * cols + point.column.0))
+            });
             let (character, flags, zeros) = if composing && let Some(c) = preedit.next() {
                 let mut flags = Flags::UNDERLINE;
                 if c.width() == Some(2) {
@@ -403,7 +410,8 @@ impl Element for Grid {
                 (c, flags, zeros)
             } else {
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
-                    || (cell.c == ' '
+                    || (!highlighted
+                        && cell.c == ' '
                         && bg == self.background
                         && !cell
                             .flags
@@ -414,7 +422,11 @@ impl Element for Grid {
                 }
                 (
                     cell.c,
-                    cell.flags,
+                    if highlighted {
+                        cell.flags | Flags::UNDERLINE
+                    } else {
+                        cell.flags
+                    },
                     cell.zerowidth().unwrap_or_default().to_vec(),
                 )
             };
@@ -428,6 +440,7 @@ impl Element for Grid {
                 character = composed;
                 zeros.clear();
             }
+            let hyperlink = cell.hyperlink();
             self.scratch.push(RenderableCell {
                 point,
                 character,
@@ -436,10 +449,10 @@ impl Element for Grid {
                 bg: rgb(bg),
                 underline: rgb(fg),
                 bg_alpha: if bg == self.background { 0. } else { 1. },
-                extra: (!zeros.is_empty()).then(|| {
+                extra: (!zeros.is_empty() || hyperlink.is_some()).then(|| {
                     Box::new(RenderableCellExtra {
-                        zerowidth: Some(zeros),
-                        hyperlink: None,
+                        zerowidth: (!zeros.is_empty()).then_some(zeros),
+                        hyperlink,
                     })
                 }),
             });
@@ -636,6 +649,38 @@ impl Grid {
                 let Some(bounds) = self.bounds() else {
                     return false;
                 };
+                if let Event::MouseMoved {
+                    position,
+                    is_synthetic,
+                    ..
+                } = other
+                    && bounds.contains_point(*position)
+                    && let Some(z) = self.z_index()
+                    && !ctx.is_covered(Point::from_vec2f(*position, z))
+                {
+                    use warpui::platform::Cursor;
+                    let hit = if *is_synthetic {
+                        self.link.clone().map(|mut hit| {
+                            hit.valid &= hit.size == self.session.size.get();
+                            hit
+                        })
+                    } else {
+                        self.session.link_at(self.id, *position - bounds.origin())
+                    };
+                    ctx.set_cursor(
+                        if hit.as_ref().is_some_and(|h| h.valid) {
+                            Cursor::PointingHand
+                        } else {
+                            Cursor::IBeam
+                        },
+                        z,
+                    );
+                    if hit != self.link {
+                        ctx.dispatch_typed_action(Action::HoverLink(self.id, hit));
+                    }
+                }
+                let open = matches!(other, Event::LeftMouseDown { modifiers, .. }
+                    if crate::links::open_modifier(modifiers.cmd, modifiers.ctrl, modifiers.shift));
                 let (position, shift, event) = match other {
                     Event::MouseMoved {
                         position,
@@ -696,7 +741,7 @@ impl Grid {
                     return false;
                 }
                 let local = *position - bounds.origin();
-                Action::Mouse(self.id, local.x(), local.y(), event, shift)
+                Action::Mouse(self.id, local.x(), local.y(), event, shift, open)
             }
         };
         ctx.dispatch_typed_action(action);

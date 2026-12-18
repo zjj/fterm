@@ -5,11 +5,14 @@
 
 void requestNotificationPermissionsWithCompletionHandler(
     void (^completion_handler)(NSUInteger outcome_type, id outcome_msg)) {
+    if (![NSBundle mainBundle].bundleIdentifier.length) {
+        completion_handler(2, @"Notifications require an application bundle.");
+        return;
+    }
     UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
 
     [center
-        requestAuthorizationWithOptions:(UNAuthorizationOptionAlert + UNAuthorizationOptionSound +
-                                         UNAuthorizationOptionBadge)
+        requestAuthorizationWithOptions:UNAuthorizationOptionAlert
                       completionHandler:^(BOOL granted, NSError *_Nullable error) {
                         if (!granted) {
                             completion_handler(1, @"User denied request to receive notifications.");
@@ -46,6 +49,10 @@ void requestNotificationPermissions(void *on_completion_callback) {
 void sendNotificationWithErrorHandler(NSString *title, NSString *body, NSString *data,
                                       void (^error_handler)(NSUInteger error_type, id error_msg),
                                       BOOL playSound) {
+    if (![NSBundle mainBundle].bundleIdentifier.length) {
+        error_handler(1, @"Notifications require an application bundle.");
+        return;
+    }
     UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
     [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
       if (settings.authorizationStatus == UNAuthorizationStatusDenied) {
@@ -56,8 +63,8 @@ void sendNotificationWithErrorHandler(NSString *title, NSString *body, NSString 
           // completion block runs on a GCD-dispatched queue that drains an ambient pool.
           UNMutableNotificationContent *content =
               [[[UNMutableNotificationContent alloc] init] autorelease];
-          content.title = [NSString localizedUserNotificationStringForKey:title arguments:nil];
-          content.body = [NSString localizedUserNotificationStringForKey:body arguments:nil];
+          content.title = title;
+          content.body = body;
 
           // Only play sound if the user setting allows it
           if (playSound) {
@@ -68,21 +75,18 @@ void sendNotificationWithErrorHandler(NSString *title, NSString *body, NSString 
               @"DATA" : data,
           };
 
-          // Configure the trigger to send the notification after 1 second.
-          UNTimeIntervalNotificationTrigger *trigger =
-              [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:1 repeats:NO];
-
-          // Create the request object.
           UNNotificationRequest *request =
-              [UNNotificationRequest requestWithIdentifier:@"CUSTOMIZED_NOTIFICATION"
+              [UNNotificationRequest requestWithIdentifier:[NSUUID UUID].UUIDString
                                                    content:content
-                                                   trigger:trigger];
+                                                   trigger:nil];
 
           // Schedule the notification.
           [center addNotificationRequest:request
                    withCompletionHandler:^(NSError *_Nullable err) {
                      if (err != nil) {
                          error_handler(1, err.localizedDescription);
+                     } else {
+                         error_handler(0, nil);
                      }
                    }];
       }

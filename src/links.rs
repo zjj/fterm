@@ -1,0 +1,304 @@
+use crate::{GridSize, Session, Workspace};
+use alacritty_terminal::{
+    grid::{Dimensions, Grid},
+    index::{Column, Line},
+    term::cell::{Cell, Flags},
+};
+use pathfinder_geometry::vector::Vector2F;
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
+use url::Url;
+use warpui::ViewContext;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Hit {
+    pub pane: u64,
+    pub position: Vector2F,
+    pub size: GridSize,
+    pub cells: Range<usize>,
+    pub label: String,
+    pub valid: bool,
+    text: String,
+    osc: bool,
+    uri: String,
+}
+
+pub(super) fn open_modifier(cmd: bool, ctrl: bool, shift: bool) -> bool {
+    !shift && if cfg!(target_os = "macos") { cmd } else { ctrl }
+}
+
+fn trim_token(text: &str) -> &str {
+    let mut text = text.trim_start_matches(['(', '[', '{', '"', '\'', '`']);
+    loop {
+        text = text.trim_end_matches(['.', ',', ';', '!', '?', ':', '"', '\'', '`', '。', '，']);
+        let Some((left, right)) = [('(', ')'), ('[', ']'), ('{', '}')]
+            .into_iter()
+            .find(|(_, right)| text.ends_with(*right))
+        else {
+            break;
+        };
+        if text.matches(left).count() >= text.matches(right).count() {
+            break;
+        }
+        text = &text[..text.len() - 1];
+    }
+    text
+}
+
+fn resolve(
+    text: &str,
+    osc: bool,
+    remote: bool,
+    cwd: impl FnOnce() -> Option<PathBuf>,
+) -> Option<(String, String)> {
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    let mut path = text;
+    if (!osc && !text.contains("://") && !text.starts_with("mailto:"))
+        || (osc && text.starts_with("file:/"))
+    {
+        for _ in 0..2 {
+            if let Some((base, number)) = path.rsplit_once(':')
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+            {
+                path = base;
+            }
+        }
+    }
+    let path = if let Ok(uri) = Url::parse(path) {
+        match uri.scheme() {
+            "http" | "https"
+                if uri.host().is_some() && text.split_once(':')?.1.starts_with("//") =>
+            {
+                return Some((text.into(), uri.into()));
+            }
+            "mailto" if !uri.path().is_empty() => return Some((text.into(), uri.into())),
+            "file"
+                if osc
+                    && !remote
+                    && uri.host().is_none()
+                    && text.split_once(':')?.1.starts_with('/') =>
+            {
+                uri.to_file_path().ok()?
+            }
+            _ => return None,
+        }
+    } else {
+        if osc || remote || text.contains(['$', '*', '?', '"', '\'', '`']) {
+            return None;
+        }
+        if let Some(rest) = path.strip_prefix("~/") {
+            std::env::home_dir()?.join(rest.trim_start_matches('/'))
+        } else if path.starts_with('/') {
+            path.into()
+        } else if path.contains('/') || Path::new(path).extension().is_some() {
+            cwd()?.join(path)
+        } else {
+            return None;
+        }
+    };
+    let label = path.to_str()?;
+    if !path.is_absolute() || label.starts_with("//") || label.chars().any(char::is_control) {
+        return None;
+    }
+    let metadata = path.metadata().ok()?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return None;
+    }
+    Some((label.to_owned(), Url::from_file_path(path).ok()?.into()))
+}
+
+fn candidate(grid: &Grid<Cell>, at: usize) -> Option<(Range<usize>, String, bool)> {
+    let cols = grid.columns();
+    let count = cols * grid.screen_lines();
+    if at >= count {
+        return None;
+    }
+    let cell =
+        |i: usize| &grid[Line((i / cols) as i32 - grid.display_offset() as i32)][Column(i % cols)];
+    let link = cell(at).hyperlink();
+    let belongs = |i| {
+        let c = cell(i);
+        !c.flags.contains(Flags::HIDDEN)
+            && c.hyperlink() == link
+            && (link.is_some()
+                || c.flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                || (!c.c.is_whitespace() && !matches!(c.c, '<' | '>')))
+    };
+    if !belongs(at) {
+        return None;
+    }
+    let joined = |i: usize| !i.is_multiple_of(cols) || cell(i - 1).flags.contains(Flags::WRAPLINE);
+    let (mut start, mut end) = (at, at + 1);
+    while start > 0 && joined(start) && belongs(start - 1) {
+        start -= 1;
+    }
+    while end < count && joined(end) && belongs(end) {
+        end += 1;
+    }
+    if let Some(link) = link {
+        return Some((start..end, link.uri().into(), true));
+    }
+    if (start == 0
+        && grid.display_offset() < grid.history_size()
+        && grid[Line(-1 - grid.display_offset() as i32)][Column(cols - 1)]
+            .flags
+            .contains(Flags::WRAPLINE))
+        || (end == count && cell(end - 1).flags.contains(Flags::WRAPLINE))
+    {
+        return None;
+    }
+    let mut text = String::new();
+    for i in start..end {
+        let c = cell(i);
+        if !c
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            text.push(c.c);
+            text.extend(c.zerowidth().unwrap_or_default());
+        }
+    }
+    let token = trim_token(&text);
+    let leading = text.find(token)?;
+    start += leading;
+    end -= unicode_width::UnicodeWidthStr::width(&text[leading + token.len()..]);
+    (start..end)
+        .contains(&at)
+        .then(|| (start..end, token.to_owned(), false))
+}
+
+impl Session {
+    pub(super) fn link_at(&self, pane: u64, position: Vector2F) -> Option<Hit> {
+        let size @ GridSize(cols, rows, [w, h]) = self.size.get();
+        let x = (position.x() / f32::from(w)) as usize;
+        let y = (position.y() / f32::from(h)) as usize;
+        if x >= cols || y >= rows {
+            return None;
+        }
+        let position = Vector2F::new(x as f32 * f32::from(w), y as f32 * f32::from(h));
+        let (cells, text, osc) = candidate(self.grid.lock().grid(), y * cols + x)?;
+        let (label, uri) = resolve(&text, osc, self.remote, || self.directory())?;
+        Some(Hit {
+            pane,
+            position,
+            size,
+            cells,
+            label,
+            uri,
+            text,
+            osc,
+            valid: true,
+        })
+    }
+}
+
+impl Hit {
+    pub fn matches(&self, hit: &Self) -> bool {
+        self.valid && self.size == hit.size && self.cells == hit.cells && self.uri == hit.uri
+    }
+
+    pub fn unchanged(&self, session: &Session) -> bool {
+        self.size == session.size.get()
+            && candidate(session.grid.lock().grid(), self.cells.start).is_some_and(
+                |(cells, text, osc)| self.cells == cells && self.text == text && self.osc == osc,
+            )
+    }
+
+    pub fn open(self, ctx: &mut ViewContext<Workspace>) {
+        ctx.spawn(
+            async move {
+                #[cfg(target_os = "macos")]
+                let opener = "/usr/bin/open";
+                #[cfg(target_os = "linux")]
+                let opener = "xdg-open";
+                std::process::Command::new(opener)
+                    .arg(self.uri)
+                    .stdin(std::process::Stdio::null())
+                    .status()
+                    .map_err(|err| err.to_string())
+                    .and_then(|status| {
+                        if status.success() {
+                            Ok(())
+                        } else {
+                            Err(status.to_string())
+                        }
+                    })
+            },
+            move |view, result, ctx| {
+                if let Err(err) = result {
+                    view.panel
+                        .report_error(format!("Cannot open {}: {err}", self.label));
+                    ctx.notify();
+                }
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::{
+        Term,
+        event::VoidListener,
+        vte::ansi::{Processor, StdSyncHandler},
+    };
+
+    #[test]
+    fn visible_links_follow_soft_wraps_and_osc_not_display_text() {
+        let mut term = Term::new(Default::default(), &GridSize(12, 6, [8, 16]), VoidListener);
+        let mut parser = Processor::<StdSyncHandler>::new();
+        parser.advance(
+            &mut term,
+            b"(https://a.b/x(y)).\r\nz\r\n\x1b]8;;mailto:a@b.test\x07https://fake\x1b]8;;\x07",
+        );
+        assert_eq!(
+            candidate(term.grid(), 13),
+            Some((1..17, "https://a.b/x(y)".into(), false))
+        );
+        assert!(candidate(term.grid(), 17).is_none());
+        assert_eq!(candidate(term.grid(), 36).unwrap().1, "mailto:a@b.test");
+        assert_eq!(trim_token("https://a.b/x,;."), "https://a.b/x");
+        parser.advance(&mut term, b"\x1b[2J\x1b[Hhttps://a.b/\r\nsecond");
+        assert_eq!(candidate(term.grid(), 3).unwrap().1, "https://a.b/");
+        parser.advance(&mut term, b"\x1b[?1049h\x1b[Hhttps://alt");
+        assert_eq!(candidate(term.grid(), 2).unwrap().1, "https://alt");
+    }
+
+    #[test]
+    fn files_require_local_existing_targets_and_supported_schemes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.rs");
+        std::fs::write(&path, "").unwrap();
+        let cwd = || Some(dir.path().to_owned());
+        assert_eq!(
+            resolve("main.rs:12:3", false, false, cwd).unwrap().0,
+            path.to_str().unwrap()
+        );
+        assert!(resolve("./main.rs:42", false, true, || panic!()).is_none());
+        let file = Url::from_file_path(&path).unwrap();
+        assert!(resolve(file.as_str(), true, true, || panic!()).is_none());
+        assert!(resolve(file.as_str(), true, false, cwd).is_some());
+        assert!(resolve("file://host/tmp", true, false, cwd).is_none());
+        let spaced = dir.path().join("a file");
+        std::fs::write(&spaced, "").unwrap();
+        let file = Url::from_file_path(&spaced).unwrap();
+        assert_eq!(
+            resolve(file.as_str(), true, false, cwd).unwrap().0,
+            spaced.to_str().unwrap()
+        );
+        assert!(resolve("/tmp", false, false, || panic!()).is_some());
+        assert!(resolve("https://a.b", false, true, || panic!()).is_some());
+        assert!(resolve("javascript:alert(1)", true, false, cwd).is_none());
+        assert!(resolve("./missing", false, false, cwd).is_none());
+        assert!(!open_modifier(true, true, true));
+        assert!(open_modifier(true, true, false));
+        assert!(!open_modifier(false, false, false));
+    }
+}

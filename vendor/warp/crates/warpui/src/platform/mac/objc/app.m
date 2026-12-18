@@ -473,6 +473,12 @@ static BOOL isSystemInitiatedTermination(void) {
     return [NSApp setActivationPolicy:policy];
 }
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
     didReceiveNotificationResponse:(UNNotificationResponse *)response
              withCompletionHandler:(void (^)(void))completionHandler {
     // Handle what happens when the user clicks the notification. Warp doesn't support any actions
@@ -482,10 +488,13 @@ static BOOL isSystemInitiatedTermination(void) {
         NSString *data = userInfo[@"DATA"];
 
         if (rustWrapper) {
-            warp_app_notification_clicked(self, response.notification.date.timeIntervalSince1970,
-                                          data);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                warp_app_notification_clicked(self, response.notification.date.timeIntervalSince1970,
+                                              data);
+            });
         }
     }
+    completionHandler();
 }
 
 @end

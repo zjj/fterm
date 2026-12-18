@@ -120,6 +120,7 @@ enum Backend {
     Tmux {
         id: u64,
         pid: i32,
+        directory: RefCell<Option<PathBuf>>,
         commands: crate::tmux::Commands,
         parser: Box<RefCell<ansi::Processor>>,
     },
@@ -179,6 +180,7 @@ impl Session {
             backend: Backend::Tmux {
                 id: pane.id,
                 pid: pane.pid,
+                directory: RefCell::default(),
                 commands,
                 parser: Box::new(RefCell::new(ansi::Processor::new())),
             },
@@ -187,6 +189,12 @@ impl Session {
 
     pub fn is_tmux(&self) -> bool {
         matches!(self.backend, Backend::Tmux { .. })
+    }
+
+    pub(super) fn update_tmux_directory(&self, path: PathBuf) {
+        if let Backend::Tmux { directory, .. } = &self.backend {
+            *directory.borrow_mut() = path.is_absolute().then_some(path);
+        }
     }
 
     pub(super) fn tmux_output(&self, bytes: &[u8]) {
@@ -212,7 +220,14 @@ impl Session {
                 let foreground = unsafe { libc::tcgetpgrp(master) };
                 if foreground > 0 { foreground } else { pid }
             }
-            Backend::Tmux { pid, .. } => pid,
+            Backend::Tmux {
+                pid, ref directory, ..
+            } => {
+                if let Some(path) = directory.borrow().as_ref() {
+                    return Some(path.clone());
+                }
+                pid
+            }
         };
         #[cfg(target_os = "macos")]
         return proc::cwd(pid).ok();

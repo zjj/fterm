@@ -143,7 +143,7 @@ impl PaneNode {
                     prefs.font_size = size;
                     prefs.cell = cell;
                 }
-                let grid = Grid::new(
+                let mut grid = Grid::new(
                     prefs,
                     *id,
                     pane.session.clone(),
@@ -156,12 +156,49 @@ impl PaneNode {
                         Default::default()
                     },
                 );
+                let pane_id = *id;
+                let hit = workspace
+                    .link
+                    .as_ref()
+                    .filter(|h| h.pane == pane_id && workspace.panel.menu.is_none());
+                grid.link = hit.cloned();
                 let grid = Hoverable::new(pane.pointer.clone(), |_| {
                     Clipped::new(grid.finish()).finish()
                 })
-                .with_cursor(Cursor::IBeam)
+                .on_hover(move |hovered, ctx, _, _| {
+                    if !hovered {
+                        ctx.reset_cursor();
+                        ctx.dispatch_typed_action(Action::HoverLink(pane_id, None));
+                    }
+                })
                 .with_propagate_drag()
                 .finish();
+                let grid = if let Some(hit) = hit.filter(|h| h.valid) {
+                    let tooltip = Container::new(
+                        Text::new(hit.label.clone(), workspace.ui, 12.)
+                            .with_color(workspace.colors.bg)
+                            .finish(),
+                    )
+                    .with_uniform_padding(5.)
+                    .with_background_color(workspace.colors.fg)
+                    .finish();
+                    Stack::new()
+                        .with_child(grid)
+                        .with_positioned_overlay_child(
+                            SavePosition::new(tooltip, "terminal_link")
+                                .for_single_frame()
+                                .finish(),
+                            OffsetPositioning::offset_from_parent(
+                                hit.position + Vector2F::new(0., f32::from(hit.size.2[1]) + 3.),
+                                ParentOffsetBounds::WindowByPosition,
+                                ParentAnchor::TopLeft,
+                                ChildAnchor::TopLeft,
+                            ),
+                        )
+                        .finish()
+                } else {
+                    grid
+                };
                 let pane = if workspace.tmux.is_some() || tab.panes.len() == 1 {
                     grid
                 } else {
