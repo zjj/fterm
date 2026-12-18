@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 <img src="assets/fterm.png" alt="fterm app icon" width="128">
 
-fterm is a terminal for macOS and Linux (native Wayland). It uses WarpUI for the interface and Alacritty for the terminal core. Organize shells and tmux sessions in local or SSH workspaces. No app sign-in, AI agents, cloud services, or telemetry.
+fterm is a terminal workspace for macOS and Linux (native Wayland). It combines WarpUI's interface and Alacritty's terminal core with tmux for persistent sessions by default, both locally and over SSH. No app sign-in, AI agents, cloud services, or telemetry.
 
 ![fterm on macOS with vertical tabs and three terminal panes for a dev server, tests, and logs](assets/app.png)
 
@@ -14,11 +14,11 @@ The `f` comes from Mary Shelley's *Frankenstein*, and `term` is short for *termi
 
 ## Features
 
+- **Persistent terminals**: With tmux, close a window or quit fterm without stopping your tasks. Reconnect to the same tabs and panes using fterm's interface, without a nested tmux UI.
 - **Vertical tabs**: Search, group, and drag tabs to reorder them in a collapsible sidebar. Click `+` to create a named tab.
 - **Nested splits**: Each pane runs its own shell. Drag the dividers to resize panes.
 - **Terminal search**: Search the active pane's screen contents and scrollback.
 - **Background bells**: A dot marks an unread tab or its collapsed parent. Bring the tab to the foreground to clear it. Enable **Settings → Window → Notify when a background terminal rings** for one desktop notification per unread tab. Click the notification to return to that tab.
-- **Experimental tmux mode**: Switch between sessions in the same window using fterm's own sidebar, tabs, and splits, without a nested tmux interface.
 - **Local settings**: Click the gear at the bottom of the sidebar to choose a theme, monospace font, font size, line spacing, and startup shell. The clock beside it shows the local date and time (`YYYY-MM-DD HH:MM`). The app itself works offline.
 
 ## Keyboard hints: jump without the mouse
@@ -35,39 +35,47 @@ Click **New Workspace…** or `+` next to **Workspaces**, choose **Local** or **
 
 Set **Working Directory** to choose where new terminals and tmux sessions start. Use an absolute path, `~`, or a path starting with `~/`; leave it blank for the target user's home directory. The folder button lets you browse on the local or remote host, and the saved directory appears next to the workspace name.
 
+Choose **New Terminal** from the workspace's `+` menu or the empty workspace view. **New Terminal with Name…** names the tab, not a separate tmux session. Both follow the [Session Persistence](#persistent-terminals) setting. Switching workspaces keeps background terminals running.
+
 Right-click a workspace header or blank space inside its border for workspace details and management actions. Choose **Edit Workspace…** to change the name or default directory without affecting running terminals, SSH connections, or tmux sessions.
 
 Choose **Delete Workspace** to remove an unused workspace. A disconnected SSH workspace can be removed without reconnecting. This deletes only its local configuration and restore records. Remote tmux sessions keep running, but recreating the workspace gives it a new socket and won't rediscover those sessions.
 
 Right-click a workspace, terminal, or tmux session to move it up or down among its peers. A tmux session carries its own order while it exists, without changing its name; ordinary terminal order lasts for the current window.
 
-Choose **New Terminal** or **New Terminal with Name…** from a workspace’s `+` menu. **Settings → Shell → Session Persistence** defaults to **Automatic**: fterm uses tmux on the target host when available, or a regular shell on that same host if tmux is missing. Choose **Disabled** for regular shells by default. Changing this setting does not affect running or saved sessions. New tabs and splits in an existing terminal keep its type.
-
-Persistent tabs appear directly under the workspace. Select **Connect Persistent Terminals** to reconnect without adding a tab. Use **Advanced → New Plain Terminal** for a one-off regular shell or **Advanced → New tmux Session…** for a separate named session. Right-click a tab to create a group.
-
-Switching keeps background terminals running. Each workspace has its own tmux socket, so session names can repeat even on the same host.
-
 ### Remote (SSH)
 
 Creating or opening a remote workspace connects through system OpenSSH. It uses your SSH config, keys and agent. When input is needed, OpenSSH opens an authentication dialog. macOS includes a fallback dialog; on Linux install an SSH askpass helper and configure `SSH_ASKPASS` if necessary. Passwords and passphrases are not saved by fterm. Cancel and click the folder to retry.
 
-Within a window, terminals, splits and tmux share the workspace connection. Remote tmux must be on the remote command path. Ordinary shells are not restored. Restarting fterm never connects over SSH until you open a remote workspace, even when a tmux session was active.
+Within an app window, plain terminals and tmux share the workspace's SSH connection. fterm does not connect over SSH at startup; open the remote workspace to connect or resume its saved session.
 
-## tmux mode (experimental)
+## Persistent terminals
 
-With tmux (3.8 recommended), quitting fterm or closing an app window leaves tasks running. Explicitly closing a tab or pane ends its processes. This is not a backup: recovery requires the original session and server to remain alive. Connected named sessions have their own `+` to create a tmux window.
+**Settings → Shell → Session Persistence** defaults to **Automatic**. **New Terminal** uses tmux on the host where the shell runs. Install tmux there (3.8 recommended); for SSH workspaces, it must be available to non-interactive commands on the remote host.
 
-On attach or reconnect, each pane restores up to 10,000 recent lines of scrollback retained by tmux, locally or over SSH. Scroll up, search, or copy as usual. Alternate-screen programs and failed history captures restore only the visible screen.
+If fterm confirms that tmux is missing, it opens a plain shell on that same host and shows a notice. Other tmux or SSH failures are reported rather than silently switching backends. Choose **Disabled** to default to plain shells, or **Advanced → New Plain Terminal** in the workspace's `+` menu to open just one. Existing terminals and restore records are unaffected; adding a tab or split from an existing terminal keeps its backend. `-e` / `--command` still runs an explicit command in a temporary plain terminal.
+
+Each workspace has a dedicated tmux socket, separate from the default tmux socket. The first persistent tab starts the workspace's default session, and each subsequent **New Terminal** adds a tab to it. Its tabs appear directly under the workspace. If that session is still running but not connected, choose **Connect Persistent Terminals** to reconnect without adding a tab.
 
 | tmux | In fterm |
 | --- | --- |
-| Session | A row in its workspace alongside ordinary terminals |
-| Window | A tab under its session, such as `API (5 panes)`; simple single-window sessions occupy just one row |
+| Session | The workspace's default session has no separate row. Sessions created with **Advanced → New tmux Session…** appear as named rows with their own `+` menu when connected. |
+| Window | A tab directly under the workspace for the default session, or under its named session. |
 | Pane | A split pane within a tab |
 
-A tmux window named `Project :: API` appears as the `API` tab in the `Project` group. Only the first ` :: ` separator, with spaces on both sides, is recognized. Dragging a tab onto another group's header updates the tmux window name. On reconnect, fterm restores groups from those names.
+Right-click a tab to create a group. A tmux window named `Project :: API` appears as the `API` tab in the `Project` group. Only the first ` :: ` separator, with spaces on both sides, is recognized. Dragging a tab onto another group's header updates the tmux window name. On reconnect, fterm restores groups from those names.
 
-`--tmux` creates or reuses a workspace for the original `fterm` socket, leaving the default tmux server alone:
+### Reconnect and recovery
+
+Closing an app window or quitting fterm disconnects the client and leaves tmux tasks running. Closing a tab or pane instead ends the corresponding tmux window or pane.
+
+When you quit or close the last app window, fterm records the active tmux session in each window, if any. On launch it reconnects the recorded local sessions; saved SSH sessions wait until you open their workspace. If a recorded session no longer exists, fterm reports the failure and does not create a replacement.
+
+On connect or reconnect, each pane restores up to 10,000 recent lines retained by tmux, locally or over SSH. Alternate-screen programs and failed history captures restore only the visible screen. This is not a disk backup: the original tmux server and session must still be running. Plain terminals are not restored after fterm exits. Your shell's own command history is unaffected.
+
+### Legacy `--tmux` option
+
+You do not need `--tmux` for persistent terminals. It creates or reconnects to a named session on the original `fterm` socket for compatibility, separate from regular workspaces:
 
 ```sh
 fterm --tmux "Project A"
@@ -75,11 +83,9 @@ tmux -L fterm list-sessions
 tmux -L fterm attach -t '=Project A'
 ```
 
-Quitting fterm disconnects from tmux without ending its sessions. Local sessions reconnect on launch; remote sessions reconnect when you select their workspace. Missing sessions are not recreated. Local terminal tabs, groups, splits, and working directories are not restored across app launches. Your shell's own command history is unaffected.
-
 ## Build and run from source
 
-Both platforms require Rust. The first build downloads Cargo dependencies.
+Both platforms require Rust. The first build downloads Cargo dependencies. tmux is needed at runtime for persistence, not to build fterm or run plain terminals.
 
 - **macOS**: Requires the full Xcode installation and the Metal Toolchain.
 - **Linux**: Requires a native Wayland session (no X11 or XWayland), an OpenGL driver that supports offscreen EGL contexts, and a Vulkan or OpenGL ES driver for WarpUI. Fonts are discovered through system Fontconfig. fterm uses the installed sans-serif and monospace fonts without requiring a separate `FONTCONFIG_FILE` setting. On Debian or Ubuntu, for example:

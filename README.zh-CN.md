@@ -4,7 +4,7 @@
 
 <img src="assets/fterm.png" alt="fterm 应用图标" width="128">
 
-fterm 是一款面向 macOS 和 Linux（原生 Wayland）的终端，使用 WarpUI 构建界面，以 Alacritty 作为终端核心。可在本地或 SSH 工作区中管理普通终端和 tmux 会话。无需应用登录，没有 AI Agent、云服务或遥测。
+fterm 是一款面向 macOS 和 Linux（原生 Wayland）的终端工作区，使用 WarpUI 构建界面，以 Alacritty 作为终端核心，本地和 SSH 终端默认通过 tmux 持久化。无需应用登录，没有 AI Agent、云服务或遥测。
 
 ![macOS 上的 fterm：左侧是纵向标签，右侧三个窗格分别显示开发服务、测试和日志](assets/app.png)
 
@@ -14,11 +14,11 @@ fterm 是一款面向 macOS 和 Linux（原生 Wayland）的终端，使用 Warp
 
 ## 功能
 
+- **持久化终端**：使用 tmux 时，关闭窗口或退出 fterm 不会中断任务。重连后仍使用 fterm 的侧栏、标签和分屏，无需进入嵌套的 tmux 界面。
 - **纵向标签**：在可折叠的侧栏中搜索、分组和拖拽排序，点击 `+` 可新建命名标签。
 - **嵌套分屏**：每个窗格运行独立的 Shell，可拖动分隔线调整大小。
 - **终端查找**：在当前窗格的屏幕内容和滚动历史中搜索。
 - **后台响铃**：后台标签收到响铃时，在标签或折叠的上级行显示未读圆点。切到前台查看后清除。可在 **Settings → Window → Notify when a background terminal rings** 开启系统通知；每个标签未读期间只通知一次，点击通知返回对应标签。
-- **实验性 tmux 模式**：在同一窗口中切换多个会话，使用 fterm 的原生侧栏、标签和分屏，不显示嵌套的 tmux 界面。
 - **本地设置**：点击侧栏底部的齿轮配置主题、等宽字体、字号、行距和启动 Shell。旁边的时钟显示本机日期和时间（`YYYY-MM-DD HH:MM`）。应用自身无需联网运行。
 
 ## 键盘提示：不用鼠标，直接跳转
@@ -35,39 +35,47 @@ macOS 按 **`⌘⇧J`**，Linux 按 **`Ctrl+Shift+J`**，可见的工作区、�
 
 在 **Working Directory** 中设置新终端和新 tmux 会话的默认启动目录。可填写绝对路径、`~` 或以 `~/` 开头的路径；留空使用目标用户的主目录。点击文件夹按钮可浏览本地或远程主机上的目录，保存的路径会显示在工作区名称旁。
 
+在工作区的 `+` 菜单或空态中选择 **New Terminal**。**New Terminal with Name…** 只为新标签命名，不另外创建 tmux 会话。两个入口都遵循[会话持久化设置](#持久化终端)。切换工作区不会中断后台终端。
+
 右键点击工作区标题或边框内的空白处可查看工作区信息和管理操作。选择 **Edit Workspace…** 可修改名称或默认启动目录，不影响现有终端、SSH 连接或 tmux 会话。
 
 在同一菜单选择 **Delete Workspace** 可删除未使用的工作区。SSH 未连接时无需重连，只删除本地配置和恢复记录。远端 tmux 会话仍会运行，但重新创建工作区会使用新的 socket，不会自动发现原会话。
 
 右键工作区、普通终端或 tmux 会话，可在各自同类条目中上移、下移。tmux 会话在存活期间自带排序信息，无需改名；普通终端的顺序只在当前窗口保留。
 
-点击工作区右侧的 `+`，选择 **New Terminal** 或 **New Terminal with Name…**。**Settings → Shell → Session Persistence** 默认为 **Automatic**：优先使用目标主机的 tmux，找不到时在同一主机打开普通 Shell。选 **Disabled** 可默认使用普通 Shell，不影响运行中的终端或已有恢复记录。在已有终端中用快捷键新建标签和分屏会沿用当前类型。
-
-默认持久化标签直接显示在工作区下。点击 **Connect Persistent Terminals** 可重连而不新增标签。需要临时使用普通终端或单独创建命名会话时，选择 **Advanced → New Plain Terminal** 或 **Advanced → New tmux Session…**。右键标签可新建分组。
-
-切换时后台终端继续运行。每个工作区有独立的 tmux socket，即使连接同一台服务器也可使用同名会话。
-
 ### 远程工作区（SSH）
 
 创建或打开远程工作区时，系统 OpenSSH 使用已有 SSH 配置、密钥和 Agent，需交互时才弹出认证框。macOS 提供内置备用对话框；Linux 请安装 SSH askpass 助手，必要时设置 `SSH_ASKPASS`。fterm 不保存密码或密钥口令。取消后可点击文件夹重试。
 
-同一窗口内，一个工作区的终端、分屏和 tmux 共用 SSH 连接。远端需能在非交互命令环境中运行 tmux。普通 Shell 不跨重启恢复。即使退出时正在使用远程 tmux，重启 fterm 也不会主动连接 SSH，直到你打开远程工作区。
+同一个应用窗口内，工作区的普通终端和 tmux 共用 SSH 连接。fterm 启动时不主动连接 SSH；打开远程工作区后才建立连接或恢复会话。
 
-## tmux 模式（实验性）
+## 持久化终端
 
-使用 tmux（推荐 3.8）时，退出 fterm 或关闭应用窗口不会结束任务，主动关闭标签或窗格才会结束对应进程。持久化不是备份，恢复依赖原 tmux 服务端和会话仍在运行。已连接的命名会话右侧的 `+` 用于新建 tmux window。
+**Settings → Shell → Session Persistence** 默认为 **Automatic**。**New Terminal** 使用实际运行 Shell 的主机上的 tmux（推荐 3.8）。SSH 工作区需要在远端安装 tmux，并让非交互 SSH 命令能够找到它。
 
-首次连接或重连本地及 SSH 会话时，每个窗格从 tmux 保留的历史中恢复最近至多 10,000 行，可向上滚动、查找和复制。备用屏幕或历史读取失败时只恢复可见画面。
+只有确认找不到 tmux 时，fterm 才会在同一主机打开普通 Shell 并提示。其他 tmux 或 SSH 错误会显示原因，不会静默切换。选择 **Disabled** 可让新终端默认使用普通 Shell；只想临时开一个，可在工作区的 `+` 菜单选择 **Advanced → New Plain Terminal**。现有终端和恢复记录不会受影响；在已有终端内新增标签或分屏会沿用当前类型。`-e` / `--command` 仍在独立的临时普通终端中执行指定命令。
+
+每个工作区使用独立的 tmux socket，不占用 tmux 的默认 socket。第一个持久化标签会启动该工作区的默认会话，之后每次 **New Terminal** 只增加一个标签。默认会话的标签直接显示在工作区下。会话仍在运行但尚未连接时，选择 **Connect Persistent Terminals** 可重连而不新增标签。
 
 | tmux | fterm 中的对应项 |
 | --- | --- |
-| Session（会话） | 工作区下的一行，与普通终端并列 |
-| Window（窗口） | 所属会话下的标签，例如 `API (5 panes)`；简单的单窗口会话只占一行 |
+| Session（会话） | 默认会话不单独占一行。用 **Advanced → New tmux Session…** 创建的命名会话单独显示，连接后有自己的 `+` 菜单。 |
+| Window（窗口） | 一个标签，显示在工作区或所属命名会话下。 |
 | Pane（窗格） | 标签内的一个分屏窗格 |
 
-tmux 窗口名 `项目 :: API` 会显示为「项目」组下的 `API` 标签，只识别第一个两侧带空格的 ` :: `。把标签拖到另一个组的标题上，会更新 tmux 窗口名，重连时按名称恢复分组。
+右键点击标签可创建分组。tmux 窗口名 `项目 :: API` 会显示为「项目」组下的 `API` 标签，只识别第一个两侧带空格的 ` :: `。把标签拖到另一个组的标题上，会更新 tmux 窗口名，重连时按名称恢复分组。
 
-`--tmux` 会为原有的 `fterm` socket 创建或复用一个工作区，不影响默认 tmux server：
+### 关闭与恢复
+
+关闭应用窗口或退出 fterm 只断开客户端，tmux 任务继续运行。主动关闭标签或窗格则会结束对应的 tmux window 或 pane。
+
+退出 fterm 或关闭最后一个应用窗口时，fterm 记录各窗口当前显示的 tmux 会话。下次启动时，客户端会重连已记录的本地会话；已记录的 SSH 会话要等你打开对应工作区才会重连。若原会话已不存在，fterm 会提示，不会创建替代会话。
+
+连接或重连时，本地和远程窗格都能从 tmux 恢复最近至多 10,000 行已保留的历史。备用屏幕或历史读取失败时只恢复可见画面。这不是磁盘备份，原 tmux 服务端和会话必须仍在运行。普通终端不会在 fterm 退出后恢复，Shell 自己的命令历史不受影响。
+
+### 兼容旧版 `--tmux`
+
+使用持久化终端不需要传 `--tmux`。这个参数用于在原有的 `fterm` socket 上创建或重连命名会话，与常规工作区分开：
 
 ```sh
 fterm --tmux "Project A"
@@ -75,11 +83,9 @@ tmux -L fterm list-sessions
 tmux -L fterm attach -t '=Project A'
 ```
 
-退出 fterm 只断开连接，不结束 tmux 会话。退出时在前台的本地会话在下次启动时重连，远程会话在选择对应工作区时重连。已不存在的会话不会自动重建。本地终端的标签、分组、分屏和工作目录不会跨重启恢复，Shell 自己的命令历史不受影响。
-
 ## 从源码运行
 
-两个平台都需要 Rust，首次构建需要下载 Cargo 依赖。
+两个平台都需要 Rust，首次构建需要下载 Cargo 依赖。tmux 是持久化功能的运行时依赖，构建 fterm 和使用普通终端不需要 tmux。
 
 - **macOS**：需要完整的 Xcode 和 Metal Toolchain。
 - **Linux**：需要原生 Wayland 会话（不支持 X11/XWayland）、支持 EGL 离屏上下文的 OpenGL 驱动，以及 WarpUI 使用的 Vulkan 或 OpenGL ES 驱动。字体从系统 Fontconfig 自动发现，使用已安装的无衬线和等宽字体，不需要单独设置 `FONTCONFIG_FILE`。以 Debian/Ubuntu 为例：
