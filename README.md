@@ -69,7 +69,7 @@ Right-click a tab to create a group. A tmux window named `Project :: API` appear
 
 Closing an app window or quitting fterm disconnects the client and leaves tmux tasks running. Closing a tab or pane instead ends the corresponding tmux window or pane.
 
-When you quit or close the last app window, fterm records the active tmux session in each window, if any. On launch it reconnects the recorded local sessions; saved SSH sessions wait until you open their workspace. If a recorded session no longer exists, fterm reports the failure and does not create a replacement.
+When you quit or close the last app window, fterm records the active tmux session in each window, if any. On launch it reconnects the recorded local sessions; saved SSH sessions wait until you open their workspace. If local tmux has no sessions left, for example after a reboot, fterm shows an explanation and a **New Terminal** button in the original workspace instead of a retry dialog. No shell starts until you request one. Other restore failures are still reported and never automatically create a replacement session.
 
 On connect or reconnect, each pane restores up to 10,000 recent lines retained by tmux, locally or over SSH. Alternate-screen programs and failed history captures restore only the visible screen. This is not a disk backup: the original tmux server and session must still be running. Plain terminals are not restored after fterm exits. Your shell's own command history is unaffected.
 

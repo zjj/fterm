@@ -464,6 +464,7 @@ pub(super) enum Update {
     Output(u64, Vec<u8>),
     Error(String),
     Ended,
+    RestoreUnavailable,
     Disconnected(String),
 }
 
@@ -577,6 +578,7 @@ impl Client {
         let client = Self(Commands(tx.clone()));
         let socket = socket.to_owned();
         let shell = shell.map(str::to_owned);
+        let restoring_local = remote.is_none() && matches!(&target, Target::Restore(_));
         thread::spawn(move || {
             let result = (|| -> Result<()> {
                 let mut stderr = tempfile::tempfile().context("Cannot record tmux stderr")?;
@@ -654,7 +656,16 @@ impl Client {
                 Ok(())
             })();
             if let Err(err) = result {
-                let _ = updates.send_blocking(Update::Disconnected(format!("{err:#}")));
+                let update = if restoring_local
+                    && err
+                        .downcast_ref::<AttachError>()
+                        .is_some_and(|error| error.0.trim() == "no sessions")
+                {
+                    Update::RestoreUnavailable
+                } else {
+                    Update::Disconnected(format!("{err:#}"))
+                };
+                publish(&updates, update);
             }
         });
         (client, output)
@@ -806,6 +817,17 @@ enum Exit {
     Detached,
 }
 
+#[derive(Debug)]
+struct AttachError(String);
+
+impl std::fmt::Display for AttachError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cannot open tmux workspace: {}", self.0)
+    }
+}
+
+impl std::error::Error for AttachError {}
+
 #[derive(Default)]
 struct PaneOutput {
     escape: bool,
@@ -907,7 +929,7 @@ fn drive(
                     } else if failed {
                         let reason = String::from_utf8_lossy(&data.join(&b'\n')).into_owned();
                         match request {
-                            Request::Attach => bail!("Cannot open tmux workspace: {reason}"),
+                            Request::Attach => return Err(AttachError(reason).into()),
                             Request::Resize(columns, rows)
                                 if reason.trim() == "bad size argument" =>
                             {
@@ -1283,6 +1305,30 @@ mod tests {
         });
         assert!(message.contains("tmux client stderr:"), "{message}");
         assert!(message.contains("too long"), "{message}");
+    }
+
+    #[test]
+    fn local_restore_with_no_sessions_does_not_create_one() {
+        if with_binary(|binary| Command::new(binary).arg("-V").output()).is_err() {
+            eprintln!("Skipping real control-mode test: tmux not installed");
+            return;
+        }
+        let socket = Socket::new();
+        let assert_empty_restore = || {
+            let (_client, updates) =
+                Client::start(&socket.0, Target::Restore("dev".into()), None, None);
+            until(&updates, |update| {
+                assert!(matches!(update, Update::RestoreUnavailable), "{update:?}");
+                Some(())
+            });
+            assert!(list_sessions(&socket.0, None).unwrap().is_empty());
+        };
+        assert_empty_restore();
+
+        socket.run(&["new-session", "-d", "-s", "dev", "/bin/cat"]);
+        socket.run(&["set-option", "-s", "exit-empty", "off"]);
+        socket.run(&["kill-session", "-t", "=dev"]);
+        assert_empty_restore();
     }
 
     #[test]

@@ -640,10 +640,19 @@ impl Preferences {
 pub(super) fn save_json(value: &impl Serialize, path: &Path) -> Result<()> {
     let dir = path.parent().context("Missing preferences directory")?;
     fs::create_dir_all(dir)?;
+    let directory = fs::File::open(dir)
+        .with_context(|| format!("Cannot open configuration directory {}", dir.display()))?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer_pretty(file.as_file_mut(), value)?;
     file.as_file().sync_all()?;
     file.persist(path)?;
+    // The replacement is already visible even if syncing its directory fails.
+    if let Err(err) = directory.sync_all() {
+        eprintln!(
+            "Replaced {}, but could not sync its directory: {err}. The save may not survive a power loss.",
+            path.display()
+        );
+    }
     Ok(())
 }
 

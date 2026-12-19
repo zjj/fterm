@@ -65,11 +65,10 @@ impl WorkspaceConfig {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct Snapshot {
     version: u8,
     windows: Vec<Window>,
-    #[serde(default, alias = "children")]
     workspaces: Vec<WorkspaceConfig>,
 }
 
@@ -179,9 +178,40 @@ fn load(path: &Path) -> Result<Snapshot> {
                 workspaces: vec![],
             });
         }
-        result => result?,
+        result => result.with_context(|| format!("Cannot read {}", path.display()))?,
     };
-    let mut snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+    decode_snapshot(&bytes).with_context(|| format!("Invalid workspace file {}", path.display()))
+}
+
+fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot> {
+    #[derive(Deserialize)]
+    struct SavedSnapshot {
+        version: u8,
+        windows: Vec<Window>,
+        #[serde(default, alias = "children", deserialize_with = "present_list")]
+        workspaces: Option<Vec<WorkspaceConfig>>,
+    }
+
+    fn present_list<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<WorkspaceConfig>>, D::Error> {
+        Vec::deserialize(deserializer).map(Some)
+    }
+
+    let SavedSnapshot {
+        version,
+        windows,
+        workspaces,
+    } = serde_json::from_slice(bytes)?;
+    let mut snapshot = Snapshot {
+        version,
+        windows,
+        workspaces: match version {
+            1 | 2 => workspaces.unwrap_or_default(),
+            3 | 4 => workspaces.context("Missing workspaces list")?,
+            _ => anyhow::bail!("Unsupported workspace version {version}"),
+        },
+    };
     if matches!(snapshot.version, 1 | 2) {
         ensure!(
             snapshot.version == 2 || snapshot.workspaces.is_empty(),
@@ -575,6 +605,22 @@ fn flat_workspaces_preserve_old_ids_and_do_not_reserve_names() {
 }
 
 #[test]
+fn modern_snapshot_without_a_catalog_is_not_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("workspace.json");
+    for version in [3, 4] {
+        let incomplete = format!(r#"{{"version":{version},"windows":[]}}"#);
+        fs::write(&file, &incomplete).unwrap();
+        let result = add_workspace(&file, "Local", None);
+        assert!(result.is_err());
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains(file.to_str().unwrap()), "{message}");
+        assert!(message.contains("Missing workspaces list"), "{message}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), incomplete);
+    }
+}
+
+#[test]
 fn remove_prunes_only_the_deleted_workspaces_restore_records() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("workspace.json");
@@ -696,7 +742,7 @@ fn approve(ctx: &mut AppContext, window: Option<WindowId>, system: bool) -> Appr
         None
     };
     if let Some(e) = &save_error {
-        eprintln!("Cannot save workspace: {e}");
+        eprintln!("Cannot save workspace: {e:#}");
     }
     if system || (!copying && busy == 0 && count <= 1 && save_error.is_none()) {
         return ApproveTerminateResult::Terminate;

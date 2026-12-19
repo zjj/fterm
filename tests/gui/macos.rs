@@ -1879,9 +1879,11 @@ pub fn run() -> anyhow::Result<()> {
                 fterm::save_workspace(ctx).unwrap();
                 let file=settings_path.with_file_name("workspace.json");
                 let good=std::fs::read(&file).unwrap();
-                std::fs::write(&file,b"{broken").unwrap();
-                assert!(fterm::save_workspace(ctx).is_err());
-                assert_eq!(std::fs::read(&file).unwrap(),b"{broken");
+                for invalid in ["{broken", r#"{"version":3,"windows":[]}"#] {
+                    std::fs::write(&file, invalid).unwrap();
+                    assert!(fterm::save_workspace(ctx).is_err());
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
+                }
                 std::fs::write(&file,good).unwrap();
                 println!("Guarded close, IME search and fresh local startup passed");
             });
@@ -2676,11 +2678,38 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| {
                         let restored = ctx.window_ids().next().unwrap();
                         assert!(ctx.element_position_by_id_at_last_frame(restored, "tab_1").is_some());
+                        ctx.windows().close_window(restored, TerminationMode::ForceTerminate);
                     });
-                    assert!(std::process::Command::new("tmux")
-                        .args(["-L", &socket, "kill-server"]).status().unwrap().success());
+                    let stop_server = || {
+                        assert!(std::process::Command::new("tmux")
+                            .args(["-L", &socket, "kill-server"]).status().unwrap().success());
+                    };
+                    stop_server();
                     wait().await;
-                    println!("Automatic persistence: edited directory, named first tab, flat sidebar, Bash and restore passed");
+                    let recovery = app.update(|ctx| {
+                        assert_eq!(ctx.window_ids().count(), 0);
+                        fterm::reopen(ctx, false);
+                        ctx.window_ids().next().unwrap()
+                    });
+                    wait_until("local recovery after tmux server loss", || app.update(|ctx| {
+                        ctx.element_position_by_id_at_last_frame(recovery, "empty_workspace_action").is_some()
+                    })).await;
+                    app.update(|ctx| {
+                        assert!(ctx.element_position_by_id_at_last_frame(recovery, "error_copy").is_none());
+                        let detail = ctx.element_position_by_id_at_last_frame(recovery, "empty_workspace_detail").unwrap().center();
+                        right(ctx, recovery, detail.x(), detail.y(), true);
+                        assert_eq!(ctx.clipboard().read().plain_text, "The previous tmux session is no longer running.");
+                        fterm::save_workspace(ctx).unwrap();
+                        choose(ctx, recovery, "empty_workspace_action");
+                    });
+                    assert!(catalog()["windows"].as_array().unwrap().is_empty());
+                    wait_until("new terminal in the recovered workspace", || app.update(|ctx| {
+                        ctx.element_position_by_id_at_last_frame(recovery, "pane_0").is_some()
+                    })).await;
+                    assert_eq!(windows("#{pane_current_path}"), format!("{}\n", new_directory.display()));
+                    stop_server();
+                    wait().await;
+                    println!("Automatic persistence: edited directory, Bash, live restore, and empty recovery after tmux server loss passed");
                 }
                 let index = menu.indexOfItemWithTitle(&NSString::from_str("About fterm"));
                 assert!(index >= 0, "missing About fterm menu item");

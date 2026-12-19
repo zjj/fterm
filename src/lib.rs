@@ -298,6 +298,7 @@ impl Source {
 struct LocalRuntime {
     selected: Source,
     tx: async_channel::Sender<(u64, Event)>,
+    restore_unavailable: bool,
 }
 
 struct Workspace {
@@ -532,7 +533,7 @@ fn open_window(
             Err(err) => {
                 workspace
                     .panel
-                    .report_error(format!("Cannot load workspaces: {err}"));
+                    .report_error(format!("Cannot load workspaces: {err:#}"));
             }
         }
         ctx.focus_self();
@@ -572,6 +573,7 @@ impl LocalRuntime {
         Self {
             selected,
             tx: event_sender(selected, ctx),
+            restore_unavailable: false,
         }
     }
 }
@@ -712,14 +714,6 @@ impl Workspace {
             remote,
             directory,
         );
-        if !is_remote
-            && let Err(err) = client
-                .commands()
-                .send("refresh-client -B 'fterm-cwd:%*:#{pane_current_path}'".into())
-        {
-            self.panel
-                .report_error(format!("Cannot track tmux directories: {err}"));
-        }
         let source = Source {
             workspace,
             connection: self.next_source,
@@ -840,7 +834,10 @@ impl Workspace {
         {
             return;
         }
-        if matches!(update, tmux::Update::Ended | tmux::Update::Disconnected(_)) {
+        let restore_unavailable = matches!(update, tmux::Update::RestoreUnavailable);
+        if restore_unavailable
+            || matches!(update, tmux::Update::Ended | tmux::Update::Disconnected(_))
+        {
             if let tmux::Update::Disconnected(error) = update {
                 let mut retry = None;
                 self.in_source(source, |view, _| {
@@ -859,13 +856,13 @@ impl Workspace {
                     self.panel.report_workspace_error(source.workspace, error);
                 }
             }
+            let runtime = self.workspaces.get_mut(&source.workspace).unwrap();
+            if runtime.selected == source {
+                runtime.restore_unavailable |= restore_unavailable;
+                runtime.selected = Source::local(source.workspace);
+            }
             if self.source == Some(source) {
                 self.switch_local();
-            } else {
-                let runtime = self.workspaces.get_mut(&source.workspace).unwrap();
-                if runtime.selected == source {
-                    runtime.selected = Source::local(source.workspace);
-                }
             }
             self.parked.remove(&source);
             self.read_current(ctx);
@@ -879,6 +876,10 @@ impl Workspace {
             return;
         }
         if let tmux::Update::Session(id, name) = &update {
+            self.workspaces
+                .get_mut(&source.workspace)
+                .unwrap()
+                .restore_unavailable = false;
             self.deferred_restore
                 .take_if(|(workspace, _)| *workspace == source.workspace);
             self.panel.record_session(source.workspace, *id, name);
@@ -894,6 +895,16 @@ impl Workspace {
         match update {
             tmux::Update::Session(id, name) => {
                 if let Some(tmux) = &mut self.tmux {
+                    if tmux.session.is_none()
+                        && !tmux.remote
+                        && let Err(err) = tmux
+                            .client
+                            .commands()
+                            .send("refresh-client -B 'fterm-cwd:%*:#{pane_current_path}'".into())
+                    {
+                        self.panel
+                            .report_error(format!("Cannot track tmux directories: {err}"));
+                    }
                     tmux.session = Some(id);
                     tmux.launch_retry = None;
                     tmux.name = name;
@@ -930,9 +941,10 @@ impl Workspace {
                 }
                 return;
             }
-            tmux::Update::Ended | tmux::Update::Disconnected(_) | tmux::Update::Error(_) => {
-                unreachable!()
-            }
+            tmux::Update::Ended
+            | tmux::Update::RestoreUnavailable
+            | tmux::Update::Disconnected(_)
+            | tmux::Update::Error(_) => unreachable!(),
         }
         if foreground {
             ctx.notify();
@@ -1569,6 +1581,9 @@ impl Workspace {
     }
 
     fn insert_plain_tab(&mut self, name: Option<String>, pane: Pane) {
+        if let Some(id) = self.workspace_id() {
+            self.workspaces.get_mut(&id).unwrap().restore_unavailable = false;
+        }
         let id = pane.id;
         let group = self.current().and_then(|t| t.group);
         let index = self.index(self.active).map_or(0, |i| i + 1);

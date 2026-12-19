@@ -1449,7 +1449,7 @@ impl Workspace {
             }),
             Err(err) => self
                 .panel
-                .report_error(format!("Cannot reorder workspaces: {err}")),
+                .report_error(format!("Cannot reorder workspaces: {err:#}")),
         }
     }
 
@@ -1535,7 +1535,7 @@ impl Workspace {
                     self.panel.folder_mut(id).workspace = updated;
                     self.panel.cancel();
                 }
-                Err(err) => self.panel.session_error = Some(err.to_string()),
+                Err(err) => self.panel.session_error = Some(format!("{err:#}")),
             }
             return;
         }
@@ -1569,7 +1569,7 @@ impl Workspace {
                         mode: ScrollToPositionMode::FullyIntoView,
                     });
                 }
-                Err(err) => self.panel.session_error = Some(err.to_string()),
+                Err(err) => self.panel.session_error = Some(format!("{err:#}")),
             }
             return;
         }
@@ -2005,7 +2005,11 @@ impl Workspace {
                 (Some(id), _) => (
                     "terminal.svg",
                     "No terminals open",
-                    "Open a terminal to start working in this workspace.",
+                    if self.workspaces[&id].restore_unavailable {
+                        "The previous tmux session is no longer running."
+                    } else {
+                        "Open a terminal to start working in this workspace."
+                    },
                     "New Terminal",
                     Action::NewTerminal(id, None),
                 ),
@@ -2043,9 +2047,14 @@ impl Workspace {
                     .copyable(),
             )
             .with_child(
-                Text::new(detail, self.ui, 14.)
-                    .with_color(colors.muted)
-                    .copyable(),
+                SavePosition::new(
+                    Text::new(detail, self.ui, 14.)
+                        .with_color(colors.muted)
+                        .copyable(),
+                    "empty_workspace_detail",
+                )
+                .for_single_frame()
+                .finish(),
             )
             .with_child(
                 Container::new(
