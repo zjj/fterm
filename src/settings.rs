@@ -76,6 +76,38 @@ fn mix(a: ColorU, b: ColorU, ratio: u16) -> ColorU {
     ColorU::new(channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b), 255)
 }
 
+fn luminance(color: ColorU) -> f64 {
+    let linear = |channel: u8| {
+        let value = f64::from(channel) / 255.;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+}
+
+fn contrast(a: ColorU, b: ColorU) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn contrasting_ink(background: ColorU) -> ColorU {
+    let (black, white) = (ColorU::from_u32(0x000000ff), ColorU::from_u32(0xffffffff));
+    if contrast(background, black) >= contrast(background, white) {
+        black
+    } else {
+        white
+    }
+}
+
+pub(super) fn primary_colors(accent: ColorU, hovered: bool) -> (ColorU, ColorU) {
+    let ink = contrasting_ink(accent);
+    let fill = mix(accent, contrasting_ink(ink), if hovered { 12 } else { 0 });
+    (fill, ink)
+}
+
 impl Theme {
     pub fn colors(self) -> Colors {
         let (name, bg, fg, accent, ansi) = match self {
@@ -135,7 +167,7 @@ impl Theme {
             ColorU::from_u32(fg),
             ColorU::from_u32(accent),
         );
-        Colors {
+        let mut colors = Colors {
             name,
             bg,
             fg,
@@ -143,7 +175,15 @@ impl Theme {
             ansi,
             muted: mix(bg, fg, 72),
             selection: mix(bg, accent, 36),
-        }
+        };
+        let surfaces = [bg, colors.surface(), colors.active_surface()];
+        let ink = contrasting_ink(colors.surface());
+        colors.muted = (0..100)
+            .step_by(5)
+            .map(|amount| mix(colors.muted, ink, amount))
+            .find(|color| surfaces.iter().all(|bg| contrast(*color, *bg) >= 4.5))
+            .unwrap_or(ink);
+        colors
     }
 }
 
@@ -156,6 +196,9 @@ impl Colors {
     }
     pub fn surface(self) -> ColorU {
         mix(self.bg, self.fg, 6)
+    }
+    pub(super) fn active_surface(self) -> ColorU {
+        mix(self.surface(), self.accent, 16)
     }
 }
 
@@ -800,15 +843,7 @@ impl Workspace {
         let c = self.colors;
         let prefs = &self.prefs;
         let radius = |size| CornerRadius::with_all(Radius::Pixels(size));
-        let accent_ink = if 299 * u32::from(c.accent.r)
-            + 587 * u32::from(c.accent.g)
-            + 114 * u32::from(c.accent.b)
-            > 140_000
-        {
-            ColorU::from_u32(0x101418ff)
-        } else {
-            ColorU::from_u32(0xffffffff)
-        };
+        let (_, accent_ink) = primary_colors(c.accent, false);
         let text = |label: &str, size, color| {
             Text::new_inline(label.to_owned(), self.ui, size)
                 .with_clip(ClipConfig::ellipsis())
@@ -825,13 +860,14 @@ impl Workspace {
             let row = Hoverable::new(mouse.clone(), move |state| {
                 let hovered = state.is_hovered();
                 let (background, border) = if primary {
-                    (
-                        mix(c.accent, accent_ink, if hovered { 10 } else { 0 }),
-                        c.accent,
-                    )
+                    (primary_colors(c.accent, hovered).0, c.accent)
                 } else if selected {
                     (
-                        mix(c.surface(), c.accent, if hovered { 25 } else { 17 }),
+                        if hovered {
+                            mix(c.surface(), c.accent, 21)
+                        } else {
+                            c.active_surface()
+                        },
                         c.accent,
                     )
                 } else if navigation {
@@ -1520,12 +1556,8 @@ impl Workspace {
                 .finish(),
         );
         ConstrainedBox::new(
-            Container::new(panel.finish())
+            crate::sidebar::floating_panel(c, panel.finish())
                 .with_uniform_padding(24.)
-                .with_background_color(c.surface())
-                .with_border(Border::all(1.).with_border_fill(Fill::Solid(c.overlay(50))))
-                .with_corner_radius(radius(18.))
-                .with_drop_shadow(DropShadow::default())
                 .finish(),
         )
         .with_width(700.)
@@ -1536,6 +1568,21 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sidebar_metadata_and_primary_actions_are_readable_in_every_theme() {
+        for theme in super::THEMES {
+            let colors = theme.colors();
+            for surface in [colors.bg, colors.surface(), colors.active_surface()] {
+                assert!(super::contrast(colors.muted, surface) >= 4.5, "{theme:?}");
+            }
+            for accent in [colors.accent, super::ColorU::from_u32(colors.ansi[0][1])] {
+                for hovered in [false, true] {
+                    let (fill, ink) = super::primary_colors(accent, hovered);
+                    assert!(super::contrast(fill, ink) >= 4.5, "{theme:?}");
+                }
+            }
+        }
+    }
     use super::*;
 
     #[test]

@@ -2135,7 +2135,7 @@ impl View for Workspace {
             };
             right.add_child(Expanded::new(1., root).finish());
         } else if self.tmux.is_none() && self.persistent {
-            right.add_child(self.empty_workspace());
+            right.add_child(Expanded::new(1., self.empty_workspace()).finish());
         }
         // Split the existing grid inset between the frame and its outer margin.
         let inset = 8.;

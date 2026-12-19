@@ -18,7 +18,8 @@ use crate::{
 use pathfinder_geometry::vector::{Vector2F, vec2f};
 use std::any::Any;
 use warpui::{
-    SingletonEntity, TypedActionView, color::ColorU, elements::*, text_layout::ClipConfig,
+    SingletonEntity, TypedActionView, color::ColorU, elements::*, fonts::FamilyId,
+    text_layout::ClipConfig,
 };
 
 use crate::settings::{Colors, Preferences, SidebarSize};
@@ -309,7 +310,7 @@ pub struct Panel {
     pub(super) retry: Option<crate::Launch>,
     pub session_error: Option<String>,
     folders: Vec<Folder>,
-    empty_actions: [MouseStateHandle; 2],
+    empty_action: MouseStateHandle,
     pub hidden: bool,
     pub menu: Option<Menu>,
     view_panes: bool,
@@ -342,7 +343,7 @@ impl Default for Panel {
             retry: None,
             session_error: None,
             folders: Vec::new(),
-            empty_actions: Default::default(),
+            empty_action: Default::default(),
             hidden: false,
             menu: None,
             expanded: false,
@@ -707,16 +708,63 @@ impl Panel {
 }
 
 fn icon(colors: Colors, name: &'static str, size: f32) -> Box<dyn Element> {
-    ConstrainedBox::new(Icon::new(name, colors.fg).finish())
+    tinted_icon(colors.fg, name, size)
+}
+
+fn tinted_icon(color: ColorU, name: &'static str, size: f32) -> Box<dyn Element> {
+    ConstrainedBox::new(Icon::new(name, color).finish())
         .with_width(size)
         .with_height(size)
         .finish()
 }
+
 pub(super) fn region_frame(colors: Colors, body: Box<dyn Element>, inset: f32) -> Container {
     Container::new(body)
         .with_uniform_padding(inset - 1.)
-        .with_border(Border::all(1.).with_border_fill(Fill::Solid(colors.overlay(38))))
-        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+        .with_border(Border::all(1.).with_border_fill(Fill::Solid(colors.overlay(32))))
+        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(8.)))
+}
+
+pub(super) fn floating_panel(colors: Colors, body: Box<dyn Element>) -> Container {
+    Container::new(body)
+        .with_background_color(colors.surface())
+        .with_border(Border::all(1.).with_border_fill(Fill::Solid(colors.overlay(48))))
+        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(14.)))
+        .with_drop_shadow(DropShadow::default())
+}
+
+pub(super) fn action_button(
+    colors: Colors,
+    ui: FamilyId,
+    mouse: &MouseStateHandle,
+    label: impl Into<String>,
+    action: Action,
+    accent: Option<ColorU>,
+) -> Box<dyn Element> {
+    let label = label.into();
+    Hoverable::new(mouse.clone(), move |state| {
+        let hovered = state.is_hovered();
+        let (fill, ink, border) = if let Some(accent) = accent {
+            let (fill, ink) = crate::settings::primary_colors(accent, hovered);
+            (fill, ink, fill)
+        } else {
+            (
+                colors.overlay(if hovered { 28 } else { 12 }),
+                colors.fg,
+                colors.overlay(if hovered { 52 } else { 34 }),
+            )
+        };
+        Container::new(Text::new_inline(label, ui, 13.).with_color(ink).copyable())
+            .with_horizontal_padding(14.)
+            .with_vertical_padding(8.)
+            .with_background_color(fill)
+            .with_border(Border::all(1.).with_border_fill(Fill::Solid(border)))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(8.)))
+            .finish()
+    })
+    .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
+    .with_cursor(warpui::platform::Cursor::PointingHand)
+    .finish()
 }
 
 fn chevron(collapsed: bool) -> &'static str {
@@ -762,11 +810,12 @@ fn button_hoverable(
     Hoverable::new(mouse.clone(), move |state| {
         Container::new(child)
             .with_uniform_padding(padding)
-            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
             .with_background_color(colors.overlay(if state.is_hovered() { 26 } else { 0 }))
             .finish()
     })
     .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
+    .with_cursor(warpui::platform::Cursor::PointingHand)
 }
 
 impl Workspace {
@@ -1386,23 +1435,75 @@ impl Workspace {
             return self.dialog_frame(col.finish());
         }
         if self.panel.naming() {
-            col = col.with_spacing(6.);
+            col = col.with_spacing(8.);
             let tmux = matches!(menu, Menu::NewTmux(_));
             let editing = matches!(menu, Menu::EditWorkspace(_) | Menu::ChangeDirectory(_));
-            if matches!(menu, Menu::NewWorkspace) {
-                let mut types = Flex::row().with_spacing(8.);
-                for (i, title) in ["Local", "Remote (SSH)"].into_iter().enumerate() {
-                    let active = self.panel.remote == (i == 1);
-                    types.add_child(item(
-                        &mouse[2 + i],
-                        format!("{} {title}", if active { "●" } else { "○" }),
-                        Action::WorkspaceType(i == 1),
-                        if i == 1 {
-                            "remote_workspace"
+            if matches!(menu, Menu::NewWorkspace | Menu::EditWorkspace(_)) {
+                col.add_child(
+                    Text::new_inline(
+                        if editing {
+                            "Edit Workspace"
                         } else {
-                            "local_workspace"
+                            "New Workspace"
                         },
-                    ));
+                        self.ui,
+                        20.,
+                    )
+                    .with_color(self.colors.fg)
+                    .copyable(),
+                );
+            }
+            if matches!(menu, Menu::NewWorkspace) {
+                let colors = self.colors;
+                let ui = self.ui;
+                let mut types = Flex::row().with_spacing(6.);
+                for (i, title) in ["Local", "Remote (SSH)"].into_iter().enumerate() {
+                    let remote = i == 1;
+                    let active = self.panel.remote == remote;
+                    let choice = Hoverable::new(mouse[2 + i].clone(), move |state| {
+                        Container::new(
+                            Align::new(
+                                Text::new_inline(title, ui, 13.)
+                                    .with_color(if active { colors.fg } else { colors.muted })
+                                    .copyable(),
+                            )
+                            .finish(),
+                        )
+                        .with_vertical_padding(7.)
+                        .with_background_color(if active {
+                            colors.active_surface()
+                        } else {
+                            colors.overlay(if state.is_hovered() { 19 } else { 0 })
+                        })
+                        .with_border(Border::all(1.).with_border_fill(Fill::Solid(if active {
+                            colors.accent
+                        } else {
+                            colors.overlay(32)
+                        })))
+                        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(7.)))
+                        .finish()
+                    })
+                    .on_click(move |ctx, _, _| {
+                        ctx.dispatch_typed_action(Action::WorkspaceType(remote))
+                    })
+                    .with_cursor(warpui::platform::Cursor::PointingHand)
+                    .finish();
+                    types.add_child(
+                        Expanded::new(
+                            1.,
+                            SavePosition::new(
+                                choice,
+                                if remote {
+                                    "remote_workspace"
+                                } else {
+                                    "local_workspace"
+                                },
+                            )
+                            .for_single_frame()
+                            .finish(),
+                        )
+                        .finish(),
+                    );
                 }
                 col.add_child(types.finish());
             }
@@ -1504,7 +1605,7 @@ impl Workspace {
                 "named_tab_cancel"
             };
             let actions = self.dialog_actions(
-                ("Cancel  Esc", cancel, Action::Dismiss),
+                ("Cancel", cancel, Action::Dismiss),
                 (
                     if editing { "Save  ↩" } else { "Create  ↩" },
                     submit,
@@ -1663,33 +1764,101 @@ impl Workspace {
     }
 
     pub(super) fn empty_workspace(&self) -> Box<dyn Element> {
-        let mut row = Flex::row()
-            .with_main_axis_alignment(MainAxisAlignment::Center)
-            .with_spacing(12.);
-        let actions = match (self.workspace_id(), &self.deferred_restore) {
-            (Some(id), _) if self.panel.transport(id).is_err() => {
-                let label = if self.panel.folder(id).connection.is_some() {
-                    "Connecting via SSH…"
-                } else {
-                    "Connect via SSH"
-                };
-                vec![(label, Action::SelectWorkspace(id))]
-            }
-            (Some(id), _) => vec![("＋ New Terminal", Action::NewTerminal(id, None))],
-            (None, Some((id, _))) => vec![("Reconnect via SSH", Action::SelectWorkspace(*id))],
-            (None, None) => vec![("＋ New Workspace…", Action::Menu(Menu::NewWorkspace))],
-        };
-        for (index, (label, action)) in actions.into_iter().enumerate() {
-            row.add_child(button(
-                self.colors,
-                &self.panel.empty_actions[index],
-                Text::new_inline(label, self.ui, 14.)
-                    .with_color(self.colors.fg)
+        let (image, heading, detail, label, action) =
+            match (self.workspace_id(), &self.deferred_restore) {
+                (Some(id), _) if self.panel.transport(id).is_err() => {
+                    let (heading, detail, label) = if self.panel.folder(id).connection.is_some() {
+                        (
+                            "Connecting to SSH",
+                            "Complete any authentication prompt to continue.",
+                            "Connecting…",
+                        )
+                    } else {
+                        (
+                            "Connect to your workspace",
+                            "Open the SSH connection to use this workspace.",
+                            "Connect via SSH",
+                        )
+                    };
+                    (
+                        "terminal.svg",
+                        heading,
+                        detail,
+                        label,
+                        Action::SelectWorkspace(id),
+                    )
+                }
+                (Some(id), _) => (
+                    "terminal.svg",
+                    "No terminals open",
+                    "Open a terminal to start working in this workspace.",
+                    "New Terminal",
+                    Action::NewTerminal(id, None),
+                ),
+                (None, Some((id, _))) => (
+                    "terminal.svg",
+                    "Resume your workspace",
+                    "Reconnect to restore your remote terminals.",
+                    "Reconnect via SSH",
+                    Action::SelectWorkspace(*id),
+                ),
+                (None, None) => (
+                    "folder.svg",
+                    "Create a workspace",
+                    "Organize local and SSH terminals into workspaces.",
+                    "New Workspace…",
+                    Action::Menu(Menu::NewWorkspace),
+                ),
+            };
+        let colors = self.colors;
+        let content = Flex::column()
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(10.)
+            .with_child(
+                Container::new(tinted_icon(colors.accent, image, 24.))
+                    .with_uniform_padding(14.)
+                    .with_background_color(colors.active_surface())
+                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(14.)))
+                    .finish(),
+            )
+            .with_child(
+                Text::new_inline(heading, self.ui, 24.)
+                    .with_color(colors.fg)
+                    .with_clip(ClipConfig::ellipsis())
                     .copyable(),
-                action,
-            ));
-        }
-        Container::new(row.finish()).with_padding_top(32.).finish()
+            )
+            .with_child(
+                Text::new(detail, self.ui, 14.)
+                    .with_color(colors.muted)
+                    .copyable(),
+            )
+            .with_child(
+                Container::new(
+                    SavePosition::new(
+                        action_button(
+                            colors,
+                            self.ui,
+                            &self.panel.empty_action,
+                            label,
+                            action,
+                            Some(colors.accent),
+                        ),
+                        "empty_workspace_action",
+                    )
+                    .for_single_frame()
+                    .finish(),
+                )
+                .with_padding_top(6.)
+                .finish(),
+            )
+            .finish();
+        Align::new(
+            Container::new(content)
+                .with_horizontal_padding(16.)
+                .finish(),
+        )
+        .finish()
     }
 
     pub(super) fn workspace_title_action(&self, id: WorkspaceId) -> Action {
@@ -1731,33 +1900,72 @@ impl Workspace {
         let active = self.workspace_id() == Some(id);
         let action = self.workspace_title_action(id);
         let name = &folder.workspace.name;
-        let directory = folder.workspace.working_directory.as_deref().unwrap_or("~");
-        let label = if self.persistent {
-            format!("{name} ({directory})")
-        } else {
-            name.clone()
-        };
-        let (title, connected) = if folder.workspace.ssh.is_some() {
-            let (state, connected) = match &folder.connection {
+        let directory = self
+            .persistent
+            .then(|| folder.workspace.working_directory.as_deref().unwrap_or("~"));
+        let ssh = folder
+            .workspace
+            .ssh
+            .as_ref()
+            .map(|_| match &folder.connection {
                 Some(c) if c.transport.is_some() => ("● SSH", true),
                 Some(_) => ("SSH…", false),
                 None => ("○ SSH", false),
+            });
+        let mut copy = ssh.map_or_else(|| name.clone(), |(state, _)| format!("{state}  {name}"));
+        if let Some(directory) = directory {
+            copy = format!("{copy} ({directory})");
+        }
+        let mut heading = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(5. * scale)
+            .with_child(
+                Expanded::new(
+                    1.,
+                    Text::new_inline(name.clone(), self.ui, 13. * scale)
+                        .with_color(colors.fg)
+                        .with_clip(ClipConfig::ellipsis())
+                        .copy_value(copy.clone()),
+                )
+                .finish(),
+            );
+        if let Some((state, connected)) = ssh {
+            let badge = Text::new_inline(state, self.ui, 10. * scale).with_color(colors.muted);
+            let badge = if connected {
+                badge.with_single_highlight(
+                    Highlight::new().with_foreground_color(ColorU::from_u32(colors.ansi[0][2])),
+                    vec![0],
+                )
+            } else {
+                badge
             };
-            (format!("{state}  {label}"), connected)
-        } else {
-            (label, false)
-        };
-        let text = Text::new_inline(title, self.ui, 13. * scale)
-            .with_color(if active { colors.fg } else { colors.muted })
-            .with_clip(ClipConfig::ellipsis());
-        let text = if connected {
-            text.with_single_highlight(
-                Highlight::new().with_foreground_color(ColorU::from_u32(colors.ansi[0][2])),
-                vec![0],
-            )
-        } else {
-            text
-        };
+            heading.add_child(
+                Container::new(badge.copy_value(copy.clone()))
+                    .with_horizontal_padding(5. * scale)
+                    .with_vertical_padding(2. * scale)
+                    .with_background_color(colors.overlay(15))
+                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(5.)))
+                    .finish(),
+            );
+        }
+        let mut identity = Flex::column()
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+            .with_spacing(2. * scale)
+            .with_child(heading.finish());
+        if let Some(directory) = directory {
+            let caption = match (directory, ssh.is_some()) {
+                ("~", false) => "Home directory",
+                ("~", true) => "Remote home",
+                _ => directory,
+            };
+            identity.add_child(
+                Text::new_inline(caption.to_owned(), self.ui, 11. * scale)
+                    .with_color(colors.muted)
+                    .with_clip(ClipConfig::start())
+                    .copy_value(copy),
+            );
+        }
         let title = Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_spacing(6. * scale)
@@ -1767,22 +1975,23 @@ impl Workspace {
                 &folder.label,
                 &format!("workspace_{}", id.socket()),
             ))
-            .with_child(Expanded::new(1., text.copyable()).finish())
+            .with_child(Expanded::new(1., identity.finish()).finish())
             .finish();
         let title = Hoverable::new(folder.label.clone(), move |state| {
             Container::new(title)
                 .with_vertical_padding(6. * scale)
                 .with_padding_left(TREE_ICON_INSET * scale)
-                .with_background_color(colors.overlay(
-                    if state.is_hovered() || (active && collapsed) {
-                        20
-                    } else {
-                        0
-                    },
-                ))
+                .with_padding_right(4. * scale)
+                .with_background_color(if active && collapsed {
+                    colors.active_surface()
+                } else {
+                    colors.overlay(if state.is_hovered() { 16 } else { 0 })
+                })
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
                 .finish()
         })
         .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
+        .with_cursor(warpui::platform::Cursor::PointingHand)
         .finish();
         let title = crate::hints::anchor(self, title, crate::hints::Target::Workspace(id));
         let add = Hoverable::new(folder.add.clone(), move |state| {
@@ -1795,6 +2004,7 @@ impl Workspace {
         .on_click(move |ctx, _, pos| {
             ctx.dispatch_typed_action(Action::Menu(Menu::WorkspaceAdd(id, pos)))
         })
+        .with_cursor(warpui::platform::Cursor::PointingHand)
         .finish();
         let key = id.socket();
         Flex::row()
@@ -2103,11 +2313,13 @@ impl Workspace {
         let clock = Text::new_inline(
             chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
             self.mono,
-            12.,
+            11.,
         )
         .with_color(self.colors.muted)
         .copyable();
         let row = Flex::row()
+            .with_main_axis_size(MainAxisSize::Max)
+            .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_spacing(18.)
             .with_child(
@@ -2121,10 +2333,20 @@ impl Workspace {
                     .finish(),
             )
             .finish();
-        Container::new(row)
-            .with_horizontal_padding(10.)
-            .with_vertical_padding(7.)
-            .finish()
+        let footer = Flex::column()
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+            .with_child(
+                ConstrainedBox::new(
+                    Rect::new()
+                        .with_background(Fill::Solid(self.colors.overlay(32)))
+                        .finish(),
+                )
+                .with_height(1.)
+                .finish(),
+            )
+            .with_child(Container::new(row).with_vertical_padding(7.).finish())
+            .finish();
+        Container::new(footer).with_horizontal_padding(10.).finish()
     }
     fn controls(&self) -> Box<dyn Element> {
         let colors = self.colors;
@@ -2133,25 +2355,10 @@ impl Workspace {
             Some((Target::End, input)) => Some(input),
             _ => None,
         };
-        let searching = search.is_some();
-        let title = search.map_or_else(
-            || {
-                Text::new_inline("Workspaces", self.ui, 12.)
-                    .with_color(colors.muted)
-                    .with_clip(ClipConfig::ellipsis())
-                    .copyable()
-            },
-            |input| input.view(self.ui, 12., colors, &self.marked, None, true),
-        );
-        let title = Container::new(title)
-            .with_uniform_padding(5.)
-            .with_background_color(colors.overlay(if searching { 13 } else { 0 }))
-            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
-            .finish();
-        let title = match search {
-            Some(input) => input.with_text_cursor(title),
-            None => title,
-        };
+        let title = Text::new_inline("Workspaces", self.ui, 14.)
+            .with_color(colors.fg)
+            .with_clip(ClipConfig::ellipsis())
+            .copyable();
         let mut row = Flex::row()
             .with_spacing(4.)
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
@@ -2162,7 +2369,7 @@ impl Workspace {
                     button(
                         colors,
                         &m[4],
-                        icon(colors, "plus.svg", 16.),
+                        tinted_icon(colors.accent, "plus.svg", 16.),
                         Action::Menu(Menu::NewWorkspace),
                     ),
                     "new_workspace",
@@ -2187,9 +2394,45 @@ impl Workspace {
             )
             .with_child(self.settings_button())
             .with_child(self.sidebar_toggle());
-        Container::new(row.finish())
-            .with_horizontal_padding(8.)
-            .with_vertical_padding(4.)
+        let mut controls = Flex::column()
+            .with_spacing(8.)
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+            .with_child(row.finish());
+        if let Some(input) = search {
+            let field = Flex::row()
+                .with_spacing(6.)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_child(tinted_icon(colors.muted, "search.svg", 14.))
+                .with_child(
+                    Expanded::new(
+                        1.,
+                        input.view(self.ui, 13., colors, &self.marked, None, true),
+                    )
+                    .finish(),
+                )
+                .finish();
+            controls.add_child(
+                SavePosition::new(
+                    input.with_text_cursor(
+                        Container::new(field)
+                            .with_horizontal_padding(8.)
+                            .with_vertical_padding(6.)
+                            .with_background_color(colors.bg)
+                            .with_border(
+                                Border::all(1.).with_border_fill(Fill::Solid(colors.accent)),
+                            )
+                            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(7.)))
+                            .finish(),
+                    ),
+                    "workspace_search_input",
+                )
+                .for_single_frame()
+                .finish(),
+            );
+        }
+        Container::new(controls.finish())
+            .with_horizontal_padding(12.)
+            .with_vertical_padding(8.)
             .finish()
     }
     fn tree_icon(
@@ -2367,7 +2610,7 @@ impl Workspace {
             title
         };
         let subtitle = subtitle.map(|s| {
-            Text::new_inline(s, self.ui, scale * if expanded { 12. } else { 10. })
+            Text::new_inline(s, self.ui, scale * if expanded { 12. } else { 11. })
                 .with_clip(ClipConfig::start())
                 .with_color(colors.muted)
                 .copyable()
@@ -2393,9 +2636,9 @@ impl Workspace {
         let scoped = move |action: Action| action.for_row(source, current);
         let row = Hoverable::new(mouse.clone(), move |state| {
             let bg = if selected {
-                Some(26)
+                Some(Fill::Solid(colors.active_surface()))
             } else if state.is_hovered() {
-                Some(13)
+                Some(Fill::Solid(colors.overlay(15)))
             } else {
                 None
             };
@@ -2405,8 +2648,11 @@ impl Workspace {
                 CornerRadius::default(),
                 state.is_hovered(),
                 selected,
-                bg.map(|a| Fill::Solid(colors.overlay(a))),
-                Fill::Solid(colors.overlay(38)),
+                bg,
+                Fill::Solid(ColorU {
+                    a: 128,
+                    ..colors.accent
+                }),
             );
             if state.is_hovered()
                 && let Some(details) = details
@@ -2578,19 +2824,40 @@ impl Workspace {
     }
     fn option(&self, index: usize, label: &str, checked: bool, action: Action) -> Box<dyn Element> {
         let colors = self.colors;
-        let text = if checked {
-            format!("✓  {label}")
+        let text = if let Some((name, shortcut)) = label.split_once("    ") {
+            Flex::row()
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_spacing(8.)
+                .with_child(
+                    Expanded::new(
+                        1.,
+                        Text::new_inline(format!("     {name}"), self.ui, 12.)
+                            .with_color(colors.fg)
+                            .with_clip(ClipConfig::ellipsis())
+                            .copy_value(label.to_owned()),
+                    )
+                    .finish(),
+                )
+                .with_child(
+                    Text::new_inline(shortcut.to_owned(), self.mono, 11.)
+                        .with_color(colors.muted)
+                        .copyable(),
+                )
+                .finish()
         } else {
-            format!("     {label}")
+            Text::new_inline(
+                if checked {
+                    format!("✓  {label}")
+                } else {
+                    format!("     {label}")
+                },
+                self.ui,
+                12.,
+            )
+            .with_color(colors.fg)
+            .copyable()
         };
-        let item = button(
-            colors,
-            &self.panel.menu_items[index],
-            Text::new_inline(text, self.ui, 12.)
-                .with_color(colors.fg)
-                .copyable(),
-            action,
-        );
+        let item = button(colors, &self.panel.menu_items[index], text, action);
         SavePosition::new(item, &format!("option_{index}_{label}"))
             .for_single_frame()
             .finish()
@@ -2731,42 +2998,18 @@ impl Workspace {
         primary: (&'static str, &str, Action),
         accent: ColorU,
     ) -> Box<dyn Element> {
-        let colors = self.colors;
-        let ui = self.ui;
         let mut actions = Flex::row()
             .with_main_axis_alignment(MainAxisAlignment::End)
             .with_spacing(8.);
         for (index, (label, key, action)) in [secondary, primary].into_iter().enumerate() {
-            let item = Hoverable::new(self.panel.menu_items[index].clone(), move |state| {
-                let hovered = state.is_hovered();
-                let (background, border) = if index == 1 {
-                    (
-                        ColorU {
-                            a: if hovered { 76 } else { 48 },
-                            ..accent
-                        },
-                        ColorU { a: 168, ..accent },
-                    )
-                } else {
-                    (
-                        colors.overlay(if hovered { 30 } else { 16 }),
-                        colors.overlay(46),
-                    )
-                };
-                Container::new(
-                    Text::new_inline(label, ui, 13.)
-                        .with_color(colors.fg)
-                        .copyable(),
-                )
-                .with_horizontal_padding(14.)
-                .with_vertical_padding(8.)
-                .with_background_color(background)
-                .with_border(Border::all(1.).with_border_fill(Fill::Solid(border)))
-                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
-                .finish()
-            })
-            .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
-            .finish();
+            let item = action_button(
+                self.colors,
+                self.ui,
+                &self.panel.menu_items[index],
+                label,
+                action,
+                (index == 1).then_some(accent),
+            );
             actions.add_child(SavePosition::new(item, key).for_single_frame().finish());
         }
         actions.finish()
@@ -2775,12 +3018,8 @@ impl Workspace {
     fn dialog_frame(&self, body: Box<dyn Element>) -> Box<dyn Element> {
         let colors = self.colors;
         ConstrainedBox::new(
-            Container::new(body)
+            floating_panel(colors, body)
                 .with_uniform_padding(18.)
-                .with_background_color(colors.surface())
-                .with_border(Border::all(1.).with_border_fill(Fill::Solid(colors.overlay(50))))
-                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(12.)))
-                .with_drop_shadow(DropShadow::default())
                 .finish(),
         )
         .with_width(360.)
@@ -2933,6 +3172,7 @@ impl Workspace {
                 ),
             ));
         }
+        col.add_child(self.session_divider());
         col.add_child(self.option(
             3,
             if cfg!(target_os = "macos") {
@@ -3052,10 +3292,20 @@ impl Workspace {
         else {
             return stack.finish();
         };
-        if matches!(menu, Menu::Settings) {
+        let modal = self.panel.naming()
+            || matches!(
+                menu,
+                Menu::Settings
+                    | Menu::Confirm(..)
+                    | Menu::Error
+                    | Menu::FileTransfer
+                    | Menu::CheckingDirectory(_)
+                    | Menu::DirectoryError(_)
+            );
+        if modal {
             stack = stack.with_child(
                 Rect::new()
-                    .with_background(Fill::Solid(ColorU::new(0, 0, 0, 72)))
+                    .with_background(Fill::Solid(ColorU::new(0, 0, 0, 86)))
                     .finish(),
             );
         }
@@ -3137,26 +3387,25 @@ impl Workspace {
             ),
             Menu::Terminal(pos, selected) => (self.terminal_menu(selected), at(pos)),
         };
-        let popup = if self.panel.naming()
-            || matches!(
-                menu,
-                Menu::Settings
-                    | Menu::Confirm(..)
-                    | Menu::Error
-                    | Menu::FileTransfer
-                    | Menu::CheckingDirectory(_)
-                    | Menu::DirectoryError(_)
-            ) {
-            EventHandler::new(body)
-                .on_left_mouse_down(|_, _, _| DispatchEventResult::StopPropagation)
-                .finish()
+        let popup = if modal {
+            body
         } else {
-            layout::popup(
-                Container::new(body).with_horizontal_padding(8.).finish(),
-                Fill::Solid(colors.surface()),
-                Fill::Solid(colors.overlay(38)),
+            ConstrainedBox::new(
+                floating_panel(colors, body)
+                    .with_uniform_padding(8.)
+                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(10.)))
+                    .finish(),
             )
+            .with_width(if matches!(menu, Menu::Terminal(..)) {
+                248.
+            } else {
+                216.
+            })
+            .finish()
         };
+        let popup = EventHandler::new(popup)
+            .on_left_mouse_down(|_, _, _| DispatchEventResult::StopPropagation)
+            .finish();
         stack
             .with_positioned_overlay_child(
                 Dismiss::new(
@@ -3379,7 +3628,12 @@ impl Workspace {
                     })
                     .finish();
                     let item = Container::new(item)
-                        .with_background_color(colors.overlay(if active { 26 } else { 0 }))
+                        .with_background_color(if active {
+                            colors.active_surface()
+                        } else {
+                            colors.overlay(0)
+                        })
+                        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
                         .finish();
                     list.add_child(
                         Container::new(
@@ -3408,12 +3662,13 @@ impl Workspace {
     pub fn sidebar(&self) -> Box<dyn Element> {
         let colors = self.colors;
         let scale = self.prefs.sidebar_size.factor();
+        let active_workspace = self.workspace_id();
         if self.panel.hidden {
             return Flex::column().with_child(self.sidebar_toggle()).finish();
         }
         let mut tree = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
-            .with_spacing(6.)
+            .with_spacing(8.)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
         let query = self.panel.query().to_lowercase();
         for folder in &self.panel.folders {
@@ -3502,8 +3757,15 @@ impl Workspace {
                             CornerRadius::default(),
                             state.is_hovered(),
                             selected,
-                            state.is_hovered().then(|| Fill::Solid(colors.overlay(13))),
-                            Fill::Solid(colors.overlay(38)),
+                            if selected {
+                                Some(Fill::Solid(colors.active_surface()))
+                            } else {
+                                state.is_hovered().then(|| Fill::Solid(colors.overlay(15)))
+                            },
+                            Fill::Solid(ColorU {
+                                a: 128,
+                                ..colors.accent
+                            }),
                         )
                     })
                     .on_click(move |ctx, _, _| {
@@ -3586,7 +3848,13 @@ impl Workspace {
                 }
             }
             let region = Hoverable::new(folder.region.clone(), move |_| {
-                region_frame(colors, list.finish(), 5.).finish()
+                region_frame(colors, list.finish(), 5.)
+                    .with_background_color(colors.overlay(if Some(id) == active_workspace {
+                        10
+                    } else {
+                        0
+                    }))
+                    .finish()
             })
             .with_defer_events_to_children()
             .on_right_click(move |ctx, _, pos| {
@@ -3615,7 +3883,7 @@ impl Workspace {
             .with_child(Expanded::new(1., content).finish())
             .with_child(self.sidebar_footer())
             .finish();
-        let inner = Container::new(panel).with_background_color(colors.overlay(13));
+        let inner = Container::new(panel).with_background_color(colors.surface());
         layout::resizable_panel(
             self.panel.width.clone(),
             DropTarget::new(inner.finish(), Target::End).finish(),

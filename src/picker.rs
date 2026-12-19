@@ -1076,34 +1076,32 @@ impl Workspace {
         let colors = self.colors;
         let ui = self.ui;
         let control = |mouse: &MouseStateHandle, label: String, action: Action, selected: bool| {
-            let primary = matches!(action, Action::Select | Action::Retry | Action::Go);
+            let primary = matches!(action, Action::Go);
             Hoverable::new(mouse.clone(), move |state| {
-                let alpha = if selected {
-                    48
-                } else if state.is_hovered() {
-                    32
+                let hovered = state.is_hovered();
+                let (background, ink) = if primary {
+                    crate::settings::primary_colors(colors.accent, hovered)
+                } else if selected {
+                    (colors.active_surface(), colors.fg)
                 } else {
-                    12
+                    (colors.overlay(if hovered { 26 } else { 12 }), colors.fg)
                 };
                 Container::new(
                     Text::new_inline(label, ui, 13.)
                         .with_clip(ClipConfig::ellipsis())
-                        .with_color(if primary || selected {
-                            colors.accent
-                        } else {
-                            colors.fg
-                        })
+                        .with_color(ink)
                         .copyable(),
                 )
                 .with_horizontal_padding(8.)
                 .with_vertical_padding(6.)
-                .with_background_color(colors.overlay(alpha))
-                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(5.)))
+                .with_background_color(background)
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
                 .finish()
             })
             .on_click(move |ctx, _, _| {
                 ctx.dispatch_typed_action(crate::Action::Picker(action.clone()))
             })
+            .with_cursor(warpui::platform::Cursor::PointingHand)
         };
         let button = |mouse: &MouseStateHandle, label: String, action: Action| {
             control(mouse, label, action, false).finish()
@@ -1424,10 +1422,13 @@ impl Workspace {
         }
         if !matches!(&picker.state, State::Copying { cancel, .. } if cancel.is_closed()) {
             let complete = matches!(picker.state, State::Complete { .. });
-            let action = button(
+            let action = crate::sidebar::action_button(
+                colors,
+                ui,
                 cancel,
-                if complete { "Done" } else { "Cancel" }.into(),
-                Action::Cancel,
+                if complete { "Done" } else { "Cancel" },
+                crate::Action::Picker(Action::Cancel),
+                complete.then_some(colors.accent),
             );
             footer.add_child(
                 SavePosition::new(
@@ -1458,20 +1459,24 @@ impl Workspace {
             _ => None,
         };
         if let Some((label, action)) = confirmation {
+            let action = crate::sidebar::action_button(
+                colors,
+                ui,
+                primary,
+                label,
+                crate::Action::Picker(action),
+                Some(colors.accent),
+            );
             footer.add_child(
-                SavePosition::new(button(primary, label, action), "picker_primary")
+                SavePosition::new(action, "picker_primary")
                     .for_single_frame()
                     .finish(),
             );
         }
         body.add_child(footer.finish());
         ConstrainedBox::new(
-            Container::new(body.finish())
+            crate::sidebar::floating_panel(colors, body.finish())
                 .with_uniform_padding(18.)
-                .with_background_color(colors.surface())
-                .with_border(Border::all(1.).with_border_fill(Fill::Solid(colors.overlay(50))))
-                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(12.)))
-                .with_drop_shadow(DropShadow::default())
                 .finish(),
         )
         .with_width(460.)

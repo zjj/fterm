@@ -425,6 +425,28 @@ pub fn run() -> anyhow::Result<()> {
                     assert!(if opening { width < pane_width } else { width > pane_width });
                 });
             }
+            app.update(|ctx| choose(ctx, id, "tree_search"));
+            wait_until("expanded workspace search", || app.update(|ctx| {
+                ctx.element_position_by_id_at_last_frame(id, "workspace_search_input").is_some()
+            })).await;
+            app.update(|ctx| {
+                let search = ctx.element_position_by_id_at_last_frame(id, "workspace_search_input").unwrap();
+                let button = ctx.element_position_by_id_at_last_frame(id, "tree_search").unwrap();
+                assert!(search.origin_y() >= button.origin_y() + button.height());
+                assert!(search.width() > 5. * button.width(), "sidebar search should use its own full-width row");
+                ctx.simulate_window_event(
+                    Event::TypedCharacters { chars: "Session A".into() }, id, ctx.presenter(id).unwrap(),
+                );
+            });
+            wait_until("a filtered workspace tree", || app.update(|ctx| {
+                ctx.element_position_by_id_at_last_frame(id, "tab_1").is_some()
+                    && ctx.element_position_by_id_at_last_frame(id, "tab_2").is_none()
+            })).await;
+            app.update(|ctx| ctx.simulate_window_event(key("escape"), id, ctx.presenter(id).unwrap()));
+            wait_until("the unfiltered workspace tree", || app.update(|ctx| {
+                ctx.element_position_by_id_at_last_frame(id, "workspace_search_input").is_none()
+                    && ctx.element_position_by_id_at_last_frame(id, "tab_2").is_some()
+            })).await;
             app.update(|ctx|{
                 choose(ctx,id,"view_options");
                 if let Some(path)=std::env::var_os("FTERM_VIEW_FRAME") {
@@ -583,8 +605,18 @@ pub fn run() -> anyhow::Result<()> {
             app.update(|ctx| {
                 assert!(ctx.element_position_by_id_at_last_frame(fresh, "pane_1").is_none());
                 assert!(ctx.element_position_by_id_at_last_frame(fresh, "workspace_fterm").is_none());
-                ctx.simulate_window_event(key("cmd-t"), fresh, ctx.presenter(fresh).unwrap());
             });
+            if let Some(path) = std::env::var_os("FTERM_EMPTY_FRAME") {
+                app.update(|ctx| {
+                    ctx.windows().platform_window(fresh).unwrap().as_ctx().request_frame_capture(Box::new(move |mut frame| {
+                        frame.ensure_rgba();
+                        image::save_buffer(path,&frame.data,frame.width,frame.height,image::ColorType::Rgba8).unwrap();
+                    }));
+                    ctx.invalidate_all_views();
+                });
+                wait().await;
+            }
+            app.update(|ctx| choose(ctx, fresh, "empty_workspace_action"));
             wait().await;
             app.update(|ctx| {
                 assert!(ctx.element_position_by_id_at_last_frame(fresh, "popup").is_some());
