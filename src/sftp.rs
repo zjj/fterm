@@ -1,5 +1,6 @@
 use std::{
     ffi::CString,
+    fmt,
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write},
     os::{
@@ -40,6 +41,8 @@ const ATTRS: u8 = 105;
 const OK: u32 = 0;
 const EOF: u32 = 1;
 const MISSING: u32 = 2;
+const FAILURE: u32 = 4;
+const FILE_EXISTS: u32 = 11;
 const ID: [u8; 4] = 1u32.to_be_bytes();
 const CHUNK: usize = 64 * 1024;
 const MAX_PACKET: usize = 256 * 1024;
@@ -61,6 +64,19 @@ pub(super) enum Outcome {
     Saved(u64),
     Cancelled,
 }
+
+#[derive(Debug)]
+pub(super) struct DestinationExists;
+
+impl fmt::Display for DestinationExists {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "The destination already exists. It won't be overwritten or merged. Choose a different name.",
+        )
+    }
+}
+
+impl std::error::Error for DestinationExists {}
 
 struct Reporter<'a> {
     events: &'a Sender<Progress>,
@@ -276,10 +292,7 @@ impl Transport {
         let Some((child, mut client)) = cancellable(cancel, self.sftp()).await? else {
             return Ok(Outcome::Cancelled);
         };
-        ensure!(
-            client.stat(LSTAT, remote.as_bytes()).await?.is_none(),
-            "The destination already exists. Choose a different name."
-        );
+        client.require_vacant_destination(remote).await?;
         if cancel.is_closed() {
             return Ok(Outcome::Cancelled);
         }
@@ -307,9 +320,11 @@ impl Transport {
             let mut paths = string(temp.as_bytes())?;
             append_string(&mut paths, remote.as_bytes())?;
             // SFTP v3 RENAME refuses an existing destination, unlike posix-rename.
-            client.status(RENAME, &paths).await.context(
-                "Cannot save the remote file. Check the destination and choose an unused name",
-            )?;
+            let result = client.status(RENAME, &paths).await;
+            client
+                .check_destination_result(remote, result)
+                .await
+                .context("Cannot save the remote file")?;
             Ok(Outcome::Saved(copied))
         }
         .await;
@@ -331,21 +346,19 @@ impl Transport {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(local)
             .with_context(|| format!("Cannot open folder {}", local.display()))?;
-        let Some((entries, total)) = scan_tree(local, cancel)? else {
-            return Ok(Outcome::Cancelled);
-        };
         let Some((child, mut client)) = cancellable(cancel, self.sftp()).await? else {
             return Ok(Outcome::Cancelled);
         };
-        ensure!(
-            client.stat(LSTAT, remote.as_bytes()).await?.is_none(),
-            "The destination already exists. Choose a different name."
-        );
+        client.require_vacant_destination(remote).await?;
+        let Some((entries, total)) = scan_tree(local, cancel)? else {
+            return Ok(Outcome::Cancelled);
+        };
         if cancel.is_closed() {
             return Ok(Outcome::Cancelled);
         }
+        let result = client.mkdir(remote).await;
         client
-            .mkdir(remote)
+            .check_destination_result(remote, result)
             .await
             .with_context(|| format!("Cannot create remote folder {remote}"))?;
         let mut created = vec![(RMDIR, remote.to_owned())];
@@ -453,7 +466,7 @@ impl Transport {
         progress: &mut Reporter<'_>,
     ) -> Result<Outcome> {
         match fs::symlink_metadata(local) {
-            Ok(_) => bail!("The destination already exists. Choose a different name."),
+            Ok(_) => return Err(DestinationExists.into()),
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(err).with_context(|| format!("Cannot check {}", local.display()));
@@ -496,7 +509,13 @@ impl Transport {
             return Ok(Outcome::Cancelled);
         }
         temp.persist_noclobber(local)
-            .map_err(|err| err.error)
+            .map_err(|err| {
+                if err.error.kind() == ErrorKind::AlreadyExists {
+                    DestinationExists.into()
+                } else {
+                    anyhow::Error::from(err.error)
+                }
+            })
             .with_context(|| format!("Cannot save {}", local.display()))?;
         Ok(Outcome::Saved(copied))
     }
@@ -562,6 +581,30 @@ impl<I: AsyncWrite + Unpin, O: AsyncRead + Unpin> Client<I, O> {
             return Ok(None);
         }
         Ok(Some(Attributes::parse(reply.expect(ATTRS)?)?))
+    }
+
+    async fn require_vacant_destination(&mut self, path: &str) -> Result<()> {
+        ensure!(
+            self.stat(LSTAT, path.as_bytes()).await?.is_none(),
+            DestinationExists
+        );
+        Ok(())
+    }
+
+    async fn check_destination_result(&mut self, path: &str, result: Result<()>) -> Result<()> {
+        let Err(err) = result else {
+            return Ok(());
+        };
+        match err.downcast_ref::<SftpStatus>().map(|status| status.0) {
+            Some(FILE_EXISTS) => Err(err.context(DestinationExists)),
+            // SFTP v3 can report a name collision as a generic failure.
+            Some(FAILURE) => match self.stat(LSTAT, path.as_bytes()).await {
+                Ok(Some(_)) => Err(err.context(DestinationExists)),
+                Ok(None) => Err(err),
+                Err(check) => Err(err.context(format!("Cannot check the destination: {check:#}"))),
+            },
+            _ => Err(err),
+        }
     }
 
     async fn is_file(&mut self, path: &str) -> Result<bool> {
@@ -723,15 +766,28 @@ impl Reply {
     }
 }
 
+#[derive(Debug)]
+struct SftpStatus(u32);
+
+impl fmt::Display for SftpStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let code = self.0;
+        let message = match code {
+            EOF => "Unexpected end of file",
+            MISSING => "File or folder does not exist",
+            3 => "Permission denied",
+            8 => "Operation not supported",
+            FILE_EXISTS => "The destination already exists",
+            _ => "Operation failed",
+        };
+        write!(f, "{message} (SFTP status {code})")
+    }
+}
+
+impl std::error::Error for SftpStatus {}
+
 fn status_error(code: u32) -> anyhow::Error {
-    let message = match code {
-        EOF => "Unexpected end of file",
-        MISSING => "File or folder does not exist",
-        3 => "Permission denied",
-        8 => "Operation not supported",
-        _ => "Operation failed",
-    };
-    anyhow::anyhow!("{message} (SFTP status {code})")
+    SftpStatus(code).into()
 }
 
 fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
@@ -817,6 +873,41 @@ mod tests {
             let request = input.into_inner();
             assert_eq!(request[13], STAT);
             assert_eq!(&request[22..], path.as_bytes());
+        }
+    }
+
+    #[test]
+    fn late_remote_conflicts_require_a_conflict_status_or_existing_destination() {
+        for (packets, conflict, detail) in [
+            (vec![vec![STATUS, 0, 0, 0, 11]], true, None),
+            (
+                vec![vec![STATUS, 0, 0, 0, 4], vec![ATTRS, 0, 0, 0, 0]],
+                true,
+                None,
+            ),
+            (
+                vec![vec![STATUS, 0, 0, 0, 4], vec![STATUS, 0, 0, 0, 2]],
+                false,
+                None,
+            ),
+            (
+                vec![vec![STATUS, 0, 0, 0, 4], vec![STATUS, 0, 0, 0, 3]],
+                false,
+                Some("Permission denied"),
+            ),
+        ] {
+            let result = block_on(async {
+                let mut client = Client::connect(Cursor::new(Vec::new()), replies(&packets)).await?;
+                let mut paths = string(b"/temp")?;
+                append_string(&mut paths, b"/target")?;
+                let result = client.status(RENAME, &paths).await;
+                client.check_destination_result("/target", result).await
+            });
+            let err = result.unwrap_err();
+            assert_eq!(err.is::<DestinationExists>(), conflict, "{err:#}");
+            if let Some(detail) = detail {
+                assert!(format!("{err:#}").contains(detail));
+            }
         }
     }
 

@@ -24,7 +24,7 @@ use crate::{
     input::{FormField, Pointer},
     links::RemotePath,
     settings::Colors,
-    sftp::{Direction, Outcome, Progress, cancellable},
+    sftp::{DestinationExists, Direction, Outcome, Progress, cancellable},
     shortcuts::is_text_shortcut,
     sidebar::{CopyableText, dialog_caption, dialog_title, icon_button, input_frame, tinted_icon},
     ssh, tmux,
@@ -1247,12 +1247,15 @@ impl Workspace {
         let (progress_tx, progress_rx) = async_channel::bounded(2);
         let display = transfer_path_label(&target.path, target.host.as_deref());
         picker.feedback = None;
-        picker.state = State::Copying {
-            cancel,
-            progress: None,
-            direction,
-            target: display.clone(),
-        };
+        let previous = std::mem::replace(
+            &mut picker.state,
+            State::Copying {
+                cancel,
+                progress: None,
+                direction,
+                target: display.clone(),
+            },
+        );
         ctx.spawn_stream_local(
             progress_rx,
             move |view, update, ctx| {
@@ -1280,6 +1283,18 @@ impl Workspace {
                 }
                 Ok((Outcome::Cancelled, _)) if picker.transfer.is_none() => {
                     view.panel.picker = None;
+                    ctx.notify();
+                    return;
+                }
+                Err(err) if err.is::<DestinationExists>() => {
+                    picker.state = previous;
+                    if matches!(picker.state, State::Ready(_)) {
+                        picker.filename_focused = true;
+                        if let Some(input) = picker.input() {
+                            input.select_all();
+                        }
+                    }
+                    picker.feedback = Some(format!("{err:#}"));
                     ctx.notify();
                     return;
                 }
@@ -1848,7 +1863,11 @@ impl Workspace {
                 }
             }
             if let Some(err) = &picker.feedback {
-                body.add_child(message(err.clone()));
+                body.add_child(
+                    SavePosition::new(message(err.clone()), "picker_feedback")
+                        .for_single_frame()
+                        .finish(),
+                );
             }
         } else {
             body.add_child(list.finish());

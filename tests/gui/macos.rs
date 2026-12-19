@@ -180,13 +180,15 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             let mut ready=ready_rx.try_recv().expect("startup text before user input");
             ready.ensure_rgba();
-            app.update(|ctx|{
+            wait_until("initial local link tooltip", || app.update(|ctx| {
+                if ctx.element_position_by_id_at_last_frame(id, "terminal_link").is_some() {
+                    return true;
+                }
                 let position = ctx.element_position_by_id_at_last_frame(id,"pane_1").unwrap().origin()+vec2f(4.,5.);
                 ctx.simulate_window_event(Event::MouseMoved {position,cmd:false,shift:false,is_synthetic:false},id,ctx.presenter(id).unwrap());
-            });
-            wait().await;
+                false
+            })).await;
             app.update(|ctx|{
-                assert!(ctx.element_position_by_id_at_last_frame(id,"terminal_link").is_some());
                 let tab=ctx.element_position_by_id_at_last_frame(id,"tab_1").expect("first Warp tab");
                 assert!(tab.width()>180. && tab.width()<=248. && tab.height()>30.,"{tab:?}");
                 drop_files(ctx, id, "pane_1", vec![
@@ -792,6 +794,8 @@ pub fn run() -> anyhow::Result<()> {
                     let finished = destination.join("finished");
                     std::fs::create_dir(&source).unwrap();
                     std::fs::create_dir_all(finished.join("archive")).unwrap();
+                    let collision = finished.join("existing.bin");
+                    std::fs::write(&collision, b"existing download").unwrap();
                     let name = format!("fterm-{} [copy].bin", uuid::Uuid::new_v4());
                     let payload: Vec<u8> = (0..130_000).map(|i| (i % 251) as u8).collect();
                     std::fs::write(source.join("source.bin"), &payload).unwrap();
@@ -867,6 +871,21 @@ pub fn run() -> anyhow::Result<()> {
                             let mut frame = rx.try_recv().expect("transfer picker frame");
                             frame.ensure_rgba();
                             image::save_buffer(path, &frame.data, frame.width, frame.height, image::ColorType::Rgba8).unwrap();
+                        }
+                        if !upload {
+                            app.update(|ctx| {
+                                send_key(ctx, "cmd-a");
+                                ctx.simulate_window_event(Event::TypedCharacters { chars: "existing.bin".into() }, deferred, ctx.presenter(deferred).unwrap());
+                                send_key(ctx, "enter");
+                            });
+                            wait_until("download name conflict in the destination picker", || {
+                                app.update(|ctx| visible(ctx, "picker_feedback") && visible(ctx, "transfer_filename"))
+                            }).await;
+                            assert_eq!(std::fs::read(&collision).unwrap(), b"existing download");
+                            app.update(|ctx| {
+                                ctx.simulate_window_event(Event::TypedCharacters { chars: save_as.into() }, deferred, ctx.presenter(deferred).unwrap());
+                            });
+                            assert!(!finished.join(save_as).exists(), "editing a conflicting name must not start a download");
                         }
                         app.update(|ctx| {
                             send_key(ctx, "enter");
@@ -1034,16 +1053,41 @@ pub fn run() -> anyhow::Result<()> {
                     assert!(received_folder.join("nested/empty").is_dir());
                     assert!(!default_file.exists() && !default_folder.exists(), "an edited drop must not use the default path");
                     std::fs::write(&file, b"replacement").unwrap();
-                    app.update(|ctx| drop(ctx, &file));
-                    wait_until("conflicting upload confirmation", || app.update(confirming)).await;
-                    app.update(|ctx| {
-                        edit_destination(ctx, edited_file);
-                        choose(ctx, deferred, "picker_primary");
-                    });
-                    wait_until("upload conflict", || app.update(|ctx| visible(ctx, "error_ok"))).await;
-                    assert_eq!(std::fs::read(received_file).unwrap(), payload);
-                    app.update(|ctx| choose(ctx, deferred, "error_ok"));
-                    wait_until("upload conflict dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
+                    let retry_file = destination_dir.join("retried file.bin");
+                    for (source, target) in [(&file, &received_file), (&folder, &received_folder)] {
+                        app.update(|ctx| drop(ctx, source));
+                        wait_until("conflicting upload confirmation", || app.update(confirming)).await;
+                        app.update(|ctx| {
+                            edit_destination(ctx, target.to_str().unwrap());
+                            choose(ctx, deferred, "picker_primary");
+                        });
+                        wait_until("upload conflict in the drop confirmation", || {
+                            app.update(|ctx| confirming(ctx) && visible(ctx, "drop_upload_error"))
+                        }).await;
+                        assert_eq!(std::fs::read(&received_file).unwrap(), payload);
+                        assert_eq!(std::fs::read(received_folder.join("nested/data file.bin")).unwrap(), payload);
+                        app.update(|ctx| {
+                            for event in [key("cmd-a"), key("cmd-c")] {
+                                ctx.simulate_window_event(event, deferred, ctx.presenter(deferred).unwrap());
+                            }
+                            assert_eq!(ctx.clipboard().read().plain_text, target.to_str().unwrap());
+                            if source == &file {
+                                edit_destination(ctx, retry_file.to_str().unwrap());
+                                ctx.simulate_window_event(key("enter"), deferred, ctx.presenter(deferred).unwrap());
+                            } else {
+                                choose(ctx, deferred, "picker_cancel");
+                            }
+                        });
+                        if source == &file {
+                            wait().await;
+                            assert!(!retry_file.exists(), "Return must not restart a conflicting upload");
+                            app.update(|ctx| choose(ctx, deferred, "picker_primary"));
+                            wait_until("renamed retry completion", || app.update(|ctx| visible(ctx, "picker_done"))).await;
+                            assert_eq!(std::fs::read(&retry_file).unwrap(), b"replacement");
+                            app.update(|ctx| choose(ctx, deferred, "picker_done"));
+                        }
+                        wait_until("upload conflict dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
+                    }
                     let cancel_name = format!("{name} cancelled");
                     let cancelled = settings_dir.path().join(&cancel_name);
                     let remote_cancelled = remote_dir.join(&cancel_name);
