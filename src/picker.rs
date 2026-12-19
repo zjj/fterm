@@ -42,12 +42,18 @@ pub(crate) enum Action {
     Hidden,
     Retry,
     Select,
+    ConfirmDrop(Uuid),
 }
 
 enum State {
     Loading,
     Ready(Vec<(Entry, MouseStateHandle)>),
     Error(String),
+    ResolvingDrop {
+        local: PathBuf,
+        cancel: Sender<()>,
+    },
+    ConfirmDrop(DropUpload),
     Copying {
         cancel: Sender<()>,
         progress: Option<Progress>,
@@ -77,6 +83,13 @@ impl Entry {
 struct Destination {
     source: String,
     filename: Input,
+}
+
+struct DropUpload {
+    workspace: WorkspaceId,
+    transport: ssh::Transport,
+    local: PathBuf,
+    destination: Input,
 }
 
 struct Transfer {
@@ -151,7 +164,13 @@ impl Picker {
 
     pub fn is_transfer(&self) -> bool {
         self.transfer.is_some()
-            || matches!(self.state, State::Copying { .. } | State::Complete { .. })
+            || matches!(
+                self.state,
+                State::ResolvingDrop { .. }
+                    | State::ConfirmDrop(_)
+                    | State::Copying { .. }
+                    | State::Complete { .. }
+            )
     }
 
     pub fn is_copying(&self) -> bool {
@@ -266,12 +285,13 @@ impl Picker {
     }
 
     pub fn input(&mut self) -> Option<&mut Input> {
-        if self.location.is_some() {
-            self.location.as_mut()
-        } else if self.filename_focused && matches!(self.state, State::Ready(_)) {
-            Some(&mut self.transfer.as_mut()?.destination.as_mut()?.filename)
-        } else {
-            None
+        match &mut self.state {
+            State::ConfirmDrop(upload) => Some(&mut upload.destination),
+            _ if self.location.is_some() => self.location.as_mut(),
+            State::Ready(_) if self.filename_focused => {
+                Some(&mut self.transfer.as_mut()?.destination.as_mut()?.filename)
+            }
+            _ => None,
         }
     }
 
@@ -440,6 +460,26 @@ fn valid_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.contains('/') && !name.chars().any(char::is_control)
 }
 
+fn drop_destination(path: &str, local: &Path) -> Result<String> {
+    ensure!(
+        workspace::is_directory_path(path) && !path.chars().any(char::is_control),
+        "Enter an absolute remote path or a path starting with ~/."
+    );
+    if path == "~" || path.ends_with('/') {
+        let name = local
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| valid_name(name))
+            .context("The dropped item must have a valid file or folder name.")?;
+        return Ok(format!("{}/{name}", path.trim_end_matches('/')));
+    }
+    ensure!(
+        path.rsplit('/').next().is_some_and(valid_name),
+        "Enter a destination name, or end a directory path with /."
+    );
+    Ok(path.to_owned())
+}
+
 fn list_local(path: &str, files: bool) -> Result<Listing> {
     let path = local_path(path)?;
     let (path, selected) = if files && path.is_file() {
@@ -532,25 +572,21 @@ impl Workspace {
             .working_directory
             .clone()
             .unwrap_or_else(|| "~".into());
-        let target = if let Some(pane) = pane {
-            format!("{} · pane %{pane} · {name}", transport.host())
-        } else {
-            format!(
-                "{}:{}",
-                transport.host(),
-                Path::new(&directory).join(&name).display()
-            )
-        };
         self.panel.cancel();
         self.find = None;
         self.link = Default::default();
         self.marked.clear();
-        self.panel.picker = Some(Picker::new(String::new(), None, None));
-        self.run_copy(
-            Direction::Upload,
-            target.clone(),
-            move |cancel, progress| async move {
-                let Some(directory) = cancellable(&cancel, async {
+        let (cancel, cancellation) = async_channel::bounded(1);
+        let mut picker = Picker::new(String::new(), None, None);
+        let id = picker.id;
+        picker.state = State::ResolvingDrop {
+            local: local.clone(),
+            cancel,
+        };
+        self.panel.picker = Some(picker);
+        ctx.spawn(
+            async move {
+                let Some(directory) = cancellable(&cancellation, async {
                     if let Some(pane) = pane {
                         tmux::remote_pane_directory(&transport, &socket, pane).await
                     } else {
@@ -561,16 +597,97 @@ impl Workspace {
                 })
                 .await?
                 else {
-                    return Ok((Outcome::Cancelled, target));
+                    return Ok(None);
                 };
                 let remote = Path::new(&directory).join(name);
-                let remote = remote.to_str().context("Invalid upload destination")?;
-                let display = format!("{}:{remote}", transport.host());
+                let remote = remote
+                    .to_str()
+                    .context("Invalid upload destination")?
+                    .to_owned();
+                Ok::<_, anyhow::Error>(Some((transport, local, remote)))
+            },
+            move |view, result, ctx| {
+                let Some(picker) = view.panel.picker.as_mut().filter(|p| p.id == id) else {
+                    return;
+                };
+                match result {
+                    Ok(Some((transport, local, remote))) => {
+                        picker.state = State::ConfirmDrop(DropUpload {
+                            workspace,
+                            transport,
+                            local,
+                            destination: Input::from(remote.as_str()),
+                        });
+                    }
+                    Ok(None) => view.panel.picker = None,
+                    Err(error) => {
+                        view.panel.picker = None;
+                        view.panel
+                            .report_error(format!("Cannot prepare upload: {error:#}"));
+                    }
+                }
+                ctx.notify();
+            },
+        );
+        ctx.notify();
+    }
+
+    fn confirm_drop_upload(&mut self, id: Uuid, ctx: &mut ViewContext<Self>) {
+        let Some(picker) = self.panel.picker.as_ref().filter(|p| p.id == id) else {
+            return;
+        };
+        let State::ConfirmDrop(upload) = &picker.state else {
+            return;
+        };
+        let destination = if self.marked.is_empty() {
+            drop_destination(upload.destination.as_str(), &upload.local)
+        } else {
+            Err(anyhow::anyhow!("Finish typing the path before uploading."))
+        };
+        let destination = match destination {
+            Ok(destination) => destination,
+            Err(error) => {
+                self.panel.picker.as_mut().unwrap().feedback = Some(error.to_string());
+                ctx.notify();
+                return;
+            }
+        };
+        let transport = match self.panel.transport(upload.workspace) {
+            Ok(Some(transport)) if transport == upload.transport => transport,
+            _ => {
+                self.panel.picker = None;
+                self.panel.report_error(
+                    "The SSH connection changed. Drop the item again after reconnecting.".into(),
+                );
+                ctx.notify();
+                return;
+            }
+        };
+        let display = format!("{}:{destination}", transport.host());
+        let local = upload.local.clone();
+        self.run_copy(
+            Direction::Upload,
+            display.clone(),
+            move |cancel, progress| async move {
+                let remote = if let Some(relative) = destination.strip_prefix("~/") {
+                    let Some(home) =
+                        cancellable(&cancel, ssh_listing(&transport, "~", RemoteMode::Resolve))
+                            .await?
+                    else {
+                        return Ok((Outcome::Cancelled, display));
+                    };
+                    Path::new(&home.path)
+                        .join(relative.trim_start_matches('/'))
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("Invalid upload destination"))?
+                } else {
+                    destination
+                };
                 let result = transport
-                    .upload_drop(&local, remote, &cancel, &progress)
-                    .await
-                    .with_context(|| format!("Upload to {display} failed"))?;
-                Ok((result, display))
+                    .upload_drop(&local, &remote, &cancel, &progress)
+                    .await?;
+                Ok((result, format!("{}:{remote}", transport.host())))
             },
             ctx,
         );
@@ -802,11 +919,27 @@ impl Workspace {
                 } else if let State::Copying { cancel, .. } = &picker.state {
                     cancel.close();
                 } else {
+                    if let State::ResolvingDrop { cancel, .. } = &picker.state {
+                        cancel.close();
+                    }
                     self.panel.picker = None;
                 }
                 self.marked.clear();
             }
-            _ if matches!(picker.state, State::Copying { .. } | State::Complete { .. }) => return,
+            Action::ConfirmDrop(id) => {
+                self.confirm_drop_upload(*id, ctx);
+                return;
+            }
+            _ if matches!(
+                picker.state,
+                State::ResolvingDrop { .. }
+                    | State::ConfirmDrop(_)
+                    | State::Copying { .. }
+                    | State::Complete { .. }
+            ) =>
+            {
+                return;
+            }
             Action::Back => {
                 let Some(destination) = picker.transfer.as_mut().and_then(|t| t.destination.take())
                 else {
@@ -1155,6 +1288,11 @@ impl Workspace {
             Text::new_inline(
                 if let Some(transfer) = transfer {
                     format!("{} File — {}", transfer.verb(), transfer.transport.host())
+                } else if matches!(
+                    picker.state,
+                    State::ResolvingDrop { .. } | State::ConfirmDrop(_)
+                ) {
+                    "Confirm SSH Upload".into()
                 } else if picker.is_transfer() {
                     "Upload to SSH".into()
                 } else {
@@ -1337,6 +1475,30 @@ impl Workspace {
                     Action::Hidden,
                 ));
             }
+            State::ResolvingDrop { local, .. } | State::ConfirmDrop(DropUpload { local, .. }) => {
+                list.add_child(message(format!("From: {}", local.display())));
+                if let State::ConfirmDrop(upload) = &picker.state {
+                    list.add_child(message(format!("To · {}", upload.transport.host())));
+                    list.add_child(input(&upload.destination, true, "drop_upload_destination"));
+                    list.add_child(message(
+                        "End a directory path with / to keep the original name.".into(),
+                    ));
+                    if let Some(error) = &picker.feedback {
+                        list.add_child(
+                            SavePosition::new(
+                                Text::new(error.clone(), ui, 13.)
+                                    .with_color(warpui::color::ColorU::from_u32(colors.ansi[0][1]))
+                                    .copyable(),
+                                "drop_upload_error",
+                            )
+                            .for_single_frame()
+                            .finish(),
+                        );
+                    }
+                } else {
+                    list.add_child(message("Checking remote destination…".into()));
+                }
+            }
             State::Copying {
                 cancel,
                 progress,
@@ -1445,6 +1607,7 @@ impl Workspace {
         }
         let confirmation = match picker.state {
             _ if picker.location.is_some() => None,
+            State::ConfirmDrop(_) => Some(("Upload".into(), Action::ConfirmDrop(picker.id))),
             State::Ready(_) => match transfer {
                 Some(t) if t.destination.is_some() => {
                     Some((format!("{} Here", t.verb()), Action::Select))
@@ -1507,6 +1670,37 @@ mod tests {
         let mut shell = Command::new("sh");
         shell.arg("-c");
         shell
+    }
+
+    #[test]
+    fn drop_destination_supports_renames_and_directories() {
+        let local = Path::new("/local/dropped 'file'.bin");
+        for (path, expected) in [
+            ("/remote/new name.bin", "/remote/new name.bin"),
+            (
+                "/remote/another folder/",
+                "/remote/another folder/dropped 'file'.bin",
+            ),
+            ("~/uploads/", "~/uploads/dropped 'file'.bin"),
+            ("~", "~/dropped 'file'.bin"),
+            ("/", "/dropped 'file'.bin"),
+        ] {
+            assert_eq!(drop_destination(path, local).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn drop_destination_rejects_ambiguous_remote_paths() {
+        let local = Path::new("/local/file.bin");
+        for path in [
+            "",
+            "relative/name",
+            "~other/file",
+            "/remote/..",
+            "/remote/line\nbreak",
+        ] {
+            assert!(drop_destination(path, local).is_err(), "{path:?}");
+        }
     }
 
     #[test]

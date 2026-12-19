@@ -858,14 +858,68 @@ pub fn run() -> anyhow::Result<()> {
                     let name = format!("drop-{} [copy]", uuid::Uuid::new_v4());
                     let folder = settings_dir.path().join(&name);
                     let file = folder.with_extension("bin");
-                    let received_folder = remote_dir.join(&name);
-                    let received_file = received_folder.with_extension("bin");
+                    let default_folder = remote_dir.canonicalize().unwrap().join(&name);
+                    let default_file = default_folder.with_extension("bin");
+                    let destination_dir = remote_dir.join(format!("{name} destination"));
+                    std::fs::create_dir(&destination_dir).unwrap();
+                    let received_folder = destination_dir.join(&name);
+                    let received_file = destination_dir.join("renamed file.bin");
+                    let edited_file = received_file.to_str().unwrap();
+                    let edited_folder = format!("{}/", destination_dir.display());
                     let payload: Vec<u8> = (0..130_000).map(|i| (i % 251) as u8).collect();
                     std::fs::create_dir_all(folder.join("nested/empty")).unwrap();
                     std::fs::write(folder.join("nested/data file.bin"), &payload).unwrap();
                     std::fs::write(&file, &payload).unwrap();
-                    for path in [&file, &folder] {
-                        app.update(|ctx| drop_files(ctx, deferred, "pane_0", vec![path.to_str().unwrap().into()]));
+                    let drop = |ctx: &mut warpui::AppContext, path: &std::path::Path| {
+                        drop_files(ctx, deferred, "pane_0", vec![path.to_str().unwrap().into()]);
+                    };
+                    let confirming = |ctx: &mut warpui::AppContext| {
+                        visible(ctx, "drop_upload_destination") && visible(ctx, "picker_primary")
+                    };
+                    let edit_destination = |ctx: &mut warpui::AppContext, path: &str| {
+                        choose(ctx, deferred, "drop_upload_destination");
+                        ctx.simulate_window_event(key("cmd-a"), deferred, ctx.presenter(deferred).unwrap());
+                        ctx.simulate_window_event(
+                            Event::TypedCharacters { chars: path.into() }, deferred, ctx.presenter(deferred).unwrap(),
+                        );
+                    };
+                    app.update(|ctx| drop(ctx, &file));
+                    wait_until("dropped upload confirmation", || app.update(confirming)).await;
+                    app.update(|ctx| {
+                        ctx.simulate_window_event(key("cmd-a"), deferred, ctx.presenter(deferred).unwrap());
+                        ctx.simulate_window_event(key("cmd-c"), deferred, ctx.presenter(deferred).unwrap());
+                        assert_eq!(
+                            ctx.clipboard().read().plain_text,
+                            default_file.to_str().unwrap(),
+                        );
+                        edit_destination(ctx, "relative/path.bin");
+                        choose(ctx, deferred, "picker_primary");
+                    });
+                    wait_until("invalid destination feedback", || app.update(|ctx| visible(ctx, "drop_upload_error"))).await;
+                    app.update(|ctx| {
+                        assert!(confirming(ctx));
+                        edit_destination(ctx, edited_file);
+                        ctx.simulate_window_event(key("enter"), deferred, ctx.presenter(deferred).unwrap());
+                    });
+                    wait().await;
+                    assert!(!received_file.exists() && !default_file.exists(), "Return must not upload an edited drop");
+                    app.update(|ctx| {
+                        assert!(confirming(ctx));
+                        ctx.simulate_window_event(key("escape"), deferred, ctx.presenter(deferred).unwrap());
+                    });
+                    wait_until("confirmation dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
+                    assert!(!received_file.exists() && !default_file.exists(), "dismissing confirmation must not upload");
+                    for (path, target, destination) in [
+                        (&file, &received_file, edited_file),
+                        (&folder, &received_folder, edited_folder.as_str()),
+                    ] {
+                        app.update(|ctx| drop(ctx, path));
+                        wait_until("dropped upload confirmation", || app.update(confirming)).await;
+                        assert!(!target.exists(), "nothing should be uploaded before confirmation");
+                        app.update(|ctx| {
+                            edit_destination(ctx, destination);
+                            choose(ctx, deferred, "picker_primary");
+                        });
                         wait_until("dropped upload result", || app.update(|ctx| {
                             visible(ctx, "picker_done") || visible(ctx, "error_ok")
                         })).await;
@@ -875,8 +929,14 @@ pub fn run() -> anyhow::Result<()> {
                     assert_eq!(std::fs::read(&received_file).unwrap(), payload);
                     assert_eq!(std::fs::read(received_folder.join("nested/data file.bin")).unwrap(), payload);
                     assert!(received_folder.join("nested/empty").is_dir());
+                    assert!(!default_file.exists() && !default_folder.exists(), "an edited drop must not use the default path");
                     std::fs::write(&file, b"replacement").unwrap();
-                    app.update(|ctx| drop_files(ctx, deferred, "pane_0", vec![file.to_str().unwrap().into()]));
+                    app.update(|ctx| drop(ctx, &file));
+                    wait_until("conflicting upload confirmation", || app.update(confirming)).await;
+                    app.update(|ctx| {
+                        edit_destination(ctx, edited_file);
+                        choose(ctx, deferred, "picker_primary");
+                    });
                     wait_until("upload conflict", || app.update(|ctx| visible(ctx, "error_ok"))).await;
                     assert_eq!(std::fs::read(received_file).unwrap(), payload);
                     app.update(|ctx| choose(ctx, deferred, "error_ok"));
@@ -886,7 +946,9 @@ pub fn run() -> anyhow::Result<()> {
                     let remote_cancelled = remote_dir.join(&cancel_name);
                     std::fs::create_dir(&cancelled).unwrap();
                     std::fs::File::create(cancelled.join("large.bin")).unwrap().set_len(128 * 1024 * 1024).unwrap();
-                    app.update(|ctx| drop_files(ctx, deferred, "pane_0", vec![cancelled.to_str().unwrap().into()]));
+                    app.update(|ctx| drop(ctx, &cancelled));
+                    wait_until("folder upload confirmation", || app.update(confirming)).await;
+                    app.update(|ctx| choose(ctx, deferred, "picker_primary"));
                     wait_until("the in-progress folder upload", || {
                         remote_cancelled.is_dir() && app.update(|ctx| visible(ctx, "picker_cancel"))
                     }).await;
@@ -894,7 +956,7 @@ pub fn run() -> anyhow::Result<()> {
                     wait_until("upload cancellation and cleanup", || {
                         !remote_cancelled.exists() && app.update(|ctx| !visible(ctx, "popup"))
                     }).await;
-                    println!("SSH file drop: tmux uploads preserved contents, refused overwrite, and cleaned up cancellation");
+                    println!("SSH file drop: confirmation honored edited targets, rejected invalid paths, and blocked Return");
                 }
             }
             app.update(|ctx| {
