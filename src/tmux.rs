@@ -744,6 +744,7 @@ enum Request {
     Screen(u64),
     Capture(u64, Screen),
     PendingEscape(u64, Snapshot),
+    ChooseHistory(u64, Snapshot),
     History(u64, Snapshot),
     Command,
     Guard,
@@ -811,9 +812,21 @@ fn drive(
                     }
                     let data = std::mem::take(data);
                     frame = None;
-                    let request = pending
+                    let request = match pending
                         .pop_front()
-                        .context("Unexpected tmux command reply")?;
+                        .context("Unexpected tmux command reply")?
+                    {
+                        Request::ChooseHistory(id, snapshot) => {
+                            let capture = Request::History(id, snapshot);
+                            // if-shell replies before the selected capture command.
+                            if !failed {
+                                pending.push_front(capture);
+                                continue;
+                            }
+                            capture
+                        }
+                        request => request,
+                    };
                     if let Request::History(id, mut snapshot) = request {
                         let buffered = capturing.remove(&id).flatten().unwrap_or_default();
                         if known.contains(&id) {
@@ -907,12 +920,17 @@ fn drive(
                                         && !capturing.contains_key(&pane.id)
                                     {
                                         capturing.insert(pane.id, None);
-                                        // Capture the fallback and pending bytes in the same command
-                                        // group, before the optional history command can fail.
+                                        // Keep the captures in one group. Older tmux does not
+                                        // expand formats in -S, so choose between literal ranges.
                                         let limit = Config::default().scrolling_history;
                                         queued.push_back((
                                             format!(
-                                                "display-message -p -t %{0} \"{SCREEN}\" ; capture-pane -p -e -C -t %{0} ; capture-pane -p -P -C -t %{0} ; capture-pane -p -e -C -J -S '#{{?alternate_on,0,-{limit}}}' -t %{0}",
+                                                "display-message -p -t %{0} \"{SCREEN}\" ; \
+                                                 capture-pane -p -e -C -t %{0} ; \
+                                                 capture-pane -p -P -C -t %{0} ; \
+                                                 if-shell -F -t %{0} '#{{alternate_on}}' \
+                                                 'capture-pane -p -e -C -J -S 0 -t %{0}' \
+                                                 'capture-pane -p -e -C -J -S -{limit} -t %{0}'",
                                                 pane.id,
                                             ),
                                             Request::Screen(pane.id),
@@ -969,9 +987,9 @@ fn drive(
                                         ),
                                     }
                                 }
-                                pending.push_front(Request::History(id, snapshot));
+                                pending.push_front(Request::ChooseHistory(id, snapshot));
                             }
-                            Request::History(..) => unreachable!(),
+                            Request::ChooseHistory(..) | Request::History(..) => unreachable!(),
                             Request::Guard => pending.push_front(Request::Layout),
                             Request::Layout if !data.is_empty() => publish(
                                 updates,
@@ -1251,7 +1269,11 @@ mod tests {
     }
 
     fn replay_capture(prefix: &[&str]) -> (String, Vec<String>) {
-        replay_history(prefix, "13|2|0||1|0||0|1|0|0|0|1|", &["%end 6"])
+        replay_history(
+            prefix,
+            "13|2|0||1|0||0|1|0|0|0|1|",
+            &["%end 6", "%begin 7", "%end 7"],
+        )
     }
 
     fn replay_history(prefix: &[&str], screen: &str, history: &[&str]) -> (String, Vec<String>) {
@@ -1289,7 +1311,20 @@ mod tests {
         let (updates, events) = async_channel::unbounded();
         let mut input = Vec::new();
         drive(rx, mpsc::sync_channel(1).0, &mut input, &updates).unwrap();
-        assert!(!String::from_utf8(input).unwrap().contains(" -L "));
+        let input = String::from_utf8(input).unwrap();
+        assert!(!input.contains(" -L "));
+        let starts: Vec<_> = input
+            .split("capture-pane -p -e -C -J -S ")
+            .skip(1)
+            .map(|command| {
+                command
+                    .split_ascii_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<i32>()
+            })
+            .collect();
+        assert!(matches!(starts.as_slice(), [Ok(0), Ok(start)] if *start < 0));
         let mut bytes = Vec::new();
         let mut errors = Vec::new();
         while let Ok(event) = events.try_recv() {
@@ -1333,12 +1368,13 @@ mod tests {
     fn failed_history_keeps_visible_pending_and_buffered_bytes() {
         let (expected, _) = replay_capture(&[r"\033]0;"]);
         for history in [
-            ["unsupported", "%error 6"],
-            [r"\999", "%end 6"],
-            ["short", "%end 6"],
+            &["Cannot select capture range", "%error 6"][..],
+            &["%end 6", "%begin 7", "unsupported", "%error 7"],
+            &["%end 6", "%begin 7", r"\999", "%end 7"],
+            &["%end 6", "%begin 7", "short", "%end 7"],
         ] {
             let (bytes, errors) =
-                replay_history(&[r"\033]0;"], "13|2|0||1|0||0|1|0|0|0|1||80|8|5", &history);
+                replay_history(&[r"\033]0;"], "13|2|0||1|0||0|1|0|0|0|1||80|8|5", history);
             assert_eq!(bytes, expected);
             assert!(bytes.ends_with("\x1b]0;pwd"));
             assert_eq!(errors.len(), 1);
