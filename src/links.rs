@@ -1,4 +1,7 @@
-use crate::{GridSize, Session, Workspace};
+use crate::{
+    GridSize, Session, Workspace,
+    sftp::{FileKind, file_check_error_message},
+};
 use alacritty_terminal::{
     grid::{Dimensions, Grid},
     index::{Column, Line},
@@ -40,6 +43,7 @@ pub(super) struct Hit {
 pub(super) struct Hover {
     pub hit: Option<Hit>,
     check: Option<RemoteCheck>,
+    feedback: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -62,10 +66,20 @@ impl Drop for RemoteCheck {
 impl Hover {
     pub fn invalidate(&mut self) {
         self.check = None;
+        self.feedback = None;
         if let Some(hit) = self.hit.as_mut().filter(|hit| hit.is_openable()) {
             hit.valid = false;
         } else {
             self.hit = None;
+        }
+    }
+
+    pub fn tooltip(&self) -> Option<&str> {
+        let hit = self.hit.as_ref()?;
+        if hit.valid {
+            Some(&hit.label)
+        } else {
+            self.feedback
         }
     }
 
@@ -294,7 +308,7 @@ impl Workspace {
         }
         self.link = Hover {
             hit: hit.cloned(),
-            check: None,
+            ..Default::default()
         };
         ctx.notify();
         let Some(hit) = hit.filter(|hit| !hit.is_openable()) else {
@@ -303,9 +317,13 @@ impl Workspace {
         let Some(source) = self.source else { return };
         let transport = match self.panel.transport(source.workspace) {
             Ok(Some(transport)) => transport,
-            Ok(None) => return,
+            Ok(None) => {
+                self.link.feedback = Some("The SSH connection is unavailable.");
+                return;
+            }
             Err(err) => {
                 eprintln!("Cannot check a remote file: {err}");
+                self.link.feedback = Some(err);
                 return;
             }
         };
@@ -315,7 +333,7 @@ impl Workspace {
         let task = ctx.spawn(
             async move {
                 Timer::after(Duration::from_millis(200)).await;
-                let result = transport.is_file(&path).await;
+                let result = transport.file_kind(&path).await;
                 (transport, result)
             },
             move |view, (transport, result), ctx| {
@@ -323,18 +341,8 @@ impl Workspace {
                     return;
                 }
                 view.link.check = None;
-                if view.source != Some(source)
-                    || !matches!(view.panel.transport(source.workspace), Ok(Some(current)) if current == transport)
-                {
+                if view.source != Some(source) {
                     return;
-                }
-                match result {
-                    Ok(true) => {}
-                    Ok(false) => return,
-                    Err(err) => {
-                        eprintln!("Cannot check a remote file on {}: {err:#}", transport.host());
-                        return;
-                    }
                 }
                 let unchanged = view
                     .current()
@@ -342,8 +350,24 @@ impl Workspace {
                     .zip(view.link.hit.as_ref())
                     .is_some_and(|(pane, hit)| hit.unchanged(&pane.session));
                 if let Some(hit) = view.link.hit.as_mut().filter(|_| unchanged) {
-                    hit.label = format!("{}:{}", transport.host(), hit.label);
-                    hit.valid = true;
+                    view.link.feedback = match view.panel.transport(source.workspace) {
+                        Ok(Some(current)) if current != transport => return,
+                        Ok(Some(_)) => match result {
+                            Ok(FileKind::Regular) => {
+                                hit.label = format!("{}:{}", transport.host(), hit.label);
+                                hit.valid = true;
+                                None
+                            }
+                            Ok(FileKind::Missing) => Some("The remote path does not exist."),
+                            Ok(FileKind::Other) => Some("The remote path is not a regular file."),
+                            Err(err) => {
+                                eprintln!("Cannot check a remote file on {}: {err:#}", transport.host());
+                                Some(file_check_error_message(&err))
+                            }
+                        },
+                        Ok(None) => Some("The SSH connection is unavailable."),
+                        Err(err) => Some(err),
+                    };
                     ctx.notify();
                 }
             },
@@ -519,7 +543,7 @@ mod tests {
 
         let mut hover = Hover {
             hit: Some(verified),
-            check: None,
+            ..Default::default()
         };
         let path = hover.remote_path(shifted).unwrap();
         assert!(path.confirmed_file);

@@ -41,6 +41,7 @@ const ATTRS: u8 = 105;
 const OK: u32 = 0;
 const EOF: u32 = 1;
 const MISSING: u32 = 2;
+const PERMISSION_DENIED: u32 = 3;
 const FAILURE: u32 = 4;
 const FILE_EXISTS: u32 = 11;
 const ID: [u8; 4] = 1u32.to_be_bytes();
@@ -52,6 +53,29 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) enum Direction {
     Upload,
     Download,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FileKind {
+    Regular,
+    Missing,
+    Other,
+}
+
+pub(super) fn file_check_error_message(error: &anyhow::Error) -> &'static str {
+    if matches!(
+        error.downcast_ref::<SftpStatus>(),
+        Some(SftpStatus(PERMISSION_DENIED))
+    ) {
+        "Cannot check the path: permission denied."
+    } else if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|err| err.kind() == ErrorKind::TimedOut)
+    {
+        "The remote path check timed out."
+    } else {
+        "Cannot verify the remote path."
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -198,13 +222,14 @@ impl Transport {
         Ok((child, client))
     }
 
-    pub async fn is_file(&self, path: &str) -> Result<bool> {
+    pub async fn file_kind(&self, path: &str) -> Result<FileKind> {
         async {
             let (_child, mut client) = self.sftp().await?;
-            client.is_file(path).await
+            client.file_kind(path).await
         }
         .with_timeout(Duration::from_secs(3))
         .await
+        .map_err(|_| std::io::Error::from(ErrorKind::TimedOut))
         .context("SFTP file check timed out")?
     }
 
@@ -480,7 +505,7 @@ impl Transport {
         let Some(copied) = cancellable(cancel, async {
             let (_child, mut client) = self.sftp().await?;
             ensure!(
-                client.is_file(remote).await?,
+                client.file_kind(remote).await? == FileKind::Regular,
                 "{remote} is not a regular file or no longer exists"
             );
             let handle = client.open(remote, 1, None).await?;
@@ -607,10 +632,12 @@ impl<I: AsyncWrite + Unpin, O: AsyncRead + Unpin> Client<I, O> {
         }
     }
 
-    async fn is_file(&mut self, path: &str) -> Result<bool> {
-        self.stat(STAT, path.as_bytes())
-            .await?
-            .map_or(Ok(false), |attrs| attrs.is_file())
+    async fn file_kind(&mut self, path: &str) -> Result<FileKind> {
+        match self.stat(STAT, path.as_bytes()).await? {
+            None => Ok(FileKind::Missing),
+            Some(attrs) if attrs.is_file()? => Ok(FileKind::Regular),
+            Some(_) => Ok(FileKind::Other),
+        }
     }
 
     async fn open(&mut self, path: &str, flags: u32, mode: Option<u32>) -> Result<Vec<u8>> {
@@ -775,7 +802,7 @@ impl fmt::Display for SftpStatus {
         let message = match code {
             EOF => "Unexpected end of file",
             MISSING => "File or folder does not exist",
-            3 => "Permission denied",
+            PERMISSION_DENIED => "Permission denied",
             8 => "Operation not supported",
             FILE_EXISTS => "The destination already exists",
             _ => "Operation failed",
@@ -856,20 +883,26 @@ mod tests {
             reply
         };
         for (reply, expected) in [
-            (attrs(0o100644), Some(true)),
-            (attrs(0o040755), Some(false)),
-            (vec![STATUS, 0, 0, 0, 2], Some(false)),
-            (vec![STATUS, 0, 0, 0, 3], None),
-            (vec![ATTRS, 0, 0, 0, 0], None),
+            (attrs(0o100644), Ok(FileKind::Regular)),
+            (attrs(0o040755), Ok(FileKind::Other)),
+            (vec![STATUS, 0, 0, 0, 2], Ok(FileKind::Missing)),
+            (
+                vec![STATUS, 0, 0, 0, 3],
+                Err("Cannot check the path: permission denied."),
+            ),
+            (
+                vec![ATTRS, 0, 0, 0, 0],
+                Err("Cannot verify the remote path."),
+            ),
         ] {
             let mut input = Cursor::new(Vec::new());
             let result = block_on(async {
                 Client::connect(&mut input, replies(&[reply]))
                     .await?
-                    .is_file(path)
+                    .file_kind(path)
                     .await
             });
-            assert_eq!(result.ok(), expected);
+            assert_eq!(result.map_err(|err| file_check_error_message(&err)), expected);
             let request = input.into_inner();
             assert_eq!(request[13], STAT);
             assert_eq!(&request[22..], path.as_bytes());

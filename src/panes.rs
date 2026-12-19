@@ -175,15 +175,23 @@ impl PaneNode {
                 })
                 .with_propagate_drag()
                 .finish();
-                let grid = if let Some(hit) = hit.filter(|h| h.valid) {
-                    let tooltip =
-                        crate::sidebar::tooltip(workspace.colors, workspace.ui, hit.label.clone());
+                let grid = if let Some(hit) = hit
+                    && let Some(message) = workspace.link.tooltip()
+                {
+                    let tooltip = crate::sidebar::tooltip(workspace.colors, workspace.ui, message);
                     Stack::new()
                         .with_child(grid)
                         .with_positioned_overlay_child(
-                            SavePosition::new(tooltip, "terminal_link")
-                                .for_single_frame()
-                                .finish(),
+                            SavePosition::new(
+                                tooltip,
+                                if hit.valid {
+                                    "terminal_link"
+                                } else {
+                                    "terminal_link_status"
+                                },
+                            )
+                            .for_single_frame()
+                            .finish(),
                             OffsetPositioning::offset_from_parent(
                                 hit.position + Vector2F::new(0., f32::from(hit.size.2[1]) + 3.),
                                 ParentOffsetBounds::WindowByPosition,

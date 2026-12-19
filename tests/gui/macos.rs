@@ -711,7 +711,8 @@ pub fn run() -> anyhow::Result<()> {
                     assert!(menu_y(ctx, "download_file") > split, "download should follow the pane actions");
                 };
                 let transfer_dir = std::env::var("FTERM_TEST_SSH_TRANSFER_DIR").ok();
-                if std::env::var("FTERM_TEST_SSH_HOVER").is_ok_and(|value| value == "1") {
+                let hover_fixture = std::env::var("FTERM_TEST_SSH_HOVER").ok();
+                if matches!(hover_fixture.as_deref(), Some("1" | "checks")) {
                     let hover = |ctx: &mut warpui::AppContext, over_path| {
                         let bounds = ctx.element_position_by_id_at_last_frame(deferred, "pane_0").unwrap();
                         let dx = if over_path { 4. } else { bounds.width() - 12. };
@@ -796,6 +797,37 @@ pub fn run() -> anyhow::Result<()> {
                             }
                             app.update(|ctx| ctx.simulate_window_event(key("escape"), deferred, ctx.presenter(deferred).unwrap()));
                             wait_until("picker dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
+                        }
+                    }
+                    if hover_fixture.as_deref() == Some("checks") {
+                        for y in [25., 43.] {
+                            wait_until("unconfirmed remote path status", || app.update(|ctx| {
+                                if visible(ctx, "terminal_link_status") {
+                                    return true;
+                                }
+                                let position = ctx.element_position_by_id_at_last_frame(deferred, "pane_0")
+                                    .unwrap().origin() + vec2f(4., y);
+                                ctx.simulate_window_event(Event::MouseMoved {
+                                    position, cmd: false, shift: false, is_synthetic: false,
+                                }, deferred, ctx.presenter(deferred).unwrap());
+                                false
+                            })).await;
+                            app.update(|ctx| {
+                                assert!(!has_tooltip(ctx));
+                                let position = ctx.element_position_by_id_at_last_frame(deferred, "pane_0")
+                                    .unwrap().origin() + vec2f(4., y);
+                                right(ctx, deferred, position.x(), position.y(), true);
+                            });
+                            wait_until("ordinary download for an unconfirmed file", || {
+                                app.update(|ctx| visible(ctx, "download_file"))
+                            }).await;
+                            app.update(|ctx| {
+                                assert!(!visible(ctx, copy_path_item) && !visible(ctx, path_item));
+                                ctx.simulate_window_event(key("escape"), deferred, ctx.presenter(deferred).unwrap());
+                            });
+                            wait_until("remote path menu dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
+                            app.update(|ctx| hover(ctx, false));
+                            wait_until("remote path status dismissal", || app.update(|ctx| !visible(ctx, "terminal_link_status"))).await;
                         }
                     }
                 }
