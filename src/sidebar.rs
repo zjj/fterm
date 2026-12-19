@@ -331,6 +331,7 @@ pub struct Panel {
     secondary: Field,
     hover_details: bool,
     pub edit: Option<(Target, Input)>,
+    rename_buttons: [MouseStateHandle; 2],
     width: ResizableStateHandle,
     scroll: ClippedScrollStateHandle,
     controls: [MouseStateHandle; 5],
@@ -364,6 +365,7 @@ impl Default for Panel {
             secondary: Field::Directory,
             hover_details: false,
             edit: None,
+            rename_buttons: Default::default(),
             width: resizable_state_handle(layout::PANEL_WIDTH),
             scroll: Default::default(),
             controls: Default::default(),
@@ -861,11 +863,11 @@ pub(super) enum ButtonStyle {
 }
 
 impl ButtonStyle {
-    fn accent(self, colors: Colors) -> Option<ColorU> {
+    fn ink(self, colors: Colors) -> ColorU {
         match self {
-            Self::Primary => Some(colors.accent),
-            Self::Destructive => Some(colors.destructive()),
-            _ => None,
+            Self::Primary => crate::settings::primary_colors(colors.accent, 0).1,
+            Self::Destructive => crate::settings::primary_colors(colors.destructive(), 0).1,
+            _ => colors.fg,
         }
     }
 }
@@ -950,14 +952,11 @@ pub(super) fn action_button(
     action: Action,
     style: ButtonStyle,
 ) -> Box<dyn Element> {
-    let ink = style.accent(colors).map_or(colors.fg, |accent| {
-        crate::settings::primary_colors(accent, 0).1
-    });
     control_button(
         colors,
         mouse,
         Text::new_inline(label.into(), ui, 13.)
-            .with_color(ink)
+            .with_color(style.ink(colors))
             .copyable(),
         Some(action),
         style,
@@ -2342,6 +2341,7 @@ impl Workspace {
             return;
         }
         if let Some((target, text)) = self.panel.edit.take() {
+            self.marked.clear();
             let text = text.as_str().trim();
             let name = (!text.is_empty()).then(|| text.to_owned());
             if self.tmux.is_some() {
@@ -2715,6 +2715,64 @@ impl Workspace {
             .finish()
     }
 
+    fn rename_editor(&self, input: &Input, scale: f32) -> Box<dyn Element> {
+        let colors = self.colors;
+        let ui = self.ui;
+        let field = input.with_text_cursor(input_frame(
+            colors,
+            input.view(ui, 12. * scale, colors, &self.marked, None, true),
+            true,
+        ));
+        let mut row = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(4.)
+            .with_child(
+                Expanded::new(
+                    1.,
+                    SavePosition::new(field, "rename_input")
+                        .for_single_frame()
+                        .finish(),
+                )
+                .finish(),
+            );
+        for (mouse, (id, image, hint, style, action)) in self.panel.rename_buttons.iter().zip([
+            (
+                "rename_cancel",
+                "close.svg",
+                format!("Cancel rename · {}", ESC.displayed()),
+                ButtonStyle::Secondary,
+                Action::Dismiss,
+            ),
+            (
+                "rename_save",
+                "check.svg",
+                format!("Save name · {}", ENTER.displayed()),
+                ButtonStyle::Primary,
+                Action::ConfirmRename,
+            ),
+        ]) {
+            let button = styled_button(
+                colors,
+                mouse,
+                style,
+                UiComponentStyles::default()
+                    .set_width(24.)
+                    .set_height(24.)
+                    .set_padding(Coords::uniform(5.))
+                    .set_border_radius(CornerRadius::with_all(Radius::Pixels(6.))),
+            )
+            .with_icon_label(Icon::new(image, style.ink(colors)))
+            .with_tooltip(move || tooltip(colors, ui, hint))
+            .with_tooltip_position(ButtonTooltipPosition::BelowRight)
+            .build()
+            .with_hover_in_delay(std::time::Duration::from_millis(350))
+            .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
+            .finish();
+            row.add_child(SavePosition::new(button, id).for_single_frame().finish());
+        }
+        row.finish()
+    }
+
     fn row(
         &self,
         source: Source,
@@ -2756,9 +2814,15 @@ impl Workspace {
                 tab.bell.unread,
             ),
         };
-        let expanded = self.panel.expanded && tab.is_some();
+        let edit = match &self.panel.edit {
+            Some((item, value)) if foreground && *item == target => Some(value),
+            _ => None,
+        };
+        let editing = edit.is_some();
+        let expanded = !editing && self.panel.expanded && tab.is_some();
         let split_count = tab.and_then(Tab::tmux_split_count);
         let details = if let Some(tab) = tab
+            && !editing
             && self.panel.hover_details
             && self.panel.menu.is_none()
             && self.hints.is_none()
@@ -2798,62 +2862,60 @@ impl Workspace {
         } else {
             None
         };
-        let editing = foreground && matches!(&self.panel.edit, Some((item, _)) if *item == target);
-        let title = match &self.panel.edit {
-            Some((_, value)) if editing => {
-                value.view(self.ui, 12. * scale, colors, &self.marked, None, true)
-            }
-            _ => Text::new_inline(title.to_owned(), self.ui, 12. * scale)
+        let content = if let Some(input) = edit {
+            self.rename_editor(input, scale)
+        } else {
+            let title = Text::new_inline(title.to_owned(), self.ui, 12. * scale)
                 .with_clip(ClipConfig::ellipsis())
                 .with_color(colors.fg)
-                .copyable(),
-        };
-        let title = if let (Some(tab), Some(count), false) = (tab, split_count, editing) {
-            Flex::row()
-                .with_main_axis_size(MainAxisSize::Min)
-                .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_spacing(5. * scale)
-                .with_child(Shrinkable::new(1., title).finish())
-                .with_child(
-                    SavePosition::new(
-                        Text::new_inline(format!("({count} panes)"), self.ui, 11. * scale)
-                            .with_color(colors.muted)
-                            .copyable(),
-                        &if foreground {
-                            format!("tab_{}_panes_{count}", tab.id)
-                        } else {
-                            format!("parked_{}_tab_{}_panes_{count}", source.connection, tab.id)
-                        },
+                .copyable();
+            let title = if let (Some(tab), Some(count)) = (tab, split_count) {
+                Flex::row()
+                    .with_main_axis_size(MainAxisSize::Min)
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_spacing(5. * scale)
+                    .with_child(Shrinkable::new(1., title).finish())
+                    .with_child(
+                        SavePosition::new(
+                            Text::new_inline(format!("({count} panes)"), self.ui, 11. * scale)
+                                .with_color(colors.muted)
+                                .copyable(),
+                            &if foreground {
+                                format!("tab_{}_panes_{count}", tab.id)
+                            } else {
+                                format!("parked_{}_tab_{}_panes_{count}", source.connection, tab.id)
+                            },
+                        )
+                        .for_single_frame()
+                        .finish(),
                     )
-                    .for_single_frame()
-                    .finish(),
-                )
-                .finish()
-        } else {
-            title
-        };
-        let subtitle = subtitle.map(|s| {
-            Text::new_inline(s, self.ui, scale * if expanded { 12. } else { 11. })
-                .with_clip(ClipConfig::start())
-                .with_color(colors.muted)
-                .copyable()
-        });
-        let image = self.tree_icon(
-            image,
-            unread,
-            mouse,
-            &format!("{}_{target:?}", source.connection),
-        );
-        let content = if !expanded && let Some(detail) = subtitle {
-            Flex::row()
-                .with_spacing(8.)
-                .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_child(image)
-                .with_child(Expanded::new(1., title).finish())
-                .with_child(ConstrainedBox::new(detail).with_max_width(70.).finish())
-                .finish()
-        } else {
-            layout::compact_content(image, title, subtitle)
+                    .finish()
+            } else {
+                title
+            };
+            let subtitle = subtitle.map(|s| {
+                Text::new_inline(s, self.ui, scale * if expanded { 12. } else { 11. })
+                    .with_clip(ClipConfig::start())
+                    .with_color(colors.muted)
+                    .copyable()
+            });
+            let image = self.tree_icon(
+                image,
+                unread,
+                mouse,
+                &format!("{}_{target:?}", source.connection),
+            );
+            if !expanded && let Some(detail) = subtitle {
+                Flex::row()
+                    .with_spacing(8.)
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_child(image)
+                    .with_child(Expanded::new(1., title).finish())
+                    .with_child(ConstrainedBox::new(detail).with_max_width(70.).finish())
+                    .finish()
+            } else {
+                layout::compact_content(image, title, subtitle)
+            }
         };
         let current = self.source;
         let scoped = move |action: Action| action.for_row(source, current);

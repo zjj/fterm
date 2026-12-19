@@ -2213,21 +2213,41 @@ pub fn run() -> anyhow::Result<()> {
                     });
                     wait().await;
                     assert_eq!(tmux_text(&["-u", "display-message", "-p", "-t", "@1", "#{window_name}"]).trim(), format!("支付 :: {tab_name}"));
-                    app.update(|ctx| {
-                        let tab = ctx.element_position_by_id_at_last_frame(window, "tab_1").unwrap();
-                        assert!(tab.origin_x() >= 20., "tmux tab should be grouped");
-                        right(ctx, window, tab.center().x(), tab.center().y(), false);
-                    });
-                    wait().await;
-                    app.update(|ctx| choose(ctx, window, "tab_menu_Rename"));
-                    wait().await;
-                    app.update(|ctx| {
-                        for event in [Event::TypedCharacters{chars:"API :: 日志".into()}, key("enter")] {
-                            assert!(ctx.simulate_window_event(event, window, ctx.presenter(window).unwrap()));
-                        }
-                    });
-                    wait().await;
-                    assert_eq!(tmux_text(&["-u", "display-message", "-p", "-t", "@1", "#{window_name}"]).trim(), "支付 :: API :: 日志");
+                    let original = format!("支付 :: {tab_name}");
+                    let visible = |ctx: &warpui::AppContext, name| {
+                        ctx.element_position_by_id_at_last_frame(window, name).is_some()
+                    };
+                    for (draft, button, expected) in [
+                        ("Discard this draft", "rename_cancel", original.as_str()),
+                        ("API :: 日志", "rename_save", "支付 :: API :: 日志"),
+                    ] {
+                        app.update(|ctx| tab_menu(ctx, window, "tab_1"));
+                        wait_until("tab rename menu", || app.update(|ctx| visible(ctx, "tab_menu_Rename"))).await;
+                        app.update(|ctx| choose(ctx, window, "tab_menu_Rename"));
+                        wait_until("inline rename controls", || app.update(|ctx| visible(ctx, "rename_save"))).await;
+                        app.update(|ctx| {
+                            let bounds = |name| ctx.element_position_by_id_at_last_frame(window, name).unwrap();
+                            let tab = bounds("tab_1");
+                            let input = bounds("rename_input");
+                            let cancel = bounds("rename_cancel");
+                            let save = bounds("rename_save");
+                            assert!(tab.origin_x() >= 20., "tmux tab should be grouped");
+                            assert!(input.max_x() < cancel.origin_x() && cancel.max_x() < save.origin_x());
+                            assert!(save.max_x() <= tab.max_x());
+                            assert!((input.center().y() - cancel.center().y()).abs() < 1.);
+                            assert!((cancel.center().y() - save.center().y()).abs() < 1.);
+                            assert!(ctx.simulate_window_event(
+                                Event::TypedCharacters { chars: draft.into() },
+                                window,
+                                ctx.presenter(window).unwrap(),
+                            ));
+                            choose(ctx, window, button);
+                        });
+                        wait_until("closed rename editor", || app.update(|ctx| !visible(ctx, "rename_save"))).await;
+                        wait_until("tmux tab name after inline rename", || {
+                            tmux_text(&["-u", "display-message", "-p", "-t", "@1", "#{window_name}"]).trim() == expected
+                        }).await;
+                    }
                     tmux_text(&["-u", "rename-window", "-t", "@0", "后端 :: 服务"]);
                     wait().await;
                     app.update(|ctx| {

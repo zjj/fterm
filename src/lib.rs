@@ -67,6 +67,9 @@ impl AssetProvider for Assets {
         if path == "close.svg" {
             return Ok(Cow::Borrowed(include_bytes!("../assets/close.svg")));
         }
+        if path == "check.svg" {
+            return Ok(Cow::Borrowed(include_bytes!("../assets/check.svg")));
+        }
         macro_rules! icons {
             ($($name:literal),*)=>{match path {
                 $($name=>include_bytes!(concat!("../vendor/warp/app/assets/bundled/svg/",$name)) as &[u8],)*
@@ -156,6 +159,7 @@ enum Action {
     HoverDetails,
     SelectAll,
     Rename(Target),
+    ConfirmRename,
     Reset(u64),
     Move(u64, Target),
     Search,
@@ -2525,6 +2529,11 @@ impl TypedActionView for Workspace {
             Action::Marked(ref text, caret) => {
                 self.marked.clone_from(text);
                 self.marked_caret = caret;
+            }
+            Action::ConfirmRename => {
+                if matches!(self.panel.edit, Some((Target::Tab(_) | Target::Group(_), _))) {
+                    self.commit(ctx);
+                }
             }
             Action::Dismiss => {
                 self.marked.clear();
