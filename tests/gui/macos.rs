@@ -856,16 +856,22 @@ pub fn run() -> anyhow::Result<()> {
                 if let Ok(remote_drop_dir) = std::env::var("FTERM_TEST_SSH_DROP_DIR") {
                     let remote_dir = std::path::Path::new(&remote_drop_dir);
                     let name = format!("drop-{} [copy]", uuid::Uuid::new_v4());
-                    let folder = settings_dir.path().join(&name);
+                    let folder = settings_dir
+                        .path()
+                        .join("A local directory long enough to make the source path overflow the confirmation")
+                        .join(&name);
                     let file = folder.with_extension("bin");
                     let default_folder = remote_dir.canonicalize().unwrap().join(&name);
                     let default_file = default_folder.with_extension("bin");
-                    let destination_dir = remote_dir.join(format!("{name} destination"));
-                    std::fs::create_dir(&destination_dir).unwrap();
+                    let browse_start = remote_dir.join(format!("{name} destination"));
+                    let destination_dir = browse_start.join("chosen folder");
+                    std::fs::create_dir_all(&destination_dir).unwrap();
                     let received_folder = destination_dir.join(&name);
                     let received_file = destination_dir.join("renamed file.bin");
                     let edited_file = received_file.to_str().unwrap();
                     let edited_folder = format!("{}/", destination_dir.display());
+                    let before_browsing = browse_start.join("renamed file.bin");
+                    let expected_selection = destination_dir.canonicalize().unwrap().join("renamed file.bin");
                     let payload: Vec<u8> = (0..130_000).map(|i| (i % 251) as u8).collect();
                     std::fs::create_dir_all(folder.join("nested/empty")).unwrap();
                     std::fs::write(folder.join("nested/data file.bin"), &payload).unwrap();
@@ -886,6 +892,19 @@ pub fn run() -> anyhow::Result<()> {
                     app.update(|ctx| drop(ctx, &file));
                     wait_until("dropped upload confirmation", || app.update(confirming)).await;
                     app.update(|ctx| {
+                        let bounds = |id| ctx.element_position_by_id_at_last_frame(deferred, id).unwrap();
+                        let source = bounds("drop_upload_source");
+                        let destination = bounds("drop_upload_destination");
+                        let browse = bounds("drop_upload_browse");
+                        let upload = bounds("picker_primary");
+                        assert!(source.height() < destination.height(), "the long source path should fit on one line");
+                        assert!(source.origin().y() + source.height() < destination.origin().y());
+                        assert!(destination.origin().x() + destination.width() < browse.origin().x());
+                        assert!((destination.center().y() - browse.center().y()).abs() < 1.);
+                        assert!((browse.width() - browse.height()).abs() < 1., "the browse icon should have a square hit area");
+                        assert!((upload.origin().x() + upload.width() - browse.origin().x() - browse.width()).abs() < 1.);
+                        right(ctx, deferred, source.center().x(), source.center().y(), true);
+                        assert_eq!(ctx.clipboard().read().plain_text, file.to_str().unwrap());
                         ctx.simulate_window_event(key("cmd-a"), deferred, ctx.presenter(deferred).unwrap());
                         ctx.simulate_window_event(key("cmd-c"), deferred, ctx.presenter(deferred).unwrap());
                         assert_eq!(
@@ -916,8 +935,32 @@ pub fn run() -> anyhow::Result<()> {
                         app.update(|ctx| drop(ctx, path));
                         wait_until("dropped upload confirmation", || app.update(confirming)).await;
                         assert!(!target.exists(), "nothing should be uploaded before confirmation");
+                        if path == &file {
+                            app.update(|ctx| edit_destination(ctx, before_browsing.to_str().unwrap()));
+                            for apply in [false, true] {
+                                app.update(|ctx| choose(ctx, deferred, "drop_upload_browse"));
+                                wait_until("folder picker starts at the edited path's parent", || {
+                                    app.update(|ctx| visible(ctx, "picker_entry_chosen folder"))
+                                }).await;
+                                app.update(|ctx| choose(ctx, deferred, "picker_entry_chosen folder"));
+                                wait_until("opened destination folder", || app.update(|ctx| {
+                                    visible(ctx, "picker_go_to") && !visible(ctx, "picker_entry_chosen folder")
+                                })).await;
+                                app.update(|ctx| choose(ctx, deferred, if apply { "picker_primary" } else { "picker_cancel" }));
+                                wait_until("returned to upload confirmation", || app.update(confirming)).await;
+                                app.update(|ctx| {
+                                    for event in [key("cmd-a"), key("cmd-c")] {
+                                        ctx.simulate_window_event(event, deferred, ctx.presenter(deferred).unwrap());
+                                    }
+                                    let expected = if apply { &expected_selection } else { &before_browsing };
+                                    assert_eq!(ctx.clipboard().read().plain_text, expected.to_str().unwrap());
+                                });
+                                assert!(!target.exists(), "choosing a folder must not upload the dropped file");
+                            }
+                        } else {
+                            app.update(|ctx| edit_destination(ctx, destination));
+                        }
                         app.update(|ctx| {
-                            edit_destination(ctx, destination);
                             choose(ctx, deferred, "picker_primary");
                         });
                         wait_until("dropped upload result", || app.update(|ctx| {
@@ -956,7 +999,7 @@ pub fn run() -> anyhow::Result<()> {
                     wait_until("upload cancellation and cleanup", || {
                         !remote_cancelled.exists() && app.update(|ctx| !visible(ctx, "popup"))
                     }).await;
-                    println!("SSH file drop: confirmation honored edited targets, rejected invalid paths, and blocked Return");
+                    println!("SSH file drop: folder selection updated only the destination, and explicit confirmation uploaded to the edited paths");
                 }
             }
             app.update(|ctx| {

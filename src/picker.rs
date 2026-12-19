@@ -16,6 +16,10 @@ use warpui::{
     elements::*,
     keymap::Keystroke,
     text_layout::{ClipConfig, ClipDirection},
+    ui_components::{
+        button::{Button, ButtonTooltipPosition},
+        components::{Coords, UiComponent, UiComponentStyles},
+    },
 };
 
 use crate::{
@@ -42,6 +46,7 @@ pub(crate) enum Action {
     Hidden,
     Retry,
     Select,
+    BrowseDrop(Uuid),
     ConfirmDrop(Uuid),
 }
 
@@ -127,6 +132,7 @@ pub(crate) struct Picker {
     private: Option<ssh::Connection>,
     transport: Option<ssh::Transport>,
     transfer: Option<Transfer>,
+    drop_browser: Option<DropUpload>,
     path: String,
     selected: Option<String>,
     location: Option<Input>,
@@ -148,6 +154,7 @@ impl Picker {
             private: None,
             transport,
             transfer: None,
+            drop_browser: None,
             path,
             selected: None,
             location: None,
@@ -164,6 +171,7 @@ impl Picker {
 
     pub fn is_transfer(&self) -> bool {
         self.transfer.is_some()
+            || self.drop_browser.is_some()
             || matches!(
                 self.state,
                 State::ResolvingDrop { .. }
@@ -321,6 +329,15 @@ impl Picker {
         let path = transfer.destination_dir.clone();
         self.change_side(path, None);
     }
+
+    fn return_to_drop(&mut self, mut upload: DropUpload, select: bool) {
+        if select {
+            let path = drop_path_in_folder(upload.destination.as_str(), &self.path);
+            upload.destination = Input::from(path.as_str());
+        }
+        *self = Self::new(String::new(), None, None);
+        self.state = State::ConfirmDrop(upload);
+    }
 }
 
 fn picker_path(value: &str) -> &str {
@@ -460,24 +477,44 @@ fn valid_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.contains('/') && !name.chars().any(char::is_control)
 }
 
-fn drop_destination(path: &str, local: &Path) -> Result<String> {
+fn split_drop_path(path: &str) -> Result<(&str, Option<&str>)> {
     ensure!(
         workspace::is_directory_path(path) && !path.chars().any(char::is_control),
         "Enter an absolute remote path or a path starting with ~/."
     );
     if path == "~" || path.ends_with('/') {
-        let name = local
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| valid_name(name))
-            .context("The dropped item must have a valid file or folder name.")?;
-        return Ok(format!("{}/{name}", path.trim_end_matches('/')));
+        return Ok((path, None));
     }
-    ensure!(
-        path.rsplit('/').next().is_some_and(valid_name),
-        "Enter a destination name, or end a directory path with /."
-    );
-    Ok(path.to_owned())
+    let (directory, name) = path
+        .rsplit_once('/')
+        .filter(|(_, name)| valid_name(name))
+        .context("Enter a destination name, or end a directory path with /.")?;
+    Ok((
+        if directory.is_empty() { "/" } else { directory },
+        Some(name),
+    ))
+}
+
+fn drop_destination(path: &str, local: &Path) -> Result<String> {
+    let (directory, name) = split_drop_path(path)?;
+    if name.is_some() {
+        return Ok(path.to_owned());
+    }
+    let name = local
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| valid_name(name))
+        .context("The dropped item must have a valid file or folder name.")?;
+    Ok(format!("{}/{name}", directory.trim_end_matches('/')))
+}
+
+fn drop_path_in_folder(path: &str, folder: &str) -> String {
+    let name = split_drop_path(path).ok().and_then(|(_, name)| name);
+    format!(
+        "{}/{}",
+        folder.trim_end_matches('/'),
+        name.unwrap_or_default()
+    )
 }
 
 fn list_local(path: &str, files: bool) -> Result<Listing> {
@@ -918,6 +955,8 @@ impl Workspace {
                     picker.feedback = None;
                 } else if let State::Copying { cancel, .. } = &picker.state {
                     cancel.close();
+                } else if let Some(upload) = picker.drop_browser.take() {
+                    picker.return_to_drop(upload, false);
                 } else {
                     if let State::ResolvingDrop { cancel, .. } = &picker.state {
                         cancel.close();
@@ -926,6 +965,27 @@ impl Workspace {
                 }
                 self.marked.clear();
             }
+            Action::BrowseDrop(id)
+                if *id == picker.id && matches!(picker.state, State::ConfirmDrop(_)) =>
+            {
+                if !self.marked.is_empty() {
+                    picker.feedback = Some("Finish typing the path before browsing.".into());
+                } else {
+                    let State::ConfirmDrop(upload) =
+                        std::mem::replace(&mut picker.state, State::Loading)
+                    else {
+                        unreachable!();
+                    };
+                    let path = split_drop_path(upload.destination.as_str())
+                        .map_or("~", |(directory, _)| directory);
+                    let mut browser =
+                        Picker::new(path.to_owned(), None, Some(upload.transport.clone()));
+                    browser.drop_browser = Some(upload);
+                    *picker = browser;
+                    self.load_directory(ctx);
+                }
+            }
+            Action::BrowseDrop(_) => return,
             Action::ConfirmDrop(id) => {
                 self.confirm_drop_upload(*id, ctx);
                 return;
@@ -1024,20 +1084,24 @@ impl Workspace {
             }
             Action::Select => {
                 if matches!(picker.state, State::Ready(_)) {
-                    if picker.is_transfer() {
+                    if let Some(upload) = picker.drop_browser.take() {
+                        picker.return_to_drop(upload, true);
+                        self.marked.clear();
+                    } else if picker.is_transfer() {
                         self.select_transfer_path(ctx);
                         return;
+                    } else {
+                        let directory = Input::from(picker.path.as_str());
+                        if matches!(self.panel.menu, Some(crate::Menu::NewWorkspace))
+                            && let (Some(config), Some(mut connection)) =
+                                (picker.config.take(), picker.private.take())
+                        {
+                            connection.transport = picker.transport.take();
+                            self.panel.preview = Some((config, connection));
+                        }
+                        *self.panel.form_input_mut(FormField::Directory) = directory;
+                        self.panel.picker = None;
                     }
-                    let directory = Input::from(picker.path.as_str());
-                    if matches!(self.panel.menu, Some(crate::Menu::NewWorkspace))
-                        && let (Some(config), Some(mut connection)) =
-                            (picker.config.take(), picker.private.take())
-                    {
-                        connection.transport = picker.transport.take();
-                        self.panel.preview = Some((config, connection));
-                    }
-                    *self.panel.form_input_mut(FormField::Directory) = directory;
-                    self.panel.picker = None;
                 }
             }
         }
@@ -1188,7 +1252,13 @@ impl Workspace {
                 self.marked.clear();
                 return;
             }
-            "tab" if browsing && !picker.choosing_file() => {
+            "tab"
+                if browsing
+                    && picker
+                        .transfer
+                        .as_ref()
+                        .is_some_and(|t| t.destination.is_some()) =>
+            {
                 picker.filename_focused = !picker.filename_focused;
                 self.marked.clear();
                 return;
@@ -1268,6 +1338,10 @@ impl Workspace {
                 .finish()
         };
         let [home, up, hidden, cancel, primary, back, location, go] = &picker.buttons;
+        let confirming_drop = matches!(
+            picker.state,
+            State::ResolvingDrop { .. } | State::ConfirmDrop(_)
+        );
         let mut body = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
@@ -1275,6 +1349,9 @@ impl Workspace {
         let mut footer = Flex::row()
             .with_main_axis_alignment(MainAxisAlignment::End)
             .with_spacing(8.);
+        if confirming_drop {
+            footer = footer.with_main_axis_size(MainAxisSize::Max);
+        }
         let mut list = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
@@ -1288,10 +1365,9 @@ impl Workspace {
             Text::new_inline(
                 if let Some(transfer) = transfer {
                     format!("{} File — {}", transfer.verb(), transfer.transport.host())
-                } else if matches!(
-                    picker.state,
-                    State::ResolvingDrop { .. } | State::ConfirmDrop(_)
-                ) {
+                } else if let Some(upload) = &picker.drop_browser {
+                    format!("Select Destination — {}", upload.transport.host())
+                } else if confirming_drop {
                     "Confirm SSH Upload".into()
                 } else if picker.is_transfer() {
                     "Upload to SSH".into()
@@ -1406,7 +1482,7 @@ impl Workspace {
             if let Some(action) = picker.parent_action() {
                 row.add_child(button(up, "↑ Up".into(), action));
             }
-            if transfer.is_some() {
+            if picker.is_transfer() {
                 let shortcut = if cfg!(target_os = "macos") {
                     "⌘L"
                 } else {
@@ -1476,15 +1552,105 @@ impl Workspace {
                 ));
             }
             State::ResolvingDrop { local, .. } | State::ConfirmDrop(DropUpload { local, .. }) => {
-                list.add_child(message(format!("From: {}", local.display())));
+                let caption = |value: &str| {
+                    Text::new_inline(value.to_owned(), ui, 11.)
+                        .with_color(colors.muted)
+                        .with_clip(ClipConfig::ellipsis())
+                        .copyable()
+                };
+                let group = || {
+                    Flex::column()
+                        .with_main_axis_size(MainAxisSize::Min)
+                        .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+                        .with_spacing(4.)
+                };
+                list = list.with_spacing(12.);
+                list.add_child(
+                    group()
+                        .with_child(caption("From"))
+                        .with_child(
+                            SavePosition::new(
+                                Text::new_inline(local.display().to_string(), ui, 13.)
+                                    .with_clip(ClipConfig {
+                                        direction: ClipDirection::Start,
+                                        ..ClipConfig::ellipsis()
+                                    })
+                                    .with_color(colors.fg)
+                                    .copyable(),
+                                "drop_upload_source",
+                            )
+                            .for_single_frame()
+                            .finish(),
+                        )
+                        .finish(),
+                );
                 if let State::ConfirmDrop(upload) = &picker.state {
-                    list.add_child(message(format!("To · {}", upload.transport.host())));
-                    list.add_child(input(&upload.destination, true, "drop_upload_destination"));
-                    list.add_child(message(
-                        "End a directory path with / to keep the original name.".into(),
-                    ));
+                    let id = picker.id;
+                    let style = UiComponentStyles::default()
+                        .set_width(32.)
+                        .set_height(32.)
+                        .set_padding(Coords::uniform(7.))
+                        .set_background(Fill::Solid(colors.overlay(12)))
+                        .set_border_width(1.)
+                        .set_border_color(Fill::Solid(colors.overlay(34)))
+                        .set_border_radius(CornerRadius::with_all(Radius::Pixels(6.)));
+                    let browse = Button::new(location.clone(), style, None, None, None)
+                        .with_icon_label(Icon::new("folder.svg", colors.fg))
+                        .with_hovered_styles(
+                            UiComponentStyles::default()
+                                .set_background(Fill::Solid(colors.overlay(28)))
+                                .set_border_color(Fill::Solid(colors.overlay(52))),
+                        )
+                        .with_tooltip(move || {
+                            crate::sidebar::floating_panel(
+                                colors,
+                                Text::new_inline("Browse remote folders", ui, 11.)
+                                    .with_color(colors.fg)
+                                    .finish(),
+                            )
+                            .with_horizontal_padding(8.)
+                            .with_vertical_padding(4.)
+                            .finish()
+                        })
+                        .with_tooltip_position(ButtonTooltipPosition::AboveRight)
+                        .build()
+                        .with_hover_in_delay(Duration::from_millis(350))
+                        .on_click(move |ctx, _, _| {
+                            ctx.dispatch_typed_action(crate::Action::Picker(Action::BrowseDrop(id)))
+                        })
+                        .finish();
+                    let mut destination = group().with_child(
+                        Flex::row()
+                            .with_main_axis_size(MainAxisSize::Max)
+                            .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
+                            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                            .with_spacing(8.)
+                            .with_child(caption("To"))
+                            .with_child(
+                                Shrinkable::new(1., caption(upload.transport.host())).finish(),
+                            )
+                            .finish(),
+                    );
+                    destination.add_child(
+                        Flex::row()
+                            .with_spacing(8.)
+                            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                            .with_child(
+                                Expanded::new(
+                                    1.,
+                                    input(&upload.destination, true, "drop_upload_destination"),
+                                )
+                                .finish(),
+                            )
+                            .with_child(
+                                SavePosition::new(browse, "drop_upload_browse")
+                                    .for_single_frame()
+                                    .finish(),
+                            )
+                            .finish(),
+                    );
                     if let Some(error) = &picker.feedback {
-                        list.add_child(
+                        destination.add_child(
                             SavePosition::new(
                                 Text::new(error.clone(), ui, 13.)
                                     .with_color(warpui::color::ColorU::from_u32(colors.ansi[0][1]))
@@ -1495,8 +1661,9 @@ impl Workspace {
                             .finish(),
                         );
                     }
+                    list.add_child(destination.finish());
                 } else {
-                    list.add_child(message("Checking remote destination…".into()));
+                    list.add_child(message("Checking destination…".into()));
                 }
             }
             State::Copying {
@@ -1700,6 +1867,27 @@ mod tests {
             "/remote/line\nbreak",
         ] {
             assert!(drop_destination(path, local).is_err(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn drop_folder_picker_keeps_the_edited_name_or_directory_intent() {
+        assert_eq!(
+            split_drop_path("~/old folder/renamed file").unwrap(),
+            ("~/old folder", Some("renamed file")),
+        );
+        assert_eq!(split_drop_path("/renamed file").unwrap().0, "/");
+        for (path, folder, expected) in [
+            (
+                "~/old folder/renamed file",
+                "/target",
+                "/target/renamed file",
+            ),
+            ("/before/", "/target", "/target/"),
+            ("", "/target", "/target/"),
+            ("/before/renamed file", "/", "/renamed file"),
+        ] {
+            assert_eq!(drop_path_in_folder(path, folder), expected);
         }
     }
 
