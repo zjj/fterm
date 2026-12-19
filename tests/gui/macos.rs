@@ -685,12 +685,16 @@ pub fn run() -> anyhow::Result<()> {
             assert!(!settings_path.with_file_name("workspace.json").exists());
             let remote_file = settings_path.with_file_name("workspace.json");
             let ssh_fixture = std::env::var("FTERM_TEST_SSH_HOST").ok();
+            let ssh_workspace = std::env::var_os("FTERM_TEST_SSH_WORKSPACE_ID")
+                .map(|id| id.to_str().unwrap().parse::<u64>().expect("invalid SSH fixture workspace ID"))
+                .unwrap_or(42);
+            let workspace = format!("workspace_fterm-ws-{ssh_workspace:016x}");
             let destination = ssh_fixture.as_deref().unwrap_or("example.invalid");
             let (user, host) = destination.split_once('@').unwrap_or(("", destination));
             std::fs::write(&remote_file, serde_json::json!({
                 "version":4,
-                "workspaces":[{"id":42,"name":"Server","ssh":{"host":host,"user":user,"port":null}}],
-                "windows":[{"workspace":42,"hidden":true,"tmux_session":"dev"}]
+                "workspaces":[{"id":ssh_workspace,"name":"Server","ssh":{"host":host,"user":user,"port":null}}],
+                "windows":[{"workspace":ssh_workspace,"hidden":true,"tmux_session":"dev"}]
             }).to_string()).unwrap();
             let deferred = app.update(|ctx| {
                 let old = ctx.window_ids().collect::<Vec<_>>();
@@ -699,16 +703,16 @@ pub fn run() -> anyhow::Result<()> {
             });
             wait().await;
             app.update(|ctx| {
-                assert!(ctx.element_position_by_id_at_last_frame(deferred, "workspace_fterm-ws-000000000000002a").is_some());
+                assert!(ctx.element_position_by_id_at_last_frame(deferred, &workspace).is_some());
                 assert!(ctx.element_position_by_id_at_last_frame(deferred, "pane_1").is_none());
                 fterm::save_workspace(ctx).unwrap();
                 let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&remote_file).unwrap()).unwrap();
                 assert_eq!(saved["windows"][0]["tmux_session"], "dev");
             });
             if ssh_fixture.is_some() {
-                app.update(|ctx| choose(ctx, deferred, "toggle_fterm-ws-000000000000002a"));
+                app.update(|ctx| choose(ctx, deferred, &format!("toggle_fterm-ws-{ssh_workspace:016x}")));
                 Timer::after(Duration::from_millis(50)).await;
-                app.update(|ctx| choose(ctx, deferred, "workspace_fterm-ws-000000000000002a"));
+                app.update(|ctx| choose(ctx, deferred, &workspace));
                 for _ in 0..30 {
                     wait().await;
                     if app.update(|ctx| ctx.element_position_by_id_at_last_frame(deferred, "pane_0").is_some()) {
@@ -734,6 +738,27 @@ pub fn run() -> anyhow::Result<()> {
                     assert!(menu_y(ctx, "upload_file") > split, "upload should follow the pane actions");
                     assert!(menu_y(ctx, "download_file") > split, "download should follow the pane actions");
                 };
+                if !app.update(|ctx| visible(ctx, workspace.as_str())) {
+                    app.update(|ctx| choose(ctx, deferred, "sidebar_toggle"));
+                    wait_until(&workspace, || app.update(|ctx| visible(ctx, workspace.as_str()))).await;
+                }
+                app.update(|ctx| tab_menu(ctx, deferred, &workspace));
+                wait_until("connected SSH workspace menu", || app.update(|ctx| visible(ctx, "edit_workspace"))).await;
+                app.update(|ctx| {
+                    assert!(!visible(ctx, "upload_file") && !visible(ctx, "download_file"));
+                    ctx.simulate_window_event(key("escape"), deferred, ctx.presenter(deferred).unwrap());
+                });
+                wait_until("workspace menu dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
+                app.update(|ctx| {
+                    let center = ctx.element_position_by_id_at_last_frame(deferred, "pane_0").unwrap().center();
+                    right(ctx, deferred, center.x(), center.y(), true);
+                });
+                wait_until("SSH terminal menu", || app.update(|ctx| visible(ctx, split_item))).await;
+                app.update(|ctx| {
+                    assert_transfer_footer(ctx);
+                    ctx.simulate_window_event(key("escape"), deferred, ctx.presenter(deferred).unwrap());
+                });
+                wait_until("terminal menu dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
                 let transfer_dir = std::env::var("FTERM_TEST_SSH_TRANSFER_DIR").ok();
                 let drop_dir = std::env::var("FTERM_TEST_SSH_DROP_DIR").ok();
                 let unavailable_pane_dir = std::env::var("FTERM_TEST_SSH_PANE_CWD_UNAVAILABLE")
@@ -878,25 +903,21 @@ pub fn run() -> anyhow::Result<()> {
                     let name = format!("fterm-{} [copy].bin", uuid::Uuid::new_v4());
                     let payload: Vec<u8> = (0..130_000).map(|i| (i % 251) as u8).collect();
                     std::fs::write(source.join("source.bin"), &payload).unwrap();
-                    let workspace = "workspace_fterm-ws-000000000000002a";
-                    if !app.update(|ctx| visible(ctx, workspace)) {
-                        app.update(|ctx| choose(ctx, deferred, "sidebar_toggle"));
-                        wait_until(workspace, || app.update(|ctx| visible(ctx, workspace))).await;
-                    }
                     let send_key = |ctx: &mut warpui::AppContext, stroke| {
                         assert!(ctx.simulate_window_event(key(stroke), deferred, ctx.presenter(deferred).unwrap()));
                     };
                     let pane_name = format!("pane-{name}");
                     let mut cases = vec![
-                        ("upload_file", workspace, source.join("source.bin"), Some(remote_dir.as_str()), name.as_str()),
-                        ("download_file", "pane_0", std::path::Path::new(&remote_dir).join(&name), Some(destination.to_str().unwrap()), "received.bin"),
+                        ("upload_file", source.join("source.bin"), Some(remote_dir.as_str()), name.as_str()),
+                        ("download_file", std::path::Path::new(&remote_dir).join(&name), Some(destination.to_str().unwrap()), "received.bin"),
                     ];
                     if drop_dir.is_some() || unavailable_pane_dir {
-                        cases.push(("upload_file", "pane_0", source.join("source.bin"), None, pane_name.as_str()));
+                        cases.push(("upload_file", source.join("source.bin"), None, pane_name.as_str()));
                     }
-                    for (item, element, file, target, save_as) in cases {
+                    for (item, file, target, save_as) in cases {
                         let upload = item == "upload_file";
-                        let pane_upload = upload && element == "pane_0";
+                        let pane_upload = upload && target.is_none();
+                        let close_during_transfer = upload && target.is_some();
                         let expected_pane_target = pane_upload.then(|| {
                             let directory = if unavailable_pane_dir {
                                 remote_dir.as_str()
@@ -906,8 +927,8 @@ pub fn run() -> anyhow::Result<()> {
                             std::path::Path::new(directory).canonicalize().unwrap().join(save_as)
                         });
                         app.update(|ctx| {
-                            let center = ctx.element_position_by_id_at_last_frame(deferred, element).unwrap().center();
-                            right(ctx, deferred, center.x(), center.y(), element == "pane_0");
+                            let center = ctx.element_position_by_id_at_last_frame(deferred, "pane_0").unwrap().center();
+                            right(ctx, deferred, center.x(), center.y(), true);
                         });
                         wait_until(item, || app.update(|ctx| visible(ctx, item))).await;
                         app.update(|ctx| {
@@ -931,7 +952,7 @@ pub fn run() -> anyhow::Result<()> {
                                 click_with_count(ctx, deferred, pos.x(), pos.y(), 2);
                             });
                         }
-                        let choose_pane_destination = pane_upload && unavailable_pane_dir;
+                        let choose_pane_destination = upload && unavailable_pane_dir;
                         if choose_pane_destination {
                             wait_until("the unavailable tmux directory warning", || {
                                 app.update(|ctx| visible(ctx, "picker_destination_required"))
@@ -997,11 +1018,11 @@ pub fn run() -> anyhow::Result<()> {
                         }
                         app.update(|ctx| {
                             send_key(ctx, "enter");
-                            if element == workspace {
+                            if close_during_transfer {
                                 ctx.windows().close_window(deferred, TerminationMode::Cancellable);
                             }
                         });
-                        if element == workspace {
+                        if close_during_transfer {
                             wait_until("close confirmation", || app.update(|ctx| visible(ctx, "close_cancel"))).await;
                             app.update(|ctx| ctx.simulate_window_event(key("enter"), deferred, ctx.presenter(deferred).unwrap()));
                         }
@@ -2477,17 +2498,48 @@ pub fn run() -> anyhow::Result<()> {
                         String::from_utf8(output.stdout).unwrap()
                     };
                     assert_eq!(windows("#{window_name} #{pane_current_command}").trim(), "Managed bash");
+                    let previous_directory = windows("#{pane_current_path}");
+                    let new_directory = working_directory.join("Updated workspace");
+                    std::fs::create_dir(&new_directory).unwrap();
                     app.update(|ctx| {
                         assert!(ctx.element_position_by_id_at_last_frame(window, "tab_0").is_some());
                         assert!(ctx.element_position_by_id_at_last_frame(window, format!("{socket}_session_0")).is_none());
-                        choose(ctx, window, &second_add);
+                        tab_menu(ctx, window, &format!("workspace_{socket}"));
                     });
+                    let visible = |ctx: &mut warpui::AppContext, item| {
+                        ctx.element_position_by_id_at_last_frame(window, item).is_some()
+                    };
+                    wait_until("managed workspace menu", || app.update(|ctx| visible(ctx, "edit_workspace"))).await;
+                    app.update(|ctx| choose(ctx, window, "edit_workspace"));
+                    wait_until("workspace directory editor", || app.update(|ctx| visible(ctx, "workspace_edit_submit"))).await;
+                    app.update(|ctx| {
+                        for event in [
+                            key("tab"), key("cmd-a"),
+                            Event::TypedCharacters { chars: new_directory.to_str().unwrap().into() },
+                            key("enter"),
+                        ] {
+                            assert!(ctx.simulate_window_event(event, window, ctx.presenter(window).unwrap()));
+                        }
+                    });
+                    wait_until("saved workspace edit", || app.update(|ctx| !visible(ctx, "popup"))).await;
+                    assert_eq!(catalog()["workspaces"][1]["working_directory"], serde_json::json!(new_directory));
+                    assert_eq!(windows("#{pane_current_path}"), previous_directory);
+                    app.update(|ctx| choose(ctx, window, &second_add));
                     wait().await;
                     app.update(|ctx| choose(ctx, window, "new_terminal"));
-                    wait().await;
+                    wait_until("new managed terminal", || app.update(|ctx| visible(ctx, "tab_1"))).await;
+                    let expected = format!("{previous_directory}{}\n", new_directory.display());
+                    assert_eq!(windows("#{pane_current_path}"), expected);
+                    app.update(|ctx| choose(ctx, window, "tab_0"));
+                    wait_until("original managed terminal", || app.update(|ctx| visible(ctx, "pane_0"))).await;
+                    app.update(|ctx| {
+                        assert!(ctx.simulate_window_event(key("cmd-t"), window, ctx.presenter(window).unwrap()));
+                    });
+                    wait_until("managed keyboard tab", || app.update(|ctx| visible(ctx, "tab_2"))).await;
+                    assert_eq!(windows("#{pane_current_path}"), format!("{expected}{}\n", new_directory.display()));
                     let identity = "#{window_id} #{pane_pid} #{pane_current_command}";
                     let tabs = windows(identity);
-                    assert_eq!(tabs.lines().count(), 2);
+                    assert_eq!(tabs.lines().count(), 3);
                     assert!(tabs.lines().all(|line| line.ends_with(" bash")));
                     app.update(|ctx| {
                         fterm::save_workspace(ctx).unwrap();
@@ -2504,7 +2556,7 @@ pub fn run() -> anyhow::Result<()> {
                     assert!(std::process::Command::new("tmux")
                         .args(["-L", &socket, "kill-server"]).status().unwrap().success());
                     wait().await;
-                    println!("Automatic persistence: named first tab, flat sidebar, Bash and restore passed");
+                    println!("Automatic persistence: edited directory, named first tab, flat sidebar, Bash and restore passed");
                 }
                 let index = menu.indexOfItemWithTitle(&NSString::from_str("About fterm"));
                 assert!(index >= 0, "missing About fterm menu item");

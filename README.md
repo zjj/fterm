@@ -37,7 +37,7 @@ Set **Working Directory** to choose where new terminals and tmux sessions start.
 
 Choose **New Terminal** from the workspace's `+` menu or the empty workspace view. **New Terminal with Name…** names the tab, not a separate tmux session. Both follow the [Session Persistence](#persistent-terminals) setting. Switching workspaces keeps background terminals running.
 
-Right-click a workspace header or blank space inside its border for workspace details and management actions. Choose **Edit Workspace…** to change the name or default directory without affecting running terminals, SSH connections, or tmux sessions.
+Right-click a workspace header or blank space inside its border for workspace details and management actions. Choose **Edit Workspace…** to change the name or default directory. New workspace terminals use the updated directory, including new tabs in the automatic tmux session. Running terminals, SSH connections, and tmux sessions are unchanged.
 
 Choose **Delete Workspace** to remove an unused workspace. A disconnected SSH workspace can be removed without reconnecting. This deletes only its local configuration and restore records. Remote tmux sessions keep running, but recreating the workspace gives it a new socket and won't rediscover those sessions.
 
@@ -143,7 +143,7 @@ Hover over a link to check its actual target, then **⌘-click** on macOS or **C
 
 In an fterm SSH workspace, hovering over a plain-text absolute path checks via SFTP whether it is a file on the configured host. Confirmed files are underlined and show `host:/path`; hovering alone never transfers or opens a file.
 
-Right-click a terminal or a connected SSH workspace to **Upload File…** or **Download File…**. In the terminal, both are grouped at the bottom of the menu. If the file under the pointer is underlined after hover, **Download This File…** appears near the top and opens the destination directly. An unverified absolute path can still be preselected on the source step of **Download File…**.
+Right-click an SSH terminal and choose **Upload File…** or **Download File…** at the bottom of its menu. If the file under the pointer is underlined after hover, **Download This File…** appears near the top and opens the destination directly. An unverified absolute path can still be preselected on the source step of **Download File…**.
 
 Use ↑/↓ and Return to browse, or double-click a source file to continue. **Go to…** (`⌘L` / `Ctrl+L` on Linux) accepts a pasted file or folder path on the source step and a folder path on the destination step. On the destination step, use Tab to switch between the list and the filename, review the full **Save as** path, or choose **Change Source…** to go back. Transfers reuse the SSH connection, show progress, support cancellation, and never overwrite an existing destination. This works in plain SSH terminals and remote tmux panes, not in manual or nested SSH sessions.
 

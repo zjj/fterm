@@ -53,13 +53,15 @@ pub(super) fn split_title(name: &str) -> (Option<&str>, &str) {
 }
 
 pub(super) fn window_name_arg(name: &str) -> String {
-    // The control command parser handles quotes and variables before tmux expands formats.
+    control_arg(&name.replace('#', "##"))
+}
+
+fn control_arg(value: &str) -> String {
+    // Quote for the command parser without changing the tmux formats it passes through.
     let mut arg = String::from("\"");
-    for ch in name.chars() {
-        match ch {
-            '"' | '\\' | '$' => arg.push('\\'),
-            '#' => arg.push('#'),
-            _ => (),
+    for ch in value.chars() {
+        if matches!(ch, '"' | '\\' | '$') {
+            arg.push('\\');
         }
         arg.push(ch);
     }
@@ -67,15 +69,26 @@ pub(super) fn window_name_arg(name: &str) -> String {
     arg
 }
 
-pub(super) fn new_window(after: Option<(u64, u64)>, name: Option<&str>) -> String {
-    let mut command = match after {
+pub(super) fn new_window(
+    after: Option<(u64, u64)>,
+    name: Option<&str>,
+    directory: Option<&str>,
+) -> String {
+    let mut command = after.map_or_else(
+        || "new-window".to_owned(),
+        |(id, _)| format!("new-window -a -t @{id}"),
+    );
+    let directory = match (directory, after) {
+        (Some(path), _) => control_arg(&session_directory(Some(path))),
         // new-window accepts only a window target. Expand the directory of the
         // locally focused pane, not the one last selected by another client.
-        Some((id, pane)) => format!(
-            "new-window -a -t @{id} -c '#{{P:#{{?#{{==:#{{pane_id}},%{pane}}},#{{pane_current_path}},}}}}'"
+        (None, Some((_, pane))) => format!(
+            "'#{{P:#{{?#{{==:#{{pane_id}},%{pane}}},#{{pane_current_path}},}}}}'"
         ),
-        None => "new-window -c '#{pane_current_path}'".to_owned(),
+        (None, None) => "'#{pane_current_path}'".to_owned(),
     };
+    command.push_str(" -c ");
+    command.push_str(&directory);
     command.push_str(" -P -F '#{window_id} #{pane_id}'");
     if let Some(name) = name {
         command.push_str(" -n ");
@@ -1278,23 +1291,41 @@ mod tests {
             eprintln!("Skipping real control-mode test: tmux not installed");
             return;
         }
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().canonicalize().unwrap();
+        let name = "work '\" #{pane_id} $HOME \\;";
+        let updated = home_path.join(name);
+        std::fs::create_dir(&updated).unwrap();
         let socket = Socket::new();
         socket.run(&["new-session", "-d", "-s", "other"]);
-        socket.run(&["new-session", "-d", "-s", "dev"]);
+        socket.run(&["new-session", "-d", "-s", "dev", "-c", "/", "cat"]);
+        socket.run(&[
+            "set-environment",
+            "-t",
+            "=dev",
+            "HOME",
+            home_path.to_str().unwrap(),
+        ]);
         let (client, updates) = Client::start(&socket.0, Target::Restore("dev".into()), None, None);
         client
             .commands()
-            .create(new_window(None, Some("early window")))
+            .create(format!(
+                "{} cat",
+                new_window(None, Some("early window"), Some(&format!("~/{name}")))
+            ))
             .unwrap();
         let windows = layout_when(&updates, |windows| windows.len() == 2);
+        let active = windows.iter().find(|window| window.active).unwrap();
+        assert_eq!(active.title.text, "early window");
         assert_eq!(
-            windows
-                .iter()
-                .find(|window| window.active)
-                .unwrap()
-                .title
-                .text,
-            "early window"
+            socket.run(&[
+                "list-windows",
+                "-t",
+                "=dev",
+                "-F",
+                "#{pane_current_path}",
+            ]),
+            format!("/\n{}\n", updated.display())
         );
         assert_eq!(
             socket
@@ -1813,7 +1844,10 @@ mod tests {
 
         first
             .commands()
-            .create(format!("{} 'cat'", new_window(Some((0, 0)), Some("local"))))
+            .create(format!(
+                "{} 'cat'",
+                new_window(Some((0, 0)), Some("local"), None)
+            ))
             .unwrap();
         let added = layout_when(&a, |w| w.len() == 2 && w[1].active);
         assert_eq!(added[0].focused, 0);

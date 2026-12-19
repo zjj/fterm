@@ -12,7 +12,7 @@ const TREE_ICON_INSET: f32 = 2.;
 use crate::bell::Bell;
 use crate::input::{FormField, Input};
 use crate::{
-    Action, Group, Pane, Source, Tab, TabGroup, Target, Workspace, panes::Direction, tmux,
+    Action, Group, Launch, Pane, Source, Tab, TabGroup, Target, Workspace, panes::Direction, tmux,
     workspace::Close,
 };
 use pathfinder_geometry::vector::{Vector2F, vec2f};
@@ -1129,26 +1129,27 @@ impl Workspace {
             self.add_tab(name.as_deref(), ctx);
             return;
         }
-        if self
-            .tmux
-            .as_ref()
-            .is_some_and(|tmux| matches!(tmux.launch_retry, Some(Action::NewTerminal(..))))
-        {
-            self.add_tab(name.as_deref(), ctx);
-            return;
-        }
-        if let Some(session) = self.panel.managed(id)
+        let target = if self.starting_managed_session() {
+            None
+        } else if let Some(session) = self.panel.managed(id)
             && self.session_view(id, session).is_some()
         {
-            self.switch_tmux(tmux::Target::Attach(session), ctx);
-            self.add_tab(name.as_deref(), ctx);
+            Some(tmux::Target::Attach(session))
+        } else {
+            let folder = self.panel.folder_mut(id);
+            folder.pending_tabs.push(name);
+            if !folder.querying {
+                self.refresh_sessions(id, ctx);
+            }
             return;
-        }
-        let folder = self.panel.folder_mut(id);
-        folder.pending_tabs.push(name);
-        if !folder.querying {
-            self.refresh_sessions(id, ctx);
-        }
+        };
+        self.launch(
+            Launch::Managed {
+                target,
+                tabs: vec![name],
+            },
+            ctx,
+        );
     }
 
     fn fallback_to_shell(
@@ -1220,7 +1221,13 @@ impl Workspace {
                             .map(|(id, name)| (id, name, Default::default()))
                             .collect();
                         if let Some(target) = target {
-                            workspace.open_managed(target, pending, ctx);
+                            workspace.launch(
+                                Launch::Managed {
+                                    target: Some(target),
+                                    tabs: pending,
+                                },
+                                ctx,
+                            );
                             ctx.notify();
                             return;
                         }
@@ -1827,12 +1834,6 @@ impl Workspace {
                     "Active"
                 };
                 col.add_child(label(format!("Session persistence: {status}")));
-                if matches!(self.panel.transport(id), Ok(Some(_))) {
-                    col.add_child(self.session_divider());
-                    for item in self.transfer_items(id, None, None) {
-                        col.add_child(item);
-                    }
-                }
                 if self.persistent {
                     col.add_child(self.session_divider());
                     col.add_child(item(
