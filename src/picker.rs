@@ -1195,7 +1195,9 @@ impl Workspace {
                 picker.reveal_selection();
             }
             Action::Select => {
-                if matches!(picker.state, State::Ready(_)) {
+                if let State::ConfirmDrop(upload) = &mut picker.state {
+                    upload.destination.select_filename();
+                } else if matches!(picker.state, State::Ready(_)) {
                     if let Some(upload) = picker.drop_browser.take() {
                         picker.return_to_drop(upload, true);
                         self.marked.clear();

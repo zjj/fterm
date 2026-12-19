@@ -1,0 +1,36 @@
+name: Build and test
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Wayland build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libclang-dev \
+            libfontconfig1-dev libfreetype-dev libwayland-dev libxkbcommon-dev \
+            libegl1 libgl1 libgles2 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core tmux vim less
+      - name: Check Metal toolchain
+        if: runner.os == 'macOS'
+        run: |
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+          xcrun metal --version
+          command -v tmux || brew install tmux
+      - run: tmux -V
+      - run: rustup update stable --no-self-update
+      - run: make build
+      - run: make test
+      - name: Compile native GUI tests and render benchmark
+        run: sh build.sh test --locked --no-run --test gui --bench render

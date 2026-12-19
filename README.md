@@ -47,7 +47,7 @@ Right-click a workspace, terminal, or tmux session to move it up or down among i
 
 Creating or opening a remote workspace connects through system OpenSSH. It uses your SSH config, keys and agent. When input is needed, OpenSSH opens an authentication dialog. The built-in macOS dialog hides the password by default; click the eye to show or hide it. An external `SSH_ASKPASS` helper supplies its own dialog. On Linux, install one if needed. Passwords and passphrases are not saved by fterm. Cancel and click the folder to retry.
 
-Within an app window, plain terminals and tmux share the workspace's SSH connection. fterm does not connect over SSH at startup; open the remote workspace to connect or resume its saved session.
+Within an app window, plain terminals and tmux share the workspace's SSH connection. fterm does not connect over SSH at startup; open the remote workspace to connect or resume its saved session. After a connection failure or disconnect, **Retry** reconnects to that workspace without repeating a pending terminal creation or file transfer.
 
 ## Persistent terminals
 
@@ -111,11 +111,14 @@ On Linux Wayland, launch with `./target/debug/fterm --borderless` to hide the na
 | --- | --- |
 | `make test` | Run library tests |
 | `make test-gui` | Run GUI tests for the current platform (requires a macOS graphical session or a native Wayland session) |
+| `make check-native` | Build, run library and GUI tests with an isolated GUI tmux directory, then benchmark four panes. Requires tmux and a graphical session. |
 | `make release` | Build an optimized binary |
 | `make bundle` | macOS: build the `.app` bundle and print its path |
 | `make dmg` | macOS: create `target/fterm-<version>-macos-<arch>.dmg`; open it and drag fterm to Applications to install |
 | `make signed-dmg` | macOS: create the same image and sign both the app and the DMG with Developer ID |
 | `make tar.gz` | Linux: create `target/fterm-<version>-linux-<arch>.tar.gz` with the executable, documentation, and licenses |
+
+CI builds and runs library tests on macOS and Linux, and compiles the GUI tests and benchmark. Before release, run `make check-native` on both desktops. Live SSH and SFTP checks require a [dedicated test host](SPEC.md#ssh-验收).
 
 To prepare a release, run `sh bump-version.sh 0.5.2` (replace `0.5.2` with the next version) and commit the resulting changes. The script updates the Cargo version, lockfile, and specification, and increments the macOS bundle build number. Build each archive on its target platform.
 

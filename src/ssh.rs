@@ -3,6 +3,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ssh_exit_distinguishes_failed_login_from_lost_connection() {
+        assert_eq!(
+            exit_message(false, b"Permission denied.\n", "exit status: 255"),
+            "SSH connection failed: Permission denied."
+        );
+        assert_eq!(
+            exit_message(true, b"", "exit status: 255"),
+            "SSH disconnected: exit status: 255"
+        );
+    }
+
+    #[test]
     fn ssh_config_validates_alias_user_and_port_before_launch() {
         let mut config = Config {
             host: "build-box".into(),
@@ -259,6 +271,19 @@ impl Connection {
     }
 }
 
+fn exit_message(connected: bool, stderr: &[u8], status: impl std::fmt::Display) -> String {
+    let reason = if connected {
+        "SSH disconnected"
+    } else {
+        "SSH connection failed"
+    };
+    let text = String::from_utf8_lossy(stderr);
+    match text.trim() {
+        "" => format!("{reason}: {status}"),
+        detail => format!("{reason}: {detail}"),
+    }
+}
+
 fn run(
     config: Config,
     cancel: mpsc::Receiver<()>,
@@ -285,13 +310,13 @@ fn run(
         .context("Cannot start OpenSSH")?;
     let mut ready = false;
     loop {
-        if child.try_wait()?.is_some() {
+        if let Some(status) = child.try_wait()? {
             use std::io::{Read, Seek};
             let mut log = log;
             log.rewind()?;
-            let mut message = String::new();
-            log.take(4096).read_to_string(&mut message)?;
-            anyhow::bail!("SSH disconnected: {}", message.trim());
+            let mut message = Vec::new();
+            log.take(4096).read_to_end(&mut message)?;
+            anyhow::bail!(exit_message(ready, &message, status));
         }
         if !ready && socket.exists() {
             ready = true;

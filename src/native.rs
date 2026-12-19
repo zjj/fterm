@@ -74,6 +74,7 @@ struct Surface {
     framebuffer: u32,
     buffer: u32,
     capacity: [i32; 2],
+    readback: Vec<u8>,
     context: PossiblyCurrentContext,
 }
 
@@ -144,6 +145,7 @@ impl Surface {
             framebuffer,
             buffer,
             capacity: [0; 2],
+            readback: Vec::new(),
             context,
         })
     }
@@ -275,7 +277,11 @@ impl TerminalRenderer {
         }
         renderer.draw_rects(&size, &metrics, rects);
         let stride = width as usize * 4;
-        let mut pixels = vec![0u8; stride * height as usize];
+        let len = stride * height as usize;
+        if surface.readback.len() < len {
+            surface.readback.resize(len, 0);
+        }
+        let readback = &mut surface.readback[..len];
         // SAFETY: GL writes exactly four bytes per pixel into the owned, aligned rows.
         unsafe {
             gl::ReadPixels(
@@ -285,18 +291,15 @@ impl TerminalRenderer {
                 height,
                 gl::RGBA,
                 gl::UNSIGNED_BYTE,
-                pixels.as_mut_ptr().cast(),
+                readback.as_mut_ptr().cast(),
             );
             let error = gl::GetError();
             ensure!(error == gl::NO_ERROR, "Alacritty OpenGL error: {error:#x}");
         }
         // OpenGL starts at the bottom; WarpUI images start at the top.
-        let (top, bottom) = pixels.split_at_mut(stride * (height as usize / 2));
-        for (a, b) in top
-            .chunks_exact_mut(stride)
-            .zip(bottom.rchunks_exact_mut(stride))
-        {
-            a.swap_with_slice(b);
+        let mut pixels = Vec::with_capacity(len);
+        for row in readback.rchunks_exact(stride) {
+            pixels.extend_from_slice(row);
         }
         Ok(Arc::new(StaticImage::from_rgba(
             width as u32,

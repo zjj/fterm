@@ -1200,6 +1200,8 @@ pub fn run() -> anyhow::Result<()> {
                         assert_eq!(std::fs::read(&received_file).unwrap(), payload);
                         assert_eq!(std::fs::read(received_folder.join("nested/data file.bin")).unwrap(), payload);
                         app.update(|ctx| {
+                            ctx.simulate_window_event(key("cmd-c"), deferred, ctx.presenter(deferred).unwrap());
+                            assert_eq!(ctx.clipboard().read().plain_text, target.file_name().unwrap().to_str().unwrap());
                             for event in [key("cmd-a"), key("cmd-c")] {
                                 ctx.simulate_window_event(event, deferred, ctx.presenter(deferred).unwrap());
                             }

@@ -1,4 +1,4 @@
-//! Four synchronized PTYs, real WarpUI window and Metal frame callbacks.
+//! Four synchronized PTYs, a real WarpUI window and frame callbacks.
 use std::{
     cell::RefCell,
     env, fs,
@@ -91,9 +91,9 @@ fn cpu() -> f64 {
     secs(usage.ru_utime) + secs(usage.ru_stime)
 }
 
-async fn wait_for(dir: &Path, stage: &str) {
+async fn wait_for(dir: &Path, stage: &str, count: usize) {
     let start = Instant::now();
-    for id in 1..=4 {
+    for id in 1..=count {
         let path = dir.join(format!("{stage}-{id}"));
         while !path.exists() {
             assert!(start.elapsed().as_secs() < 30, "timeout: {stage}-{id}");
@@ -113,7 +113,11 @@ fn main() -> anyhow::Result<()> {
     let settings = dir.path().join("settings.json");
     fs::write(
         &settings,
-        serde_json::to_vec(&serde_json::json!({"shell":worker}))?,
+        serde_json::to_vec(&serde_json::json!({"shell":worker,"session_persistence":"disabled"}))?,
+    )?;
+    fs::write(
+        dir.path().join("workspace.json"),
+        r#"{"version":3,"windows":[],"workspaces":[{"id":1,"name":"Benchmark"}]}"#,
     )?;
     alacritty_terminal::tty::setup_env();
     AppBuilder::new(Default::default(),Box::new(fterm::Assets),None).run(move |ctx|{
@@ -126,29 +130,43 @@ fn main() -> anyhow::Result<()> {
         let weak=ctx.weak_app();
         ctx.foreground_executor().spawn(async move {
             let mut app=weak.upgrade().unwrap();
-            for name in ["cmd-d","cmd-shift-D"] {
-                Timer::after(Duration::from_millis(150)).await;
+            #[cfg(target_os = "macos")]
+            let (right, down) = ("cmd-d", "cmd-shift-D");
+            #[cfg(target_os = "linux")]
+            let (right, down) = ("ctrl-shift-D", "ctrl-shift-alt-D");
+            for (count, name) in [(1, right), (2, down)] {
+                wait_for(dir.path(), "ready", count).await;
                 app.update(|ctx| {
                     let key=Event::KeyDown{keystroke:Keystroke::parse(name).unwrap(),chars:String::new(),is_composing:false,details:Default::default()};
                     assert!(ctx.simulate_window_event(key,id,ctx.presenter(id).unwrap()));
                 });
             }
-            Timer::after(Duration::from_millis(150)).await;
+            wait_for(dir.path(), "ready", 3).await;
+            let layout_start = Instant::now();
+            let position = loop {
+                if let Some(pane) = app.update(|ctx| {
+                    ctx.element_position_by_id_at_last_frame(id, "pane_3")?;
+                    ctx.element_position_by_id_at_last_frame(id, "pane_1")
+                }) {
+                    break pane.center();
+                }
+                assert!(layout_start.elapsed().as_secs() < 5, "missing first pane");
+                Timer::after(Duration::from_millis(10)).await;
+            };
             app.update(|ctx|{
-                let position=ctx.element_position_by_id_at_last_frame(id,"pane_1").unwrap().center();
                 for e in [Event::LeftMouseDown{position,modifiers:Default::default(),click_count:1,is_first_mouse:false},
                     Event::LeftMouseUp{position,modifiers:Default::default()},
-                    Event::KeyDown{keystroke:Keystroke::parse("cmd-shift-D").unwrap(),chars:String::new(),is_composing:false,details:Default::default()}] {
+                    Event::KeyDown{keystroke:Keystroke::parse(down).unwrap(),chars:String::new(),is_composing:false,details:Default::default()}] {
                     ctx.simulate_window_event(e,id,ctx.presenter(id).unwrap());
                 }
             });
-            wait_for(dir.path(),"ready").await;
+            wait_for(dir.path(),"ready",4).await;
             Timer::after(Duration::from_millis(250)).await;
             frames.borrow_mut().clear();
             let start=Instant::now();
             let before=cpu();
             fs::write(dir.path().join("go"),"").unwrap();
-            wait_for(dir.path(),"done").await;
+            wait_for(dir.path(),"done",4).await;
             let elapsed=start.elapsed().as_secs_f64();
             let used=cpu()-before;
             let mut gaps:Vec<_>=frames.borrow().windows(2).map(|p|(p[1]-p[0]).as_secs_f64()*1000.).collect();

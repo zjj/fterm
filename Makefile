@@ -1,4 +1,4 @@
-.PHONY: build release test test-gui bundle dmg signed-dmg tar.gz
+.PHONY: build release test test-gui check-native bundle dmg signed-dmg tar.gz
 
 build:
 	sh build.sh build --locked
@@ -11,6 +11,11 @@ test:
 
 test-gui:
 	sh build.sh test --locked --test gui
+
+check-native: build test
+	tmux -V
+	sh build.sh test --locked --test gui -- --isolated-tmux
+	sh build.sh bench --locked --bench render
 
 bundle: release
 	sh bundle.sh

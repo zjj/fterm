@@ -88,6 +88,16 @@ impl Input {
         self.caret = self.text.len();
     }
 
+    pub fn select_filename(&mut self) {
+        let end = self.text.len();
+        self.move_to(end, false);
+        if let Some(slash) = self.text.rfind('/')
+            && boundaries(&self.text).any(|i| i == slash + 1)
+        {
+            self.anchor = slash + 1;
+        }
+    }
+
     pub fn navigate(&mut self, key: &str, extend: bool) -> bool {
         let selection = self.selection();
         let caret = match key {
@@ -427,6 +437,16 @@ impl Element for LineInput {
     }
     fn origin(&self) -> Option<Point> {
         self.origin
+    }
+}
+
+#[test]
+fn renaming_a_conflicting_upload_preserves_the_directory() {
+    for path in ["~/项目/日志.txt", "~/项目/"] {
+        let mut input = Input::from(path);
+        input.select_filename();
+        input.insert("新日志.txt");
+        assert_eq!(input.as_str(), "~/项目/新日志.txt");
     }
 }
 

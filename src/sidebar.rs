@@ -378,6 +378,28 @@ impl crate::Disclosure {
     }
 }
 
+#[test]
+fn ssh_retry_reconnects_without_replaying_the_pending_terminal_request() {
+    let mut workspace = WorkspaceConfig::command();
+    workspace.ssh = Some(ssh::Config {
+        host: "example.invalid".into(),
+        user: String::new(),
+        port: None,
+    });
+    let id = workspace.id;
+    let mut folder = Folder::new(workspace, false);
+    folder.pending_ssh = Some((Some(id), Action::NewTerminal(id, None)));
+    let mut panel = Panel::default();
+    panel.folders.push(folder);
+    panel.ssh_disconnected(id, "Connection failed".into());
+    panel.ssh_disconnected(id, "Connection failed".into());
+    assert!(panel.folder(id).pending_ssh.is_none());
+    assert_eq!(panel.errors.len(), 1);
+    let error = &panel.errors[0];
+    assert!(matches!(error.retry, Some(Action::SelectWorkspace(target)) if target == id));
+    assert!(error.plain.is_none());
+}
+
 impl Panel {
     pub(super) fn managed(&self, id: WorkspaceId) -> Option<u64> {
         self.folder(id).managed
@@ -416,6 +438,16 @@ impl Panel {
     pub(super) fn report_workspace_error(&mut self, id: WorkspaceId, message: String) {
         let name = &self.folder(id).workspace.name;
         self.report_error(format!("{name}\n{message}"));
+    }
+
+    fn ssh_disconnected(&mut self, id: WorkspaceId, message: String) {
+        self.folder_mut(id).disconnected_error();
+        self.launch_error(
+            id,
+            format!("{message}\nRetry reconnects to the workspace."),
+            Action::SelectWorkspace(id),
+            None,
+        );
     }
 
     pub(super) fn current_error(&self) -> Option<&str> {
@@ -680,8 +712,7 @@ impl Panel {
             .find(|f| f.connection.as_ref().is_some_and(|c| c.id == connection_id))
         {
             let id = folder.workspace.id;
-            folder.disconnected_error();
-            self.report_workspace_error(id, error);
+            self.ssh_disconnected(id, error);
         }
     }
     pub(super) fn reveal_workspace(&mut self, id: WorkspaceId) {
@@ -1050,18 +1081,23 @@ impl Workspace {
             return true;
         }
         let (connection, events) = ssh::Connection::start(config);
+        let connection_id = connection.id;
         folder.connection = Some(connection);
         folder.error = None;
         ctx.spawn_stream_local(
             events,
             move |view: &mut Workspace, result, ctx| {
-                let Some(folder) = view.panel.find_folder_mut(id) else {
+                let Some(folder) = view.panel.find_folder_mut(id).filter(|folder| {
+                    folder
+                        .connection
+                        .as_ref()
+                        .is_some_and(|c| c.id == connection_id)
+                }) else {
                     return;
                 };
                 match result {
                     Err(err) => {
-                        folder.disconnected_error();
-                        view.panel.report_workspace_error(id, format!("{err:#}"));
+                        view.panel.ssh_disconnected(id, format!("{err:#}"));
                     }
                     Ok(transport) => {
                         folder.connection.as_mut().unwrap().transport = Some(transport);
@@ -1328,6 +1364,11 @@ impl Workspace {
     }
 
     fn remove_workspace(&mut self, id: WorkspaceId) {
+        for problem in &mut self.panel.errors {
+            if matches!(problem.retry, Some(Action::SelectWorkspace(target)) if target == id) {
+                problem.retry = None;
+            }
+        }
         self.panel
             .folders
             .retain(|folder| folder.workspace.id != id);
@@ -1961,7 +2002,7 @@ impl Workspace {
                 (None, None) => (
                     "folder.svg",
                     "Create a workspace",
-                    "Organize local and SSH terminals into workspaces.",
+                    "Choose Local for this computer or SSH for a remote host.",
                     "New Workspace…",
                     Action::Menu(Menu::NewWorkspace),
                 ),
@@ -3045,9 +3086,17 @@ impl Workspace {
                 copying,
                 ..
             } => {
-                let mut detail = format!(
-                    "{count} local pane(s), {busy} with active or unknown jobs. Local terminals will not be restored; tmux sessions stay running."
-                );
+                let mut detail = match count {
+                    0 => "No plain terminals are open.".to_owned(),
+                    1 => "One plain terminal will close.".to_owned(),
+                    _ => format!("{count} plain terminals will close."),
+                };
+                if busy > 0 {
+                    detail.push_str(&format!(
+                        "\nPanes with running or unknown jobs: {busy}. Jobs may stop."
+                    ));
+                }
+                detail.push_str("\ntmux sessions stay running.");
                 if save_failed {
                     detail.push_str("\nWorkspace could not be saved; see stderr.");
                 }
@@ -3074,7 +3123,7 @@ impl Workspace {
         body.add_child(dialog_title(colors, self.ui, title));
         body.add_child(
             Text::new(detail, self.ui, 13.)
-                .soft_wrap(cfg!(target_os = "linux"))
+                .soft_wrap(true)
                 .with_color(colors.muted)
                 .copyable(),
         );

@@ -45,7 +45,7 @@ macOS 按 **`⌘⇧J`**，Linux 按 **`Ctrl+Shift+J`**，可见的工作区、�
 
 ### 远程工作区（SSH）
 
-创建或打开远程工作区时，系统 OpenSSH 使用已有 SSH 配置、密钥和 Agent，需交互时才弹出认证框。macOS 的内置认证框默认遮挡密码，可点眼睛显示或重新隐藏；若使用外部 `SSH_ASKPASS` 助手，则由助手决定界面。Linux 可按需安装 SSH askpass 助手。fterm 不保存密码或密钥口令。取消后可点击文件夹重试。
+创建或打开远程工作区时，系统 OpenSSH 使用已有 SSH 配置、密钥和 Agent，需交互时才弹出认证框。macOS 的内置认证框默认遮挡密码，可点眼睛显示或重新隐藏；若使用外部 `SSH_ASKPASS` 助手，则由助手决定界面。Linux 可按需安装 SSH askpass 助手。fterm 不保存密码或密钥口令。连接失败或断线后，点 **Retry** 可重新连接工作区，不会重复新建终端或传输文件。
 
 同一个应用窗口内，工作区的普通终端和 tmux 共用 SSH 连接。fterm 启动时不主动连接 SSH；打开远程工作区后才建立连接或恢复会话。
 
@@ -111,6 +111,7 @@ Linux Wayland 下，可用 `./target/debug/fterm --borderless` 启动，不显�
 | --- | --- |
 | `make test` | 运行库测试 |
 | `make test-gui` | 运行当前平台的 GUI 测试（需要 macOS 图形会话或原生 Wayland 会话） |
+| `make check-native` | 构建、运行库测试及使用独立 tmux 目录的 GUI 测试，最后运行四窗格基准。需要 tmux 和图形会话。 |
 | `make release` | 构建优化版本 |
 | `make bundle` | macOS：构建并打包 `.app`，完成后输出应用路径 |
 | `make dmg` | macOS：构建安装镜像 `target/fterm-<版本>-macos-<架构>.dmg`，打开后可将 fterm 拖到「应用程序」 |

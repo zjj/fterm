@@ -2150,11 +2150,16 @@ impl View for Workspace {
         let mut row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Stretch);
         row.add_child(self.sidebar());
         let mut right = Flex::column().with_cross_axis_alignment(CrossAxisAlignment::Stretch);
-        if self.panel.fallback_notice.is_some() && self.panel.fallback_notice == self.workspace_id()
+        if let Some(id) = self.panel.fallback_notice
+            && self.workspace_id() == Some(id)
         {
             right.add_child(
                 warpui::elements::Text::new(
-                    "tmux not found. This terminal will close when you quit fterm.",
+                    if self.panel.is_remote(id) {
+                        "Remote tmux not found. This shell won't persist. Install tmux on the remote host."
+                    } else {
+                        "Local tmux not found. This shell won't persist. Install tmux on this computer."
+                    },
                     self.ui,
                     13.,
                 )
@@ -2234,7 +2239,10 @@ impl TypedActionView for Workspace {
         }
         if let Some(message) = self.panel.current_error() {
             match action {
-                Action::NewTerminal(..) | Action::PlainTerminal(..) | Action::RetryRestore(..) => {
+                Action::NewTerminal(..)
+                | Action::PlainTerminal(..)
+                | Action::RetryRestore(..)
+                | Action::SelectWorkspace(..) => {
                     self.panel.dismiss_error();
                 }
                 Action::Key(key, _)
