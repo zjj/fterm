@@ -106,7 +106,12 @@ enum Action {
     DropDirectory(Vec<String>),
     DropTerminalFiles(u64, Vec<String>),
     Picker(picker::Action),
-    TransferFile(WorkspaceId, sftp::Direction, Option<links::RemotePath>),
+    TransferFile {
+        workspace: WorkspaceId,
+        direction: sftp::Direction,
+        preset: Option<links::RemotePath>,
+        upload_pane: Option<u64>,
+    },
     OpenInHome,
     InputPointer(Option<FormField>, input::Pointer),
     ToggleWorkspace(WorkspaceId),
@@ -2297,8 +2302,13 @@ impl TypedActionView for Workspace {
                 self.panel.select_field(FormField::Directory);
                 self.browse_directory(ctx);
             }
-            Action::TransferFile(workspace, direction, ref preset) => {
-                self.begin_transfer(workspace, direction, preset.as_ref(), ctx);
+            Action::TransferFile {
+                workspace,
+                direction,
+                ref preset,
+                upload_pane,
+            } => {
+                self.begin_transfer(workspace, direction, preset.as_ref(), upload_pane, ctx);
             }
             Action::OpenInHome => {
                 if let Some(request) = self.panel.retry.take() {
@@ -2614,7 +2624,7 @@ impl TypedActionView for Workspace {
                                 .link_at(id, vec2f(x, y))
                                 .and_then(|hit| self.link.remote_path(hit));
                         }
-                        self.panel.menu = Some(Menu::Terminal(position, selected));
+                        self.panel.menu = Some(Menu::Terminal(position, selected, id));
                     }
                     None => (),
                 }

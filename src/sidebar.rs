@@ -102,7 +102,7 @@ pub(super) enum Menu {
     View,
     Item(Target, Vector2F),
     Pane(Source, u64, Vector2F),
-    Terminal(Vector2F, bool),
+    Terminal(Vector2F, bool, u64),
 }
 
 enum OptionMark {
@@ -1762,7 +1762,7 @@ impl Workspace {
                 col.add_child(label(format!("Session persistence: {status}")));
                 if matches!(self.panel.transport(id), Ok(Some(_))) {
                     col.add_child(self.session_divider());
-                    for item in self.transfer_items(id, None) {
+                    for item in self.transfer_items(id, None, None) {
                         col.add_child(item);
                     }
                 }
@@ -3214,6 +3214,7 @@ impl Workspace {
         &self,
         workspace: WorkspaceId,
         suggested_path: Option<&crate::links::RemotePath>,
+        upload_pane: Option<u64>,
     ) -> [Box<dyn Element>; 2] {
         use crate::sftp::Direction;
 
@@ -3233,7 +3234,16 @@ impl Workspace {
                     index,
                     title,
                     None,
-                    Action::TransferFile(workspace, direction, path),
+                    Action::TransferFile {
+                        workspace,
+                        direction,
+                        preset: path,
+                        upload_pane: if direction == Direction::Upload {
+                            upload_pane
+                        } else {
+                            None
+                        },
+                    },
                 ),
                 id,
             )
@@ -3242,7 +3252,7 @@ impl Workspace {
         })
     }
 
-    fn terminal_menu(&self, selected: bool) -> Box<dyn Element> {
+    fn terminal_menu(&self, selected: bool, pane: u64) -> Box<dyn Element> {
         let ssh_workspace = self
             .workspace_id()
             .filter(|&workspace| matches!(self.panel.transport(workspace), Ok(Some(_))));
@@ -3273,11 +3283,12 @@ impl Workspace {
                 10,
                 "Download This File…",
                 None,
-                Action::TransferFile(
+                Action::TransferFile {
                     workspace,
-                    crate::sftp::Direction::Download,
-                    Some(file.clone()),
-                ),
+                    direction: crate::sftp::Direction::Download,
+                    preset: Some(file.clone()),
+                    upload_pane: None,
+                },
             ));
             col.add_child(self.option(
                 11,
@@ -3323,7 +3334,8 @@ impl Workspace {
         if let Some(workspace) = ssh_workspace {
             col.add_child(self.session_divider());
             let suggested_path = path.filter(|path| !path.confirmed_file);
-            for item in self.transfer_items(workspace, suggested_path) {
+            let upload_pane = self.tmux.is_some().then_some(pane);
+            for item in self.transfer_items(workspace, suggested_path, upload_pane) {
                 col.add_child(item);
             }
         }
@@ -3550,7 +3562,7 @@ impl Workspace {
                 self.item_menu(Target::End, Some((workspace, session))),
                 at(pos),
             ),
-            Menu::Terminal(pos, selected) => (self.terminal_menu(selected), at(pos)),
+            Menu::Terminal(pos, selected, pane) => (self.terminal_menu(selected, pane), at(pos)),
         };
         let popup = if modal {
             body

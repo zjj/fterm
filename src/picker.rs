@@ -55,6 +55,8 @@ enum State {
     Loading,
     Ready(Vec<(Entry, MouseStateHandle)>),
     Error(String),
+    ResolvingPaneDirectory(Sender<()>),
+    ChooseDestination(String),
     ResolvingDrop {
         local: PathBuf,
         cancel: Sender<()>,
@@ -114,7 +116,7 @@ struct Transfer {
     workspace: WorkspaceId,
     transport: ssh::Transport,
     direction: Direction,
-    destination_dir: String,
+    destination_dir: Result<String, String>,
     destination: Option<Destination>,
 }
 
@@ -335,8 +337,17 @@ impl Picker {
         filename.select_all();
         let transfer = self.transfer.as_mut().unwrap();
         transfer.destination = Some(Destination { source, filename });
-        let path = transfer.destination_dir.clone();
-        self.change_side(path, None);
+        match transfer.destination_dir.clone() {
+            Ok(path) => {
+                self.change_side(path, None);
+                self.state = State::Loading;
+            }
+            Err(error) => {
+                self.change_side(String::new(), None);
+                self.ancestors.clear();
+                self.state = State::ChooseDestination(error);
+            }
+        }
     }
 
     fn return_to_drop(&mut self, mut upload: DropUpload, select: bool) {
@@ -748,6 +759,7 @@ impl Workspace {
         workspace: WorkspaceId,
         direction: Direction,
         preset: Option<&RemotePath>,
+        upload_pane: Option<u64>,
         ctx: &mut ViewContext<Self>,
     ) {
         let transport = match self.panel.transport(workspace) {
@@ -804,9 +816,9 @@ impl Workspace {
         picker.selected = selected;
         picker.transfer = Some(Transfer {
             workspace,
-            transport,
+            transport: transport.clone(),
             direction,
-            destination_dir,
+            destination_dir: Ok(destination_dir),
             destination: None,
         });
         if direction == Direction::Download
@@ -814,8 +826,45 @@ impl Workspace {
         {
             picker.set_source(preset.path.clone(), name);
         }
-        self.panel.picker = Some(picker);
-        self.load_directory(ctx);
+        if let Some(pane) = upload_pane {
+            let id = picker.id;
+            let socket = workspace.socket();
+            let (cancel, cancellation) = async_channel::bounded(1);
+            picker.state = State::ResolvingPaneDirectory(cancel);
+            self.panel.picker = Some(picker);
+            ctx.spawn(
+                async move {
+                    cancellable(
+                        &cancellation,
+                        tmux::remote_pane_directory(&transport, &socket, pane),
+                    )
+                    .await
+                },
+                move |view, result, ctx| {
+                    let Some(transfer) = view
+                        .panel
+                        .picker
+                        .as_mut()
+                        .filter(|p| p.id == id)
+                        .and_then(|p| p.transfer.as_mut())
+                    else {
+                        return;
+                    };
+                    transfer.destination_dir = match result {
+                        Ok(Some(path)) => Ok(path),
+                        Ok(None) => return,
+                        Err(err) => Err(format!(
+                            "Cannot use the tmux pane directory: {err:#}\nChoose a remote folder to continue."
+                        )),
+                    };
+                    view.load_directory(ctx);
+                    ctx.notify();
+                },
+            );
+        } else {
+            self.panel.picker = Some(picker);
+            self.load_directory(ctx);
+        }
         ctx.notify();
     }
 
@@ -970,7 +1019,9 @@ impl Workspace {
                 } else if let Some(upload) = picker.drop_browser.take() {
                     picker.return_to_drop(upload, false);
                 } else {
-                    if let State::ResolvingDrop { cancel, .. } = &picker.state {
+                    if let State::ResolvingDrop { cancel, .. }
+                    | State::ResolvingPaneDirectory(cancel) = &picker.state
+                    {
                         cancel.close();
                     }
                     self.panel.picker = None;
@@ -1048,7 +1099,8 @@ impl Workspace {
             }
             _ if matches!(
                 picker.state,
-                State::ResolvingDrop { .. }
+                State::ResolvingPaneDirectory(_)
+                    | State::ResolvingDrop { .. }
                     | State::ConfirmDrop(_)
                     | State::Copying { .. }
                     | State::Complete { .. }
@@ -1122,7 +1174,7 @@ impl Workspace {
                 }
             }
             Action::Choose(_) | Action::OpenFile(_) => return,
-            Action::Retry => {
+            Action::Retry if matches!(picker.state, State::Error(_)) => {
                 if !picker.is_transfer() && picker.private.is_none() {
                     let transport = self
                         .panel
@@ -1133,6 +1185,7 @@ impl Workspace {
                 }
                 self.load_directory(ctx);
             }
+            Action::Retry => return,
             Action::Hidden => {
                 picker.hidden = !picker.hidden;
                 picker.scroll = Default::default();
@@ -1171,7 +1224,9 @@ impl Workspace {
                 return;
             };
             picker.set_source(picker.child_path(&name), &name);
-            self.load_directory(ctx);
+            if matches!(picker.state, State::Loading) {
+                self.load_directory(ctx);
+            }
         } else {
             self.copy_file(ctx);
         }
@@ -1474,7 +1529,7 @@ impl Workspace {
             .with_spacing(3.);
         let browsing = matches!(
             picker.state,
-            State::Ready(_) | State::Loading | State::Error(_)
+            State::Ready(_) | State::Loading | State::Error(_) | State::ChooseDestination(_)
         );
         let transfer = picker.transfer.as_ref();
         let title = if matches!(picker.state, State::Complete { .. }) {
@@ -1551,7 +1606,10 @@ impl Workspace {
                     .with_child(button(location, "Browse".into(), Action::Location))
                     .finish(),
             );
-        } else if matches!(picker.state, State::Ready(_) | State::Error(_)) {
+        } else if matches!(
+            picker.state,
+            State::Ready(_) | State::Error(_) | State::ChooseDestination(_)
+        ) {
             let mut row = Flex::row().with_spacing(6.).with_child(button(
                 home,
                 "Home".into(),
@@ -1615,6 +1673,14 @@ impl Workspace {
                 },
             )),
             State::Error(err) => list.add_child(message(err.clone())),
+            State::ResolvingPaneDirectory(_) => {
+                list.add_child(message("Checking the tmux pane directory…".into()));
+            }
+            State::ChooseDestination(err) => list.add_child(
+                SavePosition::new(message(err.clone()), "picker_destination_required")
+                    .for_single_frame()
+                    .finish(),
+            ),
             State::Ready(_) => {
                 for (entry, mouse) in picker.visible_entries() {
                     let name = entry.name();

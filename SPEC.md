@@ -122,6 +122,7 @@ Workspaces     +
 - 工作区和终端菜单提供 **Upload File…** / **Download File…**。终端中它们位于分屏操作之后。已确认的远端文件在分屏操作前额外提供 **Download This File…**（直达目标目录选择）和 **Copy Remote Path**（复制完整路径，不含 SSH 主机前缀）。未确认的路径不阻塞菜单，普通下载入口仍可在源页预选存在的文件。
 - 两步共用内置选择器：目录行有文件夹图标；用 ↑/↓ 选项、Return 打开或确认，双击源文件可继续。**Go to…**（macOS `⌘L`、Linux `Ctrl+L`）接受粘贴路径：源页可输文件或目录，目标页只接受目录。**Show hidden** 在页脚左侧，取消与主操作在右侧。
 - 目标页显示来源和实时 **Save as** 路径，用 Tab 在列表与文件名之间切换，可用 **Change Source…** 返回。确认后才传输；菜单路径仅传普通文件。
+- 从远端 tmux 窗格的终端菜单发起上传时，默认目标取发起窗格当时的工作目录；工作区菜单和普通 SSH 继续使用工作区启动目录（默认远端主目录）。无法读取窗格目录时说明原因，须手动选择目标目录或取消，不会自动换到其他目录。
 
 ### 拖放上传
 
@@ -237,7 +238,8 @@ Settings → Shell → **Session Persistence**（`session_persistence`）控制�
 | `FTERM_TEST_SSH_HOVER=1` | 首个可见行从存在的普通文件绝对路径开始，行尾留空。核对悬停确认、迅速移开不误显示和移开清除。 |
 | `FTERM_TEST_SSH_HOVER=checks` | 同上，第二、三行再分别放一个不存在的绝对路径和一个目录的绝对路径；额外验证未确认提示及普通下载入口。 |
 | `FTERM_TEST_SSH_TRANSFER_DIR` | 远端专用可写临时目录，验证改名上传、下载的二进制内容与完成态。测试会留下一个 `fterm-… [copy].bin`。 |
-| `FTERM_TEST_SSH_DROP_DIR` | 仅回环 SSH：设为本机可读的 `%0` 专用当前目录。核对拖入、Return 和选目录不上传，显式确认才写入；验证同名冲突和取消清理。测试会留下随机命名的文件及目录。 |
+| `FTERM_TEST_SSH_DROP_DIR` | 仅回环 SSH：设为本机可读的 `%0` 专用当前目录。核对窗格菜单上传的默认目录，以及拖入、Return 和选目录不提前上传；验证同名冲突和取消清理。测试会留下随机命名的文件及目录。 |
+| `FTERM_TEST_SSH_PANE_CWD_UNAVAILABLE=1` | 仅回环 SSH：同时设置本机可读的 `FTERM_TEST_SSH_TRANSFER_DIR`，让 `%0` 的 `pane_current_path` 查询报错而其余 tmux 操作正常。不设 `FTERM_TEST_SSH_DROP_DIR`；验证窗口指出失败且手动选择目录后才能上传。 |
 
 ## 源码边界
 

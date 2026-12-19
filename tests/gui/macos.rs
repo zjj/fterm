@@ -711,6 +711,9 @@ pub fn run() -> anyhow::Result<()> {
                     assert!(menu_y(ctx, "download_file") > split, "download should follow the pane actions");
                 };
                 let transfer_dir = std::env::var("FTERM_TEST_SSH_TRANSFER_DIR").ok();
+                let drop_dir = std::env::var("FTERM_TEST_SSH_DROP_DIR").ok();
+                let unavailable_pane_dir = std::env::var("FTERM_TEST_SSH_PANE_CWD_UNAVAILABLE")
+                    .is_ok_and(|value| value == "1");
                 let hover_fixture = std::env::var("FTERM_TEST_SSH_HOVER").ok();
                 if matches!(hover_fixture.as_deref(), Some("1" | "checks")) {
                     let hover = |ctx: &mut warpui::AppContext, over_path| {
@@ -859,15 +862,28 @@ pub fn run() -> anyhow::Result<()> {
                     let send_key = |ctx: &mut warpui::AppContext, stroke| {
                         assert!(ctx.simulate_window_event(key(stroke), deferred, ctx.presenter(deferred).unwrap()));
                     };
-                    for (item, file, target, save_as) in [
-                        ("upload_file", source.join("source.bin"), remote_dir.as_str(), name.as_str()),
-                        ("download_file", std::path::Path::new(&remote_dir).join(&name), destination.to_str().unwrap(), "received.bin"),
-                    ] {
+                    let pane_name = format!("pane-{name}");
+                    let mut cases = vec![
+                        ("upload_file", workspace, source.join("source.bin"), Some(remote_dir.as_str()), name.as_str()),
+                        ("download_file", "pane_0", std::path::Path::new(&remote_dir).join(&name), Some(destination.to_str().unwrap()), "received.bin"),
+                    ];
+                    if drop_dir.is_some() || unavailable_pane_dir {
+                        cases.push(("upload_file", "pane_0", source.join("source.bin"), None, pane_name.as_str()));
+                    }
+                    for (item, element, file, target, save_as) in cases {
                         let upload = item == "upload_file";
+                        let pane_upload = upload && element == "pane_0";
+                        let expected_pane_target = pane_upload.then(|| {
+                            let directory = if unavailable_pane_dir {
+                                remote_dir.as_str()
+                            } else {
+                                drop_dir.as_deref().unwrap()
+                            };
+                            std::path::Path::new(directory).canonicalize().unwrap().join(save_as)
+                        });
                         app.update(|ctx| {
-                            let element = if upload { workspace } else { "pane_0" };
                             let center = ctx.element_position_by_id_at_last_frame(deferred, element).unwrap().center();
-                            right(ctx, deferred, center.x(), center.y(), !upload);
+                            right(ctx, deferred, center.x(), center.y(), element == "pane_0");
                         });
                         wait_until(item, || app.update(|ctx| visible(ctx, item))).await;
                         app.update(|ctx| {
@@ -891,10 +907,23 @@ pub fn run() -> anyhow::Result<()> {
                                 click_with_count(ctx, deferred, pos.x(), pos.y(), 2);
                             });
                         }
-                        wait_until("destination browser", || app.update(|ctx| visible(ctx, "transfer_filename"))).await;
-                        app.update(|ctx| send_key(ctx, "cmd-l"));
-                        wait_until("destination location input", || app.update(|ctx| visible(ctx, "picker_location_input"))).await;
-                        app.update(|ctx| picker_type(ctx, deferred, target));
+                        let choose_pane_destination = pane_upload && unavailable_pane_dir;
+                        if choose_pane_destination {
+                            wait_until("the unavailable tmux directory warning", || {
+                                app.update(|ctx| visible(ctx, "picker_destination_required"))
+                            }).await;
+                            app.update(|ctx| {
+                                assert!(!visible(ctx, "picker_primary") && !visible(ctx, "transfer_filename"));
+                                send_key(ctx, "enter");
+                            });
+                        } else {
+                            wait_until("destination browser", || app.update(|ctx| visible(ctx, "transfer_filename"))).await;
+                        }
+                        if let Some(target) = target.or_else(|| choose_pane_destination.then_some(remote_dir.as_str())) {
+                            app.update(|ctx| send_key(ctx, "cmd-l"));
+                            wait_until("destination location input", || app.update(|ctx| visible(ctx, "picker_location_input"))).await;
+                            app.update(|ctx| picker_type(ctx, deferred, target));
+                        }
                         wait_until("destination filename", || app.update(|ctx| visible(ctx, "transfer_filename"))).await;
                         if !upload {
                             app.update(|ctx| {
@@ -939,13 +968,16 @@ pub fn run() -> anyhow::Result<()> {
                             });
                             assert!(!finished.join(save_as).exists(), "editing a conflicting name must not start a download");
                         }
+                        if let Some(target) = &expected_pane_target {
+                            assert!(!target.exists(), "selecting a tmux pane directory must not upload");
+                        }
                         app.update(|ctx| {
                             send_key(ctx, "enter");
-                            if upload {
+                            if element == workspace {
                                 ctx.windows().close_window(deferred, TerminationMode::Cancellable);
                             }
                         });
-                        if upload {
+                        if element == workspace {
                             wait_until("close confirmation", || app.update(|ctx| visible(ctx, "close_cancel"))).await;
                             app.update(|ctx| ctx.simulate_window_event(key("enter"), deferred, ctx.presenter(deferred).unwrap()));
                         }
@@ -966,6 +998,10 @@ pub fn run() -> anyhow::Result<()> {
                                 assert!(copied.ends_with(&format!("/{save_as}")));
                                 assert!(label.strip_suffix(&copied).is_some_and(|host| host.ends_with(':')));
                             }
+                            if let Some(target) = &expected_pane_target {
+                                assert_eq!(copied, target.to_str().unwrap());
+                                assert_eq!(std::fs::read(target).unwrap(), payload);
+                            }
                             if !upload {
                                 let saved = finished.canonicalize().unwrap().join(save_as);
                                 assert_eq!(copied, saved.to_str().unwrap());
@@ -978,7 +1014,7 @@ pub fn run() -> anyhow::Result<()> {
                     assert_eq!(std::fs::read(finished.join("received.bin")).unwrap(), payload);
                     println!("SSH file picker: keyboard navigation and renamed upload/download preserved the complete file");
                 }
-                if let Ok(remote_drop_dir) = std::env::var("FTERM_TEST_SSH_DROP_DIR") {
+                if let Some(remote_drop_dir) = drop_dir {
                     let remote_dir = std::path::Path::new(&remote_drop_dir);
                     let name = format!("drop-{} [copy]", uuid::Uuid::new_v4());
                     let folder = settings_dir
