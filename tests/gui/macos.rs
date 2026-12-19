@@ -69,6 +69,15 @@ fn picker_type(ctx: &mut warpui::AppContext, id: warpui::WindowId, text: &str) {
     }
 }
 
+fn drop_files(ctx: &mut warpui::AppContext, id: warpui::WindowId, pane: &str, paths: Vec<String>) {
+    let location = ctx.element_position_by_id_at_last_frame(id, pane).unwrap().center();
+    assert!(ctx.simulate_window_event(
+        Event::DragAndDropFiles { paths, location },
+        id,
+        ctx.presenter(id).unwrap(),
+    ));
+}
+
 fn right(ctx: &mut warpui::AppContext, id: warpui::WindowId, x: f32, y: f32, shift: bool) {
     assert!(ctx.simulate_window_event(
         Event::RightMouseDown {
@@ -129,7 +138,17 @@ pub fn run() -> anyhow::Result<()> {
         let settings_dir=tempfile::Builder::new().prefix("fterm-test-").tempdir().unwrap();
         let settings_path=settings_dir.path().join("settings.json");
         fterm::install_settings(ctx,settings_path.clone());
-        let shell=tty::Shell::new("/bin/sh".into(),vec!["-c".into(),"printf '\\033]2;Local shell\\007\\033[32m\\033]8;;https://example.org\\007Ready\\033]8;;\\007\\033[m\\r\\n'; read line; printf '\\033]2;%s\\007\\007' \"$line\"; read next".into()]);
+        let dropped_file = settings_dir.path().join("drop file.txt");
+        let dropped_folder = settings_dir.path().join("drop folder");
+        let drop_input = settings_dir.path().join("drop-input.txt");
+        std::fs::write(&dropped_file, b"").unwrap();
+        std::fs::create_dir(&dropped_folder).unwrap();
+        let shell=tty::Shell::new("/bin/sh".into(),vec![
+            "-c".into(),
+            "printf '\\033]2;Local shell\\007\\033[32m\\033]8;;https://example.org\\007Ready\\033]8;;\\007\\033[m\\r\\n'; IFS= read -r line; printf '%s' \"$line\" > \"$1\"; printf '\\033]2;Session A\\007\\007'; read next".into(),
+            "fterm-drop-test".into(),
+            drop_input.to_str().unwrap().into(),
+        ]);
         fterm::open(ctx,Some(shell),false);
         let id=ctx.window_ids().next().unwrap();
         let weak=ctx.weak_app();
@@ -163,11 +182,21 @@ pub fn run() -> anyhow::Result<()> {
                 assert!(ctx.element_position_by_id_at_last_frame(id,"terminal_link").is_some());
                 let tab=ctx.element_position_by_id_at_last_frame(id,"tab_1").expect("first Warp tab");
                 assert!(tab.width()>180. && tab.width()<=248. && tab.height()>30.,"{tab:?}");
-                for event in [Event::TypedCharacters{chars:"Session A".into()},key("enter"),key("cmd-t")] {
+                drop_files(ctx, id, "pane_1", vec![
+                    dropped_file.to_str().unwrap().into(),
+                    dropped_folder.to_str().unwrap().into(),
+                ]);
+            });
+            wait().await;
+            assert!(!drop_input.exists(), "a local drop must not submit the command line");
+            app.update(|ctx|{
+                for event in [key("enter"),key("cmd-t")] {
                     assert!(ctx.simulate_window_event(event,id,ctx.presenter(id).unwrap()));
                 }
             });
             wait().await;
+            assert_eq!(std::fs::read_to_string(&drop_input).unwrap(),
+                format!("'{}' '{}'", dropped_file.display(), dropped_folder.display()));
             app.update(|ctx|{
                 let tab=ctx.element_position_by_id_at_last_frame(id,"tab_2").expect("second Warp tab");
                 assert!(ctx.element_position_by_id_at_last_frame(id,"unread_0_Tab(1)").is_some());
@@ -791,6 +820,49 @@ pub fn run() -> anyhow::Result<()> {
                     }
                     assert_eq!(std::fs::read(finished.join("received.bin")).unwrap(), payload);
                     println!("SSH file picker: keyboard navigation and renamed upload/download preserved the complete file");
+                }
+                if let Ok(remote_drop_dir) = std::env::var("FTERM_TEST_SSH_DROP_DIR") {
+                    let remote_dir = std::path::Path::new(&remote_drop_dir);
+                    let name = format!("drop-{} [copy]", uuid::Uuid::new_v4());
+                    let folder = settings_dir.path().join(&name);
+                    let file = folder.with_extension("bin");
+                    let received_folder = remote_dir.join(&name);
+                    let received_file = received_folder.with_extension("bin");
+                    let payload: Vec<u8> = (0..130_000).map(|i| (i % 251) as u8).collect();
+                    std::fs::create_dir_all(folder.join("nested/empty")).unwrap();
+                    std::fs::write(folder.join("nested/data file.bin"), &payload).unwrap();
+                    std::fs::write(&file, &payload).unwrap();
+                    for path in [&file, &folder] {
+                        app.update(|ctx| drop_files(ctx, deferred, "pane_0", vec![path.to_str().unwrap().into()]));
+                        wait_until("dropped upload result", || app.update(|ctx| {
+                            visible(ctx, "picker_done") || visible(ctx, "error_ok")
+                        })).await;
+                        app.update(|ctx| choose(ctx, deferred, "picker_done"));
+                        wait_until("upload dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
+                    }
+                    assert_eq!(std::fs::read(&received_file).unwrap(), payload);
+                    assert_eq!(std::fs::read(received_folder.join("nested/data file.bin")).unwrap(), payload);
+                    assert!(received_folder.join("nested/empty").is_dir());
+                    std::fs::write(&file, b"replacement").unwrap();
+                    app.update(|ctx| drop_files(ctx, deferred, "pane_0", vec![file.to_str().unwrap().into()]));
+                    wait_until("upload conflict", || app.update(|ctx| visible(ctx, "error_ok"))).await;
+                    assert_eq!(std::fs::read(received_file).unwrap(), payload);
+                    app.update(|ctx| choose(ctx, deferred, "error_ok"));
+                    wait_until("upload conflict dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
+                    let cancel_name = format!("{name} cancelled");
+                    let cancelled = settings_dir.path().join(&cancel_name);
+                    let remote_cancelled = remote_dir.join(&cancel_name);
+                    std::fs::create_dir(&cancelled).unwrap();
+                    std::fs::File::create(cancelled.join("large.bin")).unwrap().set_len(128 * 1024 * 1024).unwrap();
+                    app.update(|ctx| drop_files(ctx, deferred, "pane_0", vec![cancelled.to_str().unwrap().into()]));
+                    wait_until("the in-progress folder upload", || {
+                        remote_cancelled.is_dir() && app.update(|ctx| visible(ctx, "picker_cancel"))
+                    }).await;
+                    app.update(|ctx| choose(ctx, deferred, "picker_cancel"));
+                    wait_until("upload cancellation and cleanup", || {
+                        !remote_cancelled.exists() && app.update(|ctx| !visible(ctx, "popup"))
+                    }).await;
+                    println!("SSH file drop: tmux uploads preserved contents, refused overwrite, and cleaned up cancellation");
                 }
             }
             app.update(|ctx| {

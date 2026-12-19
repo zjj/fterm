@@ -95,6 +95,7 @@ enum Action {
     WorkspaceType(bool),
     BrowseDirectory,
     DropDirectory(Vec<String>),
+    DropTerminalFiles(u64, Vec<String>),
     Picker(picker::Action),
     TransferFile(WorkspaceId, sftp::Direction, Option<links::RemotePath>),
     OpenInHome,
@@ -1204,6 +1205,42 @@ impl Workspace {
         self.tabs[index].focused = id;
         true
     }
+
+    fn drop_terminal_files(&mut self, id: u64, paths: &[String], ctx: &mut ViewContext<Self>) {
+        if self.panel.menu.is_some() {
+            return;
+        }
+        let Some(index) = self.index(self.active) else {
+            return;
+        };
+        let Some(pane) = self.tabs[index].panes.iter().find(|pane| pane.id == id) else {
+            return;
+        };
+        if pane.session.remote {
+            let Some(workspace) = self.workspace_id() else {
+                self.panel
+                    .report_error("An active SSH workspace is required to upload files.".into());
+                return;
+            };
+            self.begin_drop_upload(workspace, self.tmux.is_some().then_some(id), paths, ctx);
+            return;
+        }
+        let text = match terminal::dropped_paths_text(paths) {
+            Ok(text) => text,
+            Err(error) => {
+                self.panel.report_error(error.to_string());
+                return;
+            }
+        };
+        if self.tabs[index].focused != id && !self.focus_pane(index, id) {
+            return;
+        }
+        self.find = None;
+        self.marked.clear();
+        self.link = Default::default();
+        self.tabs[index].pane(id).session.paste(text);
+    }
+
     fn launch(&mut self, request: Launch, ctx: &mut ViewContext<Self>) {
         let Some(id) = self.workspace_id() else {
             return;
@@ -2179,6 +2216,7 @@ impl TypedActionView for Workspace {
                 Action::Text(_)
                 | Action::Marked(..)
                 | Action::InputPointer(..)
+                | Action::DropTerminalFiles(..)
                 | Action::Mouse(..)
                 | Action::ZoomPane(..) => {
                     return;
@@ -2252,6 +2290,7 @@ impl TypedActionView for Workspace {
                 self.marked.clear();
                 self.panel.drop_directory(paths);
             }
+            Action::DropTerminalFiles(id, ref paths) => self.drop_terminal_files(id, paths, ctx),
             Action::InputPointer(field, pointer) => {
                 if let Some(field) = field {
                     if !self.panel.naming() {

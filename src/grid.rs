@@ -631,6 +631,17 @@ fn dispatch_keyboard(
 impl Grid {
     fn dispatch_pointer(&mut self, event: &DispatchedEvent, ctx: &mut EventContext) -> bool {
         let action = match event.raw_event() {
+            Event::DragAndDropFiles { paths, location } => {
+                let Some(z) = self.z_index() else {
+                    return false;
+                };
+                if !self.bounds().is_some_and(|b| b.contains_point(*location))
+                    || ctx.is_covered(Point::from_vec2f(*location, z))
+                {
+                    return false;
+                }
+                Action::DropTerminalFiles(self.id, paths.clone())
+            }
             Event::ScrollWheel {
                 position,
                 modifiers,

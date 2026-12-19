@@ -147,6 +147,8 @@ Right-click a terminal or a connected SSH workspace to **Upload File…** or **D
 
 Use ↑/↓ and Return to browse, or double-click a source file to continue. **Go to…** (`⌘L` / `Ctrl+L` on Linux) accepts a pasted file or folder path on the source step and a folder path on the destination step. On the destination step, use Tab to switch between the list and the filename, review the full **Save as** path, or choose **Change Source…** to go back. Transfers reuse the SSH connection, show progress, support cancellation, and never overwrite an existing destination. This works in plain SSH terminals and remote tmux panes, not in manual or nested SSH sessions.
 
+Drop files or folders from the file manager onto a local terminal to insert shell-quoted absolute paths without pressing Return. On an fterm SSH terminal, dropping one file or folder starts an SFTP upload immediately. It goes to the target tmux pane's current directory, or the workspace's starting directory (remote home by default) for a plain SSH terminal. Folder uploads include empty subfolders and reject symbolic links and special files. Transfers show progress, can be cancelled, and don't merge with an existing folder.
+
 On both platforms, press `Ctrl+B` followed by an arrow key to switch tmux panes, or press `Ctrl+B` followed by `%` or `"` to split right or down, respectively.
 
 See **Settings → About**, or **fterm → About fterm** in the macOS menu bar, for the version, license, GitHub repository, and **Report an issue** link. For more details on behavior and implementation, see the [specification (in Chinese)](SPEC.md).

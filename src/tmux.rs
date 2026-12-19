@@ -13,7 +13,9 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
+    time::Duration,
 };
+use warpui::r#async::FutureExt;
 
 pub(super) const DEFAULT_SESSION: &str = "fterm";
 
@@ -149,6 +151,41 @@ pub(super) fn list_sessions(
     remote: Option<&Transport>,
 ) -> Result<Vec<(u64, String)>> {
     Ok(discover(socket, remote)?.entries)
+}
+
+pub(super) async fn remote_pane_directory(
+    transport: &Transport,
+    socket: &str,
+    pane: u64,
+) -> Result<String> {
+    let mut tmux = command("tmux", socket);
+    tmux.args([
+        "display-message",
+        "-p",
+        "-t",
+        &format!("%{pane}"),
+        "#{pane_current_path}",
+    ]);
+    let output = async_process::Command::from(transport.tmux(&tmux))
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .with_timeout(Duration::from_secs(8))
+        .await
+        .context("Reading the remote tmux pane directory timed out")??;
+    ensure!(
+        output.status.success(),
+        "Cannot read the directory of remote tmux pane %{pane}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let path = std::str::from_utf8(&output.stdout)?
+        .strip_suffix('\n')
+        .context("Missing remote tmux pane directory")?;
+    ensure!(
+        path.starts_with('/') && !path.chars().any(char::is_control),
+        "Invalid remote tmux pane directory"
+    );
+    Ok(path.to_owned())
 }
 
 pub(super) fn discover(socket: &str, remote: Option<&Transport>) -> Result<Sessions> {

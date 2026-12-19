@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::os::fd::{AsRawFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -12,11 +12,43 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::search::RegexSearch;
 use alacritty_terminal::{Term, tty, vte::ansi};
+use anyhow::{Result, ensure};
 use async_channel::Sender;
 use warpui::keymap::Keystroke;
 
 #[cfg(target_os = "macos")]
 use crate::proc;
+
+pub(super) fn dropped_paths_text(paths: &[String]) -> Result<String> {
+    ensure!(
+        !paths.is_empty(),
+        "Drop a file or folder to insert its path."
+    );
+    paths
+        .iter()
+        .map(|path| {
+            ensure!(
+                Path::new(path).is_absolute() && !path.chars().any(char::is_control),
+                "Dropped paths must be absolute and contain no control characters."
+            );
+            Ok(
+                if path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+                {
+                    path.clone()
+                } else {
+                    // Quoting literal backslashes outside the string works in fish as well.
+                    path.split('\\')
+                        .map(crate::ssh::quote)
+                        .collect::<Vec<_>>()
+                        .join("\\\\")
+                },
+            )
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(|paths| paths.join(" "))
+}
 
 fn known_shell(name: &[u8]) -> bool {
     matches!(
@@ -649,6 +681,23 @@ pub fn encode(key: &Keystroke, mode: TermMode, base: Option<&str>, text: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_paths_are_literal_shell_arguments_without_line_breaks() {
+        let paths = ["/tmp/plain".into(), "/tmp/a b' \\\\ $HOME; [*]".into()];
+        let arguments = dropped_paths_text(&paths).unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("printf '%s\\n' {arguments}"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{}\n", paths.join("\n"))
+        );
+        assert!(dropped_paths_text(&["/tmp/file\nother".into()]).is_err());
+    }
     fn wait_until(mut condition: impl FnMut() -> bool) {
         let start = std::time::Instant::now();
         while !condition() {

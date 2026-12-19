@@ -1,8 +1,12 @@
 use std::{
+    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    },
+    path::{Component, Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -25,6 +29,8 @@ const WRITE: u8 = 6;
 const LSTAT: u8 = 7;
 const FSTAT: u8 = 8;
 const REMOVE: u8 = 13;
+const MKDIR: u8 = 14;
+const RMDIR: u8 = 15;
 const STAT: u8 = 17;
 const RENAME: u8 = 18;
 const STATUS: u8 = 101;
@@ -68,6 +74,90 @@ impl Reporter<'_> {
             self.last = Instant::now();
         }
     }
+}
+
+#[derive(Debug)]
+enum TreeEntry {
+    Directory(PathBuf),
+    File(PathBuf, u64),
+}
+
+fn scan_tree(root: &Path, cancel: &Receiver<()>) -> Result<Option<(Vec<TreeEntry>, u64)>> {
+    let mut pending = vec![PathBuf::new()];
+    let mut entries = Vec::new();
+    let mut total = 0u64;
+    while let Some(directory) = pending.pop() {
+        if cancel.is_closed() {
+            return Ok(None);
+        }
+        let absolute = root.join(&directory);
+        for entry in fs::read_dir(&absolute)
+            .with_context(|| format!("Cannot list {}", absolute.display()))?
+        {
+            if cancel.is_closed() {
+                return Ok(None);
+            }
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str().context("Folder contains a non-UTF-8 name")?;
+            ensure!(
+                !name.chars().any(char::is_control),
+                "Folder contains a control character in an entry name"
+            );
+            let relative = directory.join(name);
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)
+                .with_context(|| format!("Cannot check {}", path.display()))?;
+            if metadata.is_dir() {
+                pending.push(relative.clone());
+                entries.push(TreeEntry::Directory(relative));
+            } else if metadata.is_file() {
+                total = total
+                    .checked_add(metadata.len())
+                    .context("Folder is too large to upload")?;
+                entries.push(TreeEntry::File(relative, metadata.len()));
+            } else {
+                bail!(
+                    "Cannot upload {}: symbolic links and special files are not followed",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(Some((entries, total)))
+}
+
+fn open_tree_file(root: &File, relative: &Path) -> Result<File> {
+    let mut parent = None;
+    let mut components = relative.components().peekable();
+    while let Some(Component::Normal(name)) = components.next() {
+        let parent_fd = parent.as_ref().unwrap_or(root).as_raw_fd();
+        let name = CString::new(name.as_bytes())?;
+        // Walk from the opened root without following a directory replaced by a symlink.
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        if components.peek().is_some() {
+            flags |= libc::O_DIRECTORY;
+        }
+        let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        if components.peek().is_none() {
+            return Ok(file);
+        }
+        parent = Some(file);
+    }
+    bail!("Invalid path inside the upload folder")
+}
+
+fn open_upload_file(path: &Path, no_follow: bool) -> Result<File> {
+    let flags = libc::O_NONBLOCK | if no_follow { libc::O_NOFOLLOW } else { 0 };
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .with_context(|| format!("Cannot open {}", path.display()))
 }
 
 impl Transport {
@@ -119,23 +209,58 @@ impl Transport {
             last: Instant::now(),
         };
         match direction {
-            Direction::Upload => self.upload(local, remote, cancel, &mut progress).await,
+            Direction::Upload => {
+                let file = open_upload_file(local, false)?;
+                self.upload_file(local, file, remote, cancel, &mut progress)
+                    .await
+            }
             Direction::Download => self.download(remote, local, cancel, &mut progress).await,
         }
     }
 
-    async fn upload(
+    pub async fn upload_drop(
         &self,
         local: &Path,
         remote: &str,
         cancel: &Receiver<()>,
+        events: &Sender<Progress>,
+    ) -> Result<Outcome> {
+        ensure!(
+            local.is_absolute() && Path::new(remote).is_absolute(),
+            "File transfer requires absolute paths"
+        );
+        if cancel.is_closed() {
+            return Ok(Outcome::Cancelled);
+        }
+        let metadata = fs::symlink_metadata(local)
+            .with_context(|| format!("Cannot check {}", local.display()))?;
+        let mut progress = Reporter {
+            events,
+            last: Instant::now(),
+        };
+        if metadata.is_file() {
+            let file = open_upload_file(local, true)?;
+            self.upload_file(local, file, remote, cancel, &mut progress)
+                .await
+        } else if metadata.is_dir() {
+            self.upload_folder(local, remote, cancel, &mut progress)
+                .await
+        } else {
+            bail!(
+                "Cannot upload {}: symbolic links and special files are not followed",
+                local.display()
+            )
+        }
+    }
+
+    async fn upload_file(
+        &self,
+        local: &Path,
+        mut file: File,
+        remote: &str,
+        cancel: &Receiver<()>,
         progress: &mut Reporter<'_>,
     ) -> Result<Outcome> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(local)
-            .with_context(|| format!("Cannot open {}", local.display()))?;
         let metadata = file.metadata()?;
         ensure!(
             metadata.is_file(),
@@ -165,8 +290,13 @@ impl Transport {
             .with_context(|| format!("Cannot create temporary file {temp}"))?;
 
         let result = async {
-            let Some(copied) =
-                cancellable(cancel, client.upload(&handle, &mut file, total, progress)).await?
+            let Some(copied) = cancellable(
+                cancel,
+                client.upload(&handle, &mut file, total, |copied| {
+                    progress.update(copied, total)
+                }),
+            )
+            .await?
             else {
                 return Ok(Outcome::Cancelled);
             };
@@ -185,28 +315,131 @@ impl Transport {
         .await;
         drop(client);
         drop(child);
+        self.finish_upload(result, temp, &[(REMOVE, temp.to_owned())])
+            .await
+    }
+
+    async fn upload_folder(
+        &self,
+        local: &Path,
+        remote: &str,
+        cancel: &Receiver<()>,
+        progress: &mut Reporter<'_>,
+    ) -> Result<Outcome> {
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(local)
+            .with_context(|| format!("Cannot open folder {}", local.display()))?;
+        let Some((entries, total)) = scan_tree(local, cancel)? else {
+            return Ok(Outcome::Cancelled);
+        };
+        let Some((child, mut client)) = cancellable(cancel, self.sftp()).await? else {
+            return Ok(Outcome::Cancelled);
+        };
+        ensure!(
+            client.stat(LSTAT, remote.as_bytes()).await?.is_none(),
+            "The destination already exists. Choose a different name."
+        );
+        if cancel.is_closed() {
+            return Ok(Outcome::Cancelled);
+        }
+        client
+            .mkdir(remote)
+            .await
+            .with_context(|| format!("Cannot create remote folder {remote}"))?;
+        let mut created = vec![(RMDIR, remote.to_owned())];
+        let result = async {
+            let mut copied = 0;
+            progress.update(0, total);
+            for entry in entries {
+                if cancel.is_closed() {
+                    return Ok(Outcome::Cancelled);
+                }
+                let relative = match &entry {
+                    TreeEntry::Directory(path) | TreeEntry::File(path, _) => path,
+                };
+                let target = Path::new(remote).join(relative);
+                let target = target.to_str().context("Invalid remote path")?;
+                match entry {
+                    TreeEntry::Directory(_) => {
+                        client
+                            .mkdir(target)
+                            .await
+                            .with_context(|| format!("Cannot create remote folder {target}"))?;
+                        created.push((RMDIR, target.to_owned()));
+                    }
+                    TreeEntry::File(relative, size) => {
+                        let source = local.join(&relative);
+                        let mut file = open_tree_file(&root, &relative)
+                            .with_context(|| format!("Cannot open {}", source.display()))?;
+                        let metadata = file.metadata()?;
+                        ensure!(
+                            metadata.is_file() && metadata.len() == size,
+                            "{} changed during the upload",
+                            source.display()
+                        );
+                        let handle = client
+                            .open(target, 0x2a, Some(0o600))
+                            .await
+                            .with_context(|| format!("Cannot create remote file {target}"))?;
+                        created.push((REMOVE, target.to_owned()));
+                        let Some(bytes) = cancellable(
+                            cancel,
+                            client.upload(&handle, &mut file, size, |bytes| {
+                                progress.update(copied + bytes, total)
+                            }),
+                        )
+                        .await
+                        .with_context(|| format!("Cannot upload {}", source.display()))?
+                        else {
+                            return Ok(Outcome::Cancelled);
+                        };
+                        client.status(CLOSE, &string(&handle)?).await?;
+                        copied += bytes;
+                    }
+                }
+            }
+            if cancel.is_closed() {
+                return Ok(Outcome::Cancelled);
+            }
+            Ok(Outcome::Saved(copied))
+        }
+        .await;
+        drop(client);
+        drop(child);
+        self.finish_upload(result, remote, &created).await
+    }
+
+    async fn finish_upload(
+        &self,
+        result: Result<Outcome>,
+        root: &str,
+        created: &[(u8, String)],
+    ) -> Result<Outcome> {
         if matches!(result, Ok(Outcome::Saved(_))) {
             return result;
         }
-
         // Cancellation can interrupt a packet. Use a fresh channel for cleanup.
         let cleanup = async {
             let (_child, mut client) = self.sftp().await?;
-            let reply = client.request(REMOVE, &string(temp.as_bytes())?).await?;
-            match reply.code()? {
-                OK | MISSING => Ok(()),
-                code => Err(status_error(code)),
+            for (op, path) in created.iter().rev() {
+                let reply = client.request(*op, &string(path.as_bytes())?).await?;
+                match reply.code()? {
+                    OK | MISSING => (),
+                    code => {
+                        return Err(status_error(code))
+                            .with_context(|| format!("Cannot remove {path}"));
+                    }
+                }
             }
+            Ok(())
         }
         .await;
         if let Err(cleanup) = cleanup {
             return match result {
-                Err(err) => Err(err.context(format!(
-                    "Could not remove temporary file {temp}: {cleanup:#}"
-                ))),
-                Ok(_) => bail!(
-                    "Transfer cancelled, but could not remove temporary file {temp}: {cleanup:#}"
-                ),
+                Err(err) => Err(err.context(format!("Could not clean up {root}: {cleanup:#}"))),
+                Ok(_) => bail!("Transfer cancelled, but could not clean up {root}: {cleanup:#}"),
             };
         }
         result
@@ -269,7 +502,7 @@ impl Transport {
     }
 }
 
-async fn cancellable<T>(
+pub(super) async fn cancellable<T>(
     cancel: &Receiver<()>,
     work: impl Future<Output = Result<T>>,
 ) -> Result<Option<T>> {
@@ -348,18 +581,25 @@ impl<I: AsyncWrite + Unpin, O: AsyncRead + Unpin> Client<I, O> {
         Ok(read_string(response.expect(HANDLE)?)?.to_vec())
     }
 
+    async fn mkdir(&mut self, path: &str) -> Result<()> {
+        let mut args = string(path.as_bytes())?;
+        args.extend(4u32.to_be_bytes());
+        args.extend(0o700u32.to_be_bytes());
+        self.status(MKDIR, &args).await
+    }
+
     async fn upload(
         &mut self,
         handle: &[u8],
         file: &mut File,
         total: u64,
-        progress: &mut Reporter<'_>,
+        mut progress: impl FnMut(u64),
     ) -> Result<u64> {
         let mut copied = 0;
         let mut buffer = vec![0; CHUNK];
         let mut data = string(handle)?;
         let prefix = data.len();
-        progress.update(copied, total);
+        progress(copied);
         loop {
             let count = file
                 .read(&mut buffer)
@@ -378,7 +618,7 @@ impl<I: AsyncWrite + Unpin, O: AsyncRead + Unpin> Client<I, O> {
                 .await
                 .context("Cannot write the remote file")?;
             copied += count as u64;
-            progress.update(copied, total);
+            progress(copied);
         }
         ensure!(copied == total, "The local file shrank during the transfer");
         Ok(copied)
@@ -578,6 +818,37 @@ mod tests {
             assert_eq!(request[13], STAT);
             assert_eq!(&request[22..], path.as_bytes());
         }
+    }
+
+    #[test]
+    fn upload_tree_includes_empty_folders_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("nested/empty")).unwrap();
+        fs::write(root.join("nested/a file.bin"), [0u8; 9]).unwrap();
+        let (_tx, cancel) = async_channel::bounded(1);
+        let (entries, size) = scan_tree(root, &cancel).unwrap().unwrap();
+        assert_eq!(size, 9);
+        assert!(entries.iter().any(|entry| matches!(entry,
+            TreeEntry::Directory(path) if path == Path::new("nested/empty")
+        )));
+        std::os::unix::fs::symlink("nested/a file.bin", root.join("alias")).unwrap();
+        assert!(
+            scan_tree(root, &cancel)
+                .unwrap_err()
+                .to_string()
+                .contains("symbolic links")
+        );
+    }
+
+    #[test]
+    fn upload_tree_will_not_open_a_file_through_a_replaced_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("file"), b"outside").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("subfolder")).unwrap();
+        let root = File::open(dir.path()).unwrap();
+        assert!(open_tree_file(&root, Path::new("subfolder/file")).is_err());
     }
 
     #[test]

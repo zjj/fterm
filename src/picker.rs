@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use async_channel::Sender;
+use async_channel::{Receiver, Sender};
 use async_process::Command;
 use futures_lite::io::AsyncWriteExt;
 use uuid::Uuid;
@@ -22,10 +22,10 @@ use crate::{
     Input, Workspace,
     input::{FormField, Pointer},
     links::RemotePath,
-    sftp::{Direction, Outcome, Progress},
+    sftp::{Direction, Outcome, Progress, cancellable},
     shortcuts::is_text_shortcut,
     sidebar::CopyableText,
-    ssh,
+    ssh, tmux,
     workspace::{self, WorkspaceId},
 };
 
@@ -51,6 +51,8 @@ enum State {
     Copying {
         cancel: Sender<()>,
         progress: Option<Progress>,
+        direction: Direction,
+        target: String,
     },
     Complete {
         target: String,
@@ -149,6 +151,7 @@ impl Picker {
 
     pub fn is_transfer(&self) -> bool {
         self.transfer.is_some()
+            || matches!(self.state, State::Copying { .. } | State::Complete { .. })
     }
 
     pub fn is_copying(&self) -> bool {
@@ -330,6 +333,12 @@ struct Listing {
     entries: Vec<Entry>,
 }
 
+enum RemoteMode {
+    Resolve,
+    Folders,
+    Files,
+}
+
 // Keep the command constant: the requested path is data on stdin, never shell source.
 const LIST: &str = r#"sh -c '
 IFS= read -r mode && IFS= read -r dir || exit 1
@@ -346,6 +355,7 @@ if [ "$mode" = files ] && [ -f "$dir" ]; then
     dir=${dir:-/}
 fi
 cd -P "$dir" || exit 1
+if [ "$mode" = resolve ]; then printf "\000%s\000\000" "$PWD"; exit 0; fi
 if ! [ -r . ]; then echo "Permission denied" >&2; exit 1; fi
 printf "\000%s\000%s\000" "$PWD" "$selected"
 for entry in ./* ./.[!.]* ./..?*; do
@@ -355,7 +365,16 @@ for entry in ./* ./.[!.]* ./..?*; do
 done
 '"#;
 
-async fn list_remote(mut command: Command, path: &str, files: bool) -> Result<Listing> {
+async fn ssh_listing(transport: &ssh::Transport, path: &str, mode: RemoteMode) -> Result<Listing> {
+    let mut command = Command::new("/usr/bin/ssh");
+    command.args(transport.args(false));
+    list_remote(command, path, mode)
+        .with_timeout(Duration::from_secs(8))
+        .await
+        .context("SSH folder request timed out")?
+}
+
+async fn list_remote(mut command: Command, path: &str, mode: RemoteMode) -> Result<Listing> {
     ensure!(!path.chars().any(char::is_control), "Invalid folder name.");
     let mut child = command
         .arg(LIST)
@@ -364,7 +383,12 @@ async fn list_remote(mut command: Command, path: &str, files: bool) -> Result<Li
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    let mode = if files { "files" } else { "folders" };
+    let files = matches!(mode, RemoteMode::Files);
+    let mode = match mode {
+        RemoteMode::Resolve => "resolve",
+        RemoteMode::Folders => "folders",
+        RemoteMode::Files => "files",
+    };
     let sent = child
         .stdin
         .take()
@@ -374,7 +398,7 @@ async fn list_remote(mut command: Command, path: &str, files: bool) -> Result<Li
     let out = child.output().await?;
     ensure!(
         out.status.success(),
-        "Cannot list {path}: {}",
+        "Cannot open {path}: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
     sent?;
@@ -464,6 +488,95 @@ fn list_local(path: &str, files: bool) -> Result<Listing> {
 }
 
 impl Workspace {
+    pub(super) fn begin_drop_upload(
+        &mut self,
+        workspace: WorkspaceId,
+        pane: Option<u64>,
+        paths: &[String],
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let request = (|| {
+            let [path] = paths else {
+                anyhow::bail!("Drop one file or folder at a time to upload.");
+            };
+            let path = PathBuf::from(path);
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| valid_name(name))
+                .context("The dropped item must have a valid file or folder name.")?
+                .to_owned();
+            ensure!(
+                path.is_absolute(),
+                "The dropped item must have an absolute path."
+            );
+            let transport = self
+                .panel
+                .transport(workspace)
+                .map_err(anyhow::Error::msg)?
+                .context("An active SSH connection is required to upload files.")?;
+            Ok::<_, anyhow::Error>((transport, path, name))
+        })();
+        let (transport, local, name) = match request {
+            Ok(request) => request,
+            Err(error) => {
+                self.panel.report_error(error.to_string());
+                ctx.notify();
+                return;
+            }
+        };
+        let socket = workspace.socket();
+        let directory = self
+            .panel
+            .config(workspace)
+            .working_directory
+            .clone()
+            .unwrap_or_else(|| "~".into());
+        let target = if let Some(pane) = pane {
+            format!("{} · pane %{pane} · {name}", transport.host())
+        } else {
+            format!(
+                "{}:{}",
+                transport.host(),
+                Path::new(&directory).join(&name).display()
+            )
+        };
+        self.panel.cancel();
+        self.find = None;
+        self.link = Default::default();
+        self.marked.clear();
+        self.panel.picker = Some(Picker::new(String::new(), None, None));
+        self.run_copy(
+            Direction::Upload,
+            target.clone(),
+            move |cancel, progress| async move {
+                let Some(directory) = cancellable(&cancel, async {
+                    if let Some(pane) = pane {
+                        tmux::remote_pane_directory(&transport, &socket, pane).await
+                    } else {
+                        Ok(ssh_listing(&transport, &directory, RemoteMode::Resolve)
+                            .await?
+                            .path)
+                    }
+                })
+                .await?
+                else {
+                    return Ok((Outcome::Cancelled, target));
+                };
+                let remote = Path::new(&directory).join(name);
+                let remote = remote.to_str().context("Invalid upload destination")?;
+                let display = format!("{}:{remote}", transport.host());
+                let result = transport
+                    .upload_drop(&local, remote, &cancel, &progress)
+                    .await
+                    .with_context(|| format!("Upload to {display} failed"))?;
+                Ok((result, display))
+            },
+            ctx,
+        );
+        ctx.notify();
+    }
+
     pub(super) fn begin_transfer(
         &mut self,
         workspace: WorkspaceId,
@@ -620,12 +733,8 @@ impl Workspace {
         ctx.spawn(
             async move {
                 if let Some(transport) = transport {
-                    let mut ssh = Command::new("/usr/bin/ssh");
-                    ssh.args(transport.args(false));
-                    list_remote(ssh, &path, files)
-                        .with_timeout(Duration::from_secs(8))
-                        .await
-                        .context("SSH folder listing timed out")?
+                    let mode = if files { RemoteMode::Files } else { RemoteMode::Folders };
+                    ssh_listing(&transport, &path, mode).await
                 } else {
                     list_local(&path, files)
                 }
@@ -841,14 +950,36 @@ impl Workspace {
             };
             Ok::<_, anyhow::Error>((transport, transfer.direction, local, remote, display))
         })();
-        let picker = self.panel.picker.as_mut().unwrap();
         let (transport, direction, local, remote, display) = match request {
             Ok(request) => request,
             Err(error) => {
-                picker.feedback = Some(error.to_string());
+                self.panel.picker.as_mut().unwrap().feedback = Some(error.to_string());
                 return;
             }
         };
+        self.run_copy(
+            direction,
+            display.clone(),
+            move |cancel, progress| async move {
+                let result = transport
+                    .transfer_file(direction, Path::new(&local), &remote, &cancel, &progress)
+                    .await?;
+                Ok((result, display))
+            },
+            ctx,
+        );
+    }
+
+    fn run_copy<F>(
+        &mut self,
+        direction: Direction,
+        target: String,
+        copy: impl FnOnce(Receiver<()>, Sender<Progress>) -> F,
+        ctx: &mut ViewContext<Self>,
+    ) where
+        F: Future<Output = Result<(Outcome, String)>> + Send + 'static,
+    {
+        let picker = self.panel.picker.as_mut().unwrap();
         let id = picker.id;
         let (cancel, cancellation) = async_channel::bounded(1);
         let (progress_tx, progress_rx) = async_channel::bounded(2);
@@ -856,6 +987,8 @@ impl Workspace {
         picker.state = State::Copying {
             cancel,
             progress: None,
+            direction,
+            target: target.clone(),
         };
         ctx.spawn_stream_local(
             progress_rx,
@@ -869,39 +1002,35 @@ impl Workspace {
             },
             |_, _| {},
         );
-        ctx.spawn(
-            async move {
-                transport
-                    .transfer_file(
-                        direction,
-                        Path::new(&local),
-                        &remote,
-                        &cancellation,
-                        &progress_tx,
-                    )
-                    .await
-            },
-            move |view, result, ctx| {
-                let Some(picker) = view.panel.picker.as_mut().filter(|p| p.id == id) else {
+        ctx.spawn(copy(cancellation, progress_tx), move |view, result, ctx| {
+            let Some(picker) = view.panel.picker.as_mut().filter(|p| p.id == id) else {
+                return;
+            };
+            let message = match result {
+                Ok((Outcome::Saved(bytes), target)) => {
+                    picker.state = State::Complete { target, bytes };
+                    ctx.notify();
                     return;
-                };
-                let message = match result {
-                    Ok(Outcome::Saved(bytes)) => {
-                        picker.state = State::Complete {
-                            target: display,
-                            bytes,
-                        };
-                        ctx.notify();
-                        return;
-                    }
-                    Ok(Outcome::Cancelled) => "Transfer cancelled.".into(),
-                    Err(err) => format!("Cannot save {display}: {err:#}"),
-                };
-                picker.feedback = Some(message);
-                view.load_directory(ctx);
-                ctx.notify();
-            },
-        );
+                }
+                Ok((Outcome::Cancelled, _)) if picker.transfer.is_none() => {
+                    view.panel.picker = None;
+                    ctx.notify();
+                    return;
+                }
+                Err(err) if picker.transfer.is_none() => {
+                    view.panel.picker = None;
+                    view.panel
+                        .report_error(format!("Cannot upload {target}: {err:#}"));
+                    ctx.notify();
+                    return;
+                }
+                Ok((Outcome::Cancelled, _)) => "Transfer cancelled.".into(),
+                Err(err) => format!("Cannot save {target}: {err:#}"),
+            };
+            picker.feedback = Some(message);
+            view.load_directory(ctx);
+            ctx.notify();
+        });
     }
 
     pub(crate) fn picker_key(&mut self, key: &Keystroke, ctx: &mut ViewContext<Self>) {
@@ -1028,6 +1157,8 @@ impl Workspace {
             Text::new_inline(
                 if let Some(transfer) = transfer {
                     format!("{} File — {}", transfer.verb(), transfer.transport.host())
+                } else if picker.is_transfer() {
+                    "Upload to SSH".into()
                 } else {
                     picker.config.as_ref().map_or_else(
                         || "Select Folder".into(),
@@ -1208,14 +1339,20 @@ impl Workspace {
                     Action::Hidden,
                 ));
             }
-            State::Copying { cancel, progress } => {
+            State::Copying {
+                cancel,
+                progress,
+                direction,
+                target,
+            } => {
                 list.add_child(message(if cancel.is_closed() {
                     "Cancelling transfer…".into()
-                } else if transfer.is_some_and(|t| t.direction == Direction::Upload) {
+                } else if *direction == Direction::Upload {
                     "Uploading…".into()
                 } else {
                     "Downloading…".into()
                 }));
+                list.add_child(message(target.clone()));
                 if let Some(progress) = progress {
                     list.add_child(message(format!(
                         "{} of {}",
@@ -1414,7 +1551,12 @@ mod tests {
         std::fs::write(folder.join("file"), "").unwrap();
         let mut command = shell();
         command.env("HOME", home);
-        let listing = block_on(list_remote(command, &format!("~/{name}"), false)).unwrap();
+        let listing = block_on(list_remote(
+            command,
+            &format!("~/{name}"),
+            RemoteMode::Folders,
+        ))
+        .unwrap();
         assert_eq!(Path::new(&listing.path), folder);
         assert_eq!(listing.selected, None);
         assert_eq!(
@@ -1429,7 +1571,7 @@ mod tests {
             block_on(list_remote(
                 shell(),
                 folder.join("file").to_str().unwrap(),
-                false
+                RemoteMode::Folders
             ))
             .is_err()
         );
@@ -1446,12 +1588,30 @@ mod tests {
         let expected = [Entry::Folder("folder".into()), Entry::File(name.into())];
         assert_eq!(list_local(folder, true).unwrap().entries, expected);
         assert_eq!(
-            block_on(list_remote(shell(), folder, true))
+            block_on(list_remote(shell(), folder, RemoteMode::Files))
                 .unwrap()
                 .entries,
             expected
         );
         drop(special);
+    }
+
+    #[test]
+    fn remote_upload_resolves_home_relative_directory_without_listing() {
+        let home = tempfile::tempdir().unwrap();
+        let name = "drop '(work)' $HOME";
+        let target = home.path().canonicalize().unwrap().join(name);
+        fs::create_dir_all(target.join("child")).unwrap();
+        let mut command = shell();
+        command.env("HOME", home.path());
+        let resolved = block_on(list_remote(
+            command,
+            &format!("~/{name}"),
+            RemoteMode::Resolve,
+        ))
+        .unwrap();
+        assert_eq!(Path::new(&resolved.path), target);
+        assert!(resolved.entries.is_empty());
     }
 
     #[test]
@@ -1470,7 +1630,12 @@ mod tests {
         };
         assert_eq!(list_local(path.to_str().unwrap(), true).unwrap(), expected);
         assert_eq!(
-            block_on(list_remote(command, &format!("~/{name}"), true)).unwrap(),
+            block_on(list_remote(
+                command,
+                &format!("~/{name}"),
+                RemoteMode::Files
+            ))
+            .unwrap(),
             expected
         );
         assert!(list_local(path.to_str().unwrap(), false).is_err());
