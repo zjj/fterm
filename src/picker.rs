@@ -26,7 +26,10 @@ use crate::{
     settings::Colors,
     sftp::{DestinationExists, Direction, Outcome, Progress, cancellable},
     shortcuts::is_text_shortcut,
-    sidebar::{CopyableText, dialog_caption, dialog_title, icon_button, input_frame, tinted_icon},
+    sidebar::{
+        ButtonStyle, CopyableText, action_button, dialog_caption, dialog_title, icon_button,
+        input_frame, tinted_icon, validation_message,
+    },
     ssh, tmux,
     workspace::{self, WorkspaceId},
 };
@@ -1422,21 +1425,18 @@ impl Workspace {
                        action: Action,
                        selected: bool,
                        entry: Option<&Entry>| {
-            let primary = matches!(action, Action::Go);
             let folder = matches!(entry, Some(Entry::Folder(_)));
             let entry = entry.is_some();
             Hoverable::new(mouse.clone(), move |state| {
                 let hovered = state.is_hovered();
-                let (background, ink) = if primary {
-                    crate::settings::primary_colors(colors.accent, hovered)
-                } else if selected {
-                    (colors.active_surface(), colors.fg)
+                let background = if selected {
+                    colors.active_surface()
                 } else {
-                    (colors.overlay(if hovered { 26 } else { 12 }), colors.fg)
+                    colors.overlay(if hovered { 26 } else { 12 })
                 };
                 let text = Text::new_inline(label, ui, 13.)
                     .with_clip(ClipConfig::ellipsis())
-                    .with_color(ink)
+                    .with_color(colors.fg)
                     .copyable();
                 let content = if entry {
                     let leading = if folder {
@@ -1473,6 +1473,16 @@ impl Workspace {
         };
         let button = |mouse: &MouseStateHandle, label: String, action: Action| {
             control(mouse, label, action, false, None).finish()
+        };
+        let dialog_button = |mouse: &MouseStateHandle, label: String, action, style| {
+            action_button(
+                colors,
+                ui,
+                mouse,
+                label,
+                crate::Action::Picker(action),
+                style,
+            )
         };
         let message = |value: String| {
             Text::new(value, ui, 13.)
@@ -1580,7 +1590,12 @@ impl Workspace {
                         )
                         .with_child(
                             SavePosition::new(
-                                button(back, "Change Source…".into(), Action::Back),
+                                dialog_button(
+                                    back,
+                                    "Change Source…".into(),
+                                    Action::Back,
+                                    ButtonStyle::Secondary,
+                                ),
                                 "picker_change_source",
                             )
                             .for_single_frame()
@@ -1602,8 +1617,18 @@ impl Workspace {
                     .with_child(
                         Expanded::new(1., input(path, true, "picker_location_input")).finish(),
                     )
-                    .with_child(button(go, "Go".into(), Action::Go))
-                    .with_child(button(location, "Browse".into(), Action::Location))
+                    .with_child(dialog_button(
+                        go,
+                        "Go".into(),
+                        Action::Go,
+                        ButtonStyle::Primary,
+                    ))
+                    .with_child(dialog_button(
+                        location,
+                        "Browse".into(),
+                        Action::Location,
+                        ButtonStyle::Secondary,
+                    ))
                     .finish(),
             );
         } else if matches!(
@@ -1672,7 +1697,7 @@ impl Workspace {
                     format!("Loading {}…", picker.path)
                 },
             )),
-            State::Error(err) => list.add_child(message(err.clone())),
+            State::Error(err) => list.add_child(validation_message(colors, ui, err)),
             State::ResolvingPaneDirectory(_) => {
                 list.add_child(message("Checking the tmux pane directory…".into()));
             }
@@ -1776,9 +1801,7 @@ impl Workspace {
                     if let Some(error) = &picker.feedback {
                         destination.add_child(
                             SavePosition::new(
-                                Text::new(error.clone(), ui, 13.)
-                                    .with_color(warpui::color::ColorU::from_u32(colors.ansi[0][1]))
-                                    .copyable(),
+                                validation_message(colors, ui, error),
                                 "drop_upload_error",
                             )
                             .for_single_frame()
@@ -1848,13 +1871,18 @@ impl Workspace {
                     target.host.as_deref(),
                 )));
                 if let Some(error) = &picker.feedback {
-                    list.add_child(message(error.clone()));
+                    list.add_child(validation_message(colors, ui, error));
                 }
                 #[cfg(target_os = "macos")]
                 if target.host.is_none() {
                     actions.add_child(
                         SavePosition::new(
-                            button(_reveal, "Show in Finder".into(), Action::RevealTarget),
+                            dialog_button(
+                                _reveal,
+                                "Show in Finder".into(),
+                                Action::RevealTarget,
+                                ButtonStyle::Secondary,
+                            ),
                             "picker_show_in_finder",
                         )
                         .for_single_frame()
@@ -1863,7 +1891,7 @@ impl Workspace {
                 }
                 actions.add_child(
                     SavePosition::new(
-                        button(
+                        dialog_button(
                             copy,
                             if target.host.is_some() {
                                 "Copy Remote Path"
@@ -1872,6 +1900,7 @@ impl Workspace {
                             }
                             .into(),
                             Action::CopyTarget,
+                            ButtonStyle::Secondary,
                         ),
                         "picker_copy_path",
                     )
@@ -1930,7 +1959,7 @@ impl Workspace {
             }
             if let Some(err) = &picker.feedback {
                 body.add_child(
-                    SavePosition::new(message(err.clone()), "picker_feedback")
+                    SavePosition::new(validation_message(colors, ui, err), "picker_feedback")
                         .for_single_frame()
                         .finish(),
                 );
@@ -1940,17 +1969,18 @@ impl Workspace {
         }
         if !cancelling {
             let complete = matches!(picker.state, State::Complete { .. });
-            let action = crate::sidebar::action_button(
-                colors,
-                ui,
-                cancel,
-                if complete { "Done" } else { "Cancel" },
-                crate::Action::Picker(Action::Cancel),
-                complete.then_some(colors.accent),
-            );
             actions.add_child(
                 SavePosition::new(
-                    action,
+                    dialog_button(
+                        cancel,
+                        if complete { "Done" } else { "Cancel" }.into(),
+                        Action::Cancel,
+                        if complete {
+                            ButtonStyle::Primary
+                        } else {
+                            ButtonStyle::Secondary
+                        },
+                    ),
                     if complete {
                         "picker_done"
                     } else {
@@ -1978,14 +2008,7 @@ impl Workspace {
             _ => None,
         };
         if let Some((label, action)) = confirmation {
-            let action = crate::sidebar::action_button(
-                colors,
-                ui,
-                primary,
-                label,
-                crate::Action::Picker(action),
-                Some(colors.accent),
-            );
+            let action = dialog_button(primary, label, action, ButtonStyle::Primary);
             actions.add_child(
                 SavePosition::new(action, "picker_primary")
                     .for_single_frame()
@@ -2002,7 +2025,7 @@ impl Workspace {
                     .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
                     .with_child(
                         SavePosition::new(
-                            button(
+                            dialog_button(
                                 hidden,
                                 if picker.hidden {
                                     "✓ Show hidden"
@@ -2011,6 +2034,11 @@ impl Workspace {
                                 }
                                 .into(),
                                 Action::Hidden,
+                                if picker.hidden {
+                                    ButtonStyle::Selected
+                                } else {
+                                    ButtonStyle::Secondary
+                                },
                             ),
                             "picker_hidden",
                         )

@@ -777,12 +777,18 @@ pub(super) fn input_frame(
         .with_vertical_padding(7.)
         .with_background_color(colors.bg)
         .with_border(Border::all(1.).with_border_fill(Fill::Solid(if active {
-            colors.accent
+            colors.focus_ring
         } else {
             colors.overlay(40)
         })))
         .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
         .finish()
+}
+
+pub(super) fn validation_message(colors: Colors, ui: FamilyId, message: &str) -> Box<dyn Element> {
+    Text::new(message.to_owned(), ui, 13.)
+        .with_color(colors.error_text)
+        .copyable()
 }
 
 pub(super) fn tooltip(colors: Colors, ui: FamilyId, label: impl Into<String>) -> Box<dyn Element> {
@@ -811,28 +817,115 @@ pub(super) fn icon_button(
     position: ButtonTooltipPosition,
     action: Action,
 ) -> Box<dyn Element> {
-    let style = UiComponentStyles::default()
-        .set_width(32.)
-        .set_height(32.)
-        .set_padding(Coords::uniform(7.))
-        .set_background(Fill::Solid(colors.overlay(12)))
-        .set_border_width(1.)
-        .set_border_color(Fill::Solid(colors.overlay(34)))
-        .set_border_radius(CornerRadius::with_all(Radius::Pixels(6.)));
     let hint = hint.into();
-    Button::new(mouse.clone(), style, None, None, None)
-        .with_icon_label(Icon::new(image, colors.fg))
-        .with_hovered_styles(
-            UiComponentStyles::default()
-                .set_background(Fill::Solid(colors.overlay(28)))
-                .set_border_color(Fill::Solid(colors.overlay(52))),
-        )
-        .with_tooltip(move || tooltip(colors, ui, hint))
-        .with_tooltip_position(position)
-        .build()
-        .with_hover_in_delay(std::time::Duration::from_millis(350))
-        .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
-        .finish()
+    styled_button(
+        colors,
+        mouse,
+        ButtonStyle::Secondary,
+        UiComponentStyles::default()
+            .set_width(32.)
+            .set_height(32.)
+            .set_padding(Coords::uniform(7.))
+            .set_border_radius(CornerRadius::with_all(Radius::Pixels(6.))),
+    )
+    .with_icon_label(Icon::new(image, colors.fg))
+    .with_tooltip(move || tooltip(colors, ui, hint))
+    .with_tooltip_position(position)
+    .build()
+    .with_hover_in_delay(std::time::Duration::from_millis(350))
+    .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
+    .finish()
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ButtonStyle {
+    Primary,
+    Secondary,
+    Destructive,
+    Selected,
+    Quiet,
+}
+
+impl ButtonStyle {
+    fn accent(self, colors: Colors) -> Option<ColorU> {
+        match self {
+            Self::Primary => Some(colors.accent),
+            Self::Destructive => Some(colors.destructive()),
+            _ => None,
+        }
+    }
+}
+
+fn styled_button(
+    colors: Colors,
+    mouse: &MouseStateHandle,
+    style: ButtonStyle,
+    geometry: UiComponentStyles,
+) -> Button {
+    let chrome = |fill, border| {
+        UiComponentStyles::default()
+            .set_background(Fill::Solid(fill))
+            .set_border_color(Fill::Solid(border))
+    };
+    let neutral = |fill, border| chrome(colors.overlay(fill), colors.overlay(border));
+    let tinted = |accent| {
+        let style = |emphasis| {
+            let (fill, _) = crate::settings::primary_colors(accent, emphasis);
+            chrome(fill, fill)
+        };
+        (style(0), style(12), style(24))
+    };
+    let (rest, hover, pressed) = match style {
+        ButtonStyle::Primary => tinted(colors.accent),
+        ButtonStyle::Destructive => tinted(colors.destructive()),
+        ButtonStyle::Selected => {
+            let selected = |emphasis| chrome(colors.selected_surface(emphasis), colors.focus_ring);
+            (selected(0), selected(5), selected(10))
+        }
+        ButtonStyle::Quiet => (neutral(0, 0), neutral(18, 0), neutral(30, 0)),
+        ButtonStyle::Secondary => (neutral(12, 34), neutral(28, 52), neutral(40, 64)),
+    };
+    Button::new(
+        mouse.clone(),
+        geometry.set_border_width(1.).merge(rest),
+        None,
+        None,
+        None,
+    )
+    .with_hovered_styles(hover)
+    .with_clicked_styles(pressed)
+    .with_disabled_styles(neutral(5, 16))
+}
+
+pub(super) fn control_button(
+    colors: Colors,
+    mouse: &MouseStateHandle,
+    child: Box<dyn Element>,
+    action: Option<Action>,
+    style: ButtonStyle,
+    horizontal_padding: f32,
+) -> Box<dyn Element> {
+    let button = styled_button(
+        colors,
+        mouse,
+        style,
+        UiComponentStyles::default()
+            .set_padding(
+                Coords::uniform(8.)
+                    .left(horizontal_padding)
+                    .right(horizontal_padding),
+            )
+            .set_border_radius(CornerRadius::with_all(Radius::Pixels(8.))),
+    )
+    .with_custom_label(child);
+    if let Some(action) = action {
+        button
+            .build()
+            .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
+            .finish()
+    } else {
+        button.disabled().build().finish()
+    }
 }
 
 pub(super) fn action_button(
@@ -841,32 +934,21 @@ pub(super) fn action_button(
     mouse: &MouseStateHandle,
     label: impl Into<String>,
     action: Action,
-    accent: Option<ColorU>,
+    style: ButtonStyle,
 ) -> Box<dyn Element> {
-    let label = label.into();
-    Hoverable::new(mouse.clone(), move |state| {
-        let hovered = state.is_hovered();
-        let (fill, ink, border) = if let Some(accent) = accent {
-            let (fill, ink) = crate::settings::primary_colors(accent, hovered);
-            (fill, ink, fill)
-        } else {
-            (
-                colors.overlay(if hovered { 28 } else { 12 }),
-                colors.fg,
-                colors.overlay(if hovered { 52 } else { 34 }),
-            )
-        };
-        Container::new(Text::new_inline(label, ui, 13.).with_color(ink).copyable())
-            .with_horizontal_padding(14.)
-            .with_vertical_padding(8.)
-            .with_background_color(fill)
-            .with_border(Border::all(1.).with_border_fill(Fill::Solid(border)))
-            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(8.)))
-            .finish()
-    })
-    .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
-    .with_cursor(warpui::platform::Cursor::PointingHand)
-    .finish()
+    let ink = style.accent(colors).map_or(colors.fg, |accent| {
+        crate::settings::primary_colors(accent, 0).1
+    });
+    control_button(
+        colors,
+        mouse,
+        Text::new_inline(label.into(), ui, 13.)
+            .with_color(ink)
+            .copyable(),
+        Some(action),
+        style,
+        14.,
+    )
 }
 
 fn chevron(collapsed: bool) -> &'static str {
@@ -1527,7 +1609,7 @@ impl Workspace {
                 col.add_child(self.dialog_actions(
                     ("Cancel", "directory_cancel", Action::Dismiss),
                     ("Open in Home", "directory_home", Action::OpenInHome),
-                    self.colors.accent,
+                    ButtonStyle::Primary,
                 ));
             } else {
                 col.add_child(dialog_title(
@@ -1566,34 +1648,23 @@ impl Workspace {
                 for (i, title) in ["Local", "Remote (SSH)"].into_iter().enumerate() {
                     let remote = i == 1;
                     let active = self.panel.remote == remote;
-                    let choice = Hoverable::new(mouse[2 + i].clone(), move |state| {
-                        Container::new(
-                            Align::new(
-                                Text::new_inline(title, ui, 13.)
-                                    .with_color(if active { colors.fg } else { colors.muted })
-                                    .copyable(),
-                            )
-                            .finish(),
+                    let choice = control_button(
+                        colors,
+                        &mouse[2 + i],
+                        Align::new(
+                            Text::new_inline(title, ui, 13.)
+                                .with_color(colors.fg)
+                                .copyable(),
                         )
-                        .with_vertical_padding(7.)
-                        .with_background_color(if active {
-                            colors.active_surface()
+                        .finish(),
+                        Some(Action::WorkspaceType(remote)),
+                        if active {
+                            ButtonStyle::Selected
                         } else {
-                            colors.overlay(if state.is_hovered() { 19 } else { 0 })
-                        })
-                        .with_border(Border::all(1.).with_border_fill(Fill::Solid(if active {
-                            colors.accent
-                        } else {
-                            colors.overlay(32)
-                        })))
-                        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(7.)))
-                        .finish()
-                    })
-                    .on_click(move |ctx, _, _| {
-                        ctx.dispatch_typed_action(Action::WorkspaceType(remote))
-                    })
-                    .with_cursor(warpui::platform::Cursor::PointingHand)
-                    .finish();
+                            ButtonStyle::Secondary
+                        },
+                        10.,
+                    );
                     types.add_child(
                         Expanded::new(
                             1.,
@@ -1674,11 +1745,7 @@ impl Workspace {
                 );
             }
             if let Some(error) = &self.panel.session_error {
-                col.add_child(
-                    Text::new(error.clone(), self.ui, 12.)
-                        .with_color(ColorU::from_u32(self.colors.ansi[0][1]))
-                        .copyable(),
-                );
+                col.add_child(validation_message(self.colors, self.ui, error));
             }
             let submit = if editing {
                 "workspace_edit_submit"
@@ -1699,7 +1766,7 @@ impl Workspace {
                     submit,
                     Action::SubmitName,
                 ),
-                self.colors.accent,
+                ButtonStyle::Primary,
             );
             col.add_child(Container::new(actions).with_padding_top(8.).finish());
             return self.dialog_frame(col.finish());
@@ -1930,7 +1997,7 @@ impl Workspace {
                             &self.panel.empty_action,
                             label,
                             action,
-                            Some(colors.accent),
+                            ButtonStyle::Primary,
                         ),
                         "empty_workspace_action",
                     )
@@ -2997,7 +3064,7 @@ impl Workspace {
         let actions = self.dialog_actions(
             ("Cancel", "close_cancel", Action::Dismiss),
             ("Close Anyway", "close_anyway", Action::ConfirmClose),
-            ColorU::from_u32(colors.ansi[0][1]),
+            ButtonStyle::Destructive,
         );
         let mut body = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
@@ -3056,16 +3123,20 @@ impl Workspace {
                         ("Open Plain Terminal", "open_plain", plain.clone())
                     }),
                 ("Retry", "retry_terminal", retry.clone()),
-                colors.accent,
+                ButtonStyle::Primary,
             );
             Flex::row()
                 .with_spacing(8.)
                 .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_child(self.dialog_action(2, copy, None))
+                .with_child(self.dialog_action(2, copy, ButtonStyle::Secondary))
                 .with_child(Expanded::new(1., right).finish())
                 .finish()
         } else {
-            self.dialog_actions(copy, ("OK", "error_ok", Action::Dismiss), colors.accent)
+            self.dialog_actions(
+                copy,
+                ("OK", "error_ok", Action::Dismiss),
+                ButtonStyle::Primary,
+            )
         };
         let body = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
@@ -3087,7 +3158,7 @@ impl Workspace {
         &self,
         index: usize,
         (label, key, action): (&str, &str, Action),
-        accent: Option<ColorU>,
+        style: ButtonStyle,
     ) -> Box<dyn Element> {
         let item = action_button(
             self.colors,
@@ -3095,7 +3166,7 @@ impl Workspace {
             &self.panel.menu_items[index],
             label,
             action,
-            accent,
+            style,
         );
         SavePosition::new(item, key).for_single_frame().finish()
     }
@@ -3104,14 +3175,14 @@ impl Workspace {
         &self,
         secondary: (&'static str, &str, Action),
         primary: (&'static str, &str, Action),
-        accent: ColorU,
+        style: ButtonStyle,
     ) -> Box<dyn Element> {
         Flex::row()
             .with_main_axis_size(MainAxisSize::Max)
             .with_main_axis_alignment(MainAxisAlignment::End)
             .with_spacing(8.)
-            .with_child(self.dialog_action(0, secondary, None))
-            .with_child(self.dialog_action(1, primary, Some(accent)))
+            .with_child(self.dialog_action(0, secondary, ButtonStyle::Secondary))
+            .with_child(self.dialog_action(1, primary, style))
             .finish()
     }
 

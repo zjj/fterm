@@ -345,6 +345,16 @@ pub fn run() -> anyhow::Result<()> {
             });
             app.update(|ctx| choose(ctx, id, "nav_font"));
             wait().await;
+            let mut saved = std::fs::read(&settings_path).unwrap();
+            saved.extend_from_slice(b"\n\n");
+            std::fs::write(&settings_path, &saved).unwrap();
+            app.update(|ctx| choose(ctx, id, "character_spacing_narrower"));
+            wait().await;
+            assert_eq!(
+                std::fs::read(&settings_path).unwrap(),
+                saved,
+                "the disabled decrement rewrote settings at zero character spacing",
+            );
             app.update(|ctx|choose(ctx,id,"font_picker"));
             wait().await;
             app.update(|ctx|choose(ctx,id,"nav_theme"));
@@ -1739,7 +1749,7 @@ pub fn run() -> anyhow::Result<()> {
             app.update(|ctx|choose(ctx,size_window,"window_size"));
             wait().await;
             app.update(|ctx|{
-                for event in [Event::TypedCharacters{chars:"960x600".into()},key("enter")] {
+                for event in [Event::TypedCharacters{chars:"640x400".into()},key("enter")] {
                     ctx.simulate_window_event(event,size_window,ctx.presenter(size_window).unwrap());
                 }
             });
@@ -1753,7 +1763,7 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             let (tx,rx)=async_channel::bounded(2);
             app.update(|ctx|{
-                for (window,expected) in [(size_window,(1040,660)),(resized,(960,600))] {
+                for (window,expected) in [(size_window,(1040,660)),(resized,(640,400))] {
                     let tx=tx.clone();
                     ctx.windows().platform_window(window).unwrap().as_ctx().request_frame_capture(Box::new(move|frame|{
                         tx.try_send((expected,frame.width,frame.height)).unwrap();
@@ -1766,6 +1776,62 @@ pub fn run() -> anyhow::Result<()> {
                 let ((w,h),width,height)=rx.try_recv().unwrap();
                 assert_eq!((width as f32,height as f32),(w as f32*scale,h as f32*scale));
             }
+            app.update(|ctx| {
+                assert!(ctx.simulate_window_event(
+                    key("cmd-,"),
+                    resized,
+                    ctx.presenter(resized).unwrap(),
+                ));
+            });
+            wait().await;
+            for theme in ["fterm", "Warp Light"] {
+                app.update(|ctx| choose(ctx, resized, "nav_theme"));
+                wait().await;
+                app.update(|ctx| choose(ctx, resized, theme));
+                wait().await;
+                app.update(|ctx| choose(ctx, resized, "nav_window"));
+                wait().await;
+                app.update(|ctx| choose(ctx, resized, "window_size"));
+                wait().await;
+                let saved = std::fs::read(&settings_path).unwrap();
+                app.update(|ctx| {
+                    for e in [Event::TypedCharacters { chars: "639x399".into() }, key("enter")] {
+                        assert!(ctx.simulate_window_event(
+                            e, resized, ctx.presenter(resized).unwrap(),
+                        ));
+                    }
+                });
+                wait().await;
+                assert_eq!(std::fs::read(&settings_path).unwrap(), saved);
+                app.update(|ctx| {
+                    let bounds = |name| {
+                        ctx.element_position_by_id_at_last_frame(resized, name).unwrap()
+                    };
+                    let input = bounds("settings_input");
+                    let error = bounds("settings_validation");
+                    let done = bounds("settings_done");
+                    let reset = bounds("restore_page_defaults");
+                    assert!(input.max_y() <= error.origin_y() && error.origin_y() - input.max_y() < 8.);
+                    assert!(error.max_y() < done.origin_y(), "{theme}: error overlaps footer");
+                    assert!(reset.max_x() < done.origin_x());
+                    assert!(done.max_x() <= 640. && done.max_y() <= 400.);
+                    assert!(ctx.simulate_window_event(
+                        key("escape"),
+                        resized,
+                        ctx.presenter(resized).unwrap(),
+                    ));
+                });
+                wait().await;
+                app.update(|ctx| {
+                    assert!(ctx.element_position_by_id_at_last_frame(resized, "settings_validation").is_none());
+                });
+            }
+            app.update(|ctx| choose(ctx, resized, "nav_theme"));
+            wait().await;
+            app.update(|ctx| choose(ctx, resized, "fterm"));
+            wait().await;
+            app.update(|ctx| choose(ctx, resized, "settings_done"));
+            wait().await;
             app.update(|ctx|choose(ctx,size_window,"restore_page_defaults"));
             wait().await;
             let defaults: serde_json::Value=serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();

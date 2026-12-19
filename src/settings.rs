@@ -3,7 +3,10 @@ mod ansi;
 
 use crate::{
     Action, Workspace, shortcuts,
-    sidebar::{CopyableText, Menu},
+    sidebar::{
+        ButtonStyle, CopyableText, Menu, action_button, control_button, input_frame,
+        validation_message,
+    },
 };
 use alacritty_terminal::tty;
 use anyhow::{Context, Result, ensure};
@@ -66,6 +69,8 @@ pub struct Colors {
     pub fg: ColorU,
     pub muted: ColorU,
     pub accent: ColorU,
+    pub(super) focus_ring: ColorU,
+    pub(super) error_text: ColorU,
     pub selection: ColorU,
     pub ansi: &'static [[u32; 8]; 2],
 }
@@ -102,9 +107,9 @@ fn contrasting_ink(background: ColorU) -> ColorU {
     }
 }
 
-pub(super) fn primary_colors(accent: ColorU, hovered: bool) -> (ColorU, ColorU) {
+pub(super) fn primary_colors(accent: ColorU, emphasis: u16) -> (ColorU, ColorU) {
     let ink = contrasting_ink(accent);
-    let fill = mix(accent, contrasting_ink(ink), if hovered { 12 } else { 0 });
+    let fill = mix(accent, contrasting_ink(ink), emphasis);
     (fill, ink)
 }
 
@@ -174,15 +179,27 @@ impl Theme {
             accent,
             ansi,
             muted: mix(bg, fg, 72),
+            focus_ring: accent,
+            error_text: ColorU::from_u32(ansi[0][1]),
             selection: mix(bg, accent, 36),
         };
-        let surfaces = [bg, colors.surface(), colors.active_surface()];
+        let surfaces = [
+            bg,
+            colors.surface(),
+            colors.active_surface(),
+            colors.selected_surface(10),
+        ];
         let ink = contrasting_ink(colors.surface());
-        colors.muted = (0..100)
-            .step_by(5)
-            .map(|amount| mix(colors.muted, ink, amount))
-            .find(|color| surfaces.iter().all(|bg| contrast(*color, *bg) >= 4.5))
-            .unwrap_or(ink);
+        let readable = |color, minimum| {
+            (0..100)
+                .step_by(5)
+                .map(|amount| mix(color, ink, amount))
+                .find(|color| surfaces.iter().all(|bg| contrast(*color, *bg) >= minimum))
+                .unwrap_or(ink)
+        };
+        colors.muted = readable(colors.muted, 4.5);
+        colors.focus_ring = readable(colors.focus_ring, 3.);
+        colors.error_text = readable(colors.error_text, 4.5);
         colors
     }
 }
@@ -198,7 +215,13 @@ impl Colors {
         mix(self.bg, self.fg, 6)
     }
     pub(super) fn active_surface(self) -> ColorU {
-        mix(self.surface(), self.accent, 16)
+        self.selected_surface(0)
+    }
+    pub(super) fn selected_surface(self, emphasis: u16) -> ColorU {
+        mix(self.surface(), self.accent, 16 + emphasis)
+    }
+    pub(super) fn destructive(self) -> ColorU {
+        ColorU::from_u32(self.ansi[0][1])
     }
 }
 
@@ -843,7 +866,6 @@ impl Workspace {
         let c = self.colors;
         let prefs = &self.prefs;
         let radius = |size| CornerRadius::with_all(Radius::Pixels(size));
-        let (_, accent_ink) = primary_colors(c.accent, false);
         let text = |label: &str, size, color| {
             Text::new_inline(label.to_owned(), self.ui, size)
                 .with_clip(ClipConfig::ellipsis())
@@ -855,40 +877,14 @@ impl Workspace {
                     selected: bool,
                     child: Box<dyn Element>,
                     action: Action| {
-            let navigation = matches!(action, Action::SettingsPage(_));
-            let primary = matches!(action, Action::Dismiss);
-            let row = Hoverable::new(mouse.clone(), move |state| {
-                let hovered = state.is_hovered();
-                let (background, border) = if primary {
-                    (primary_colors(c.accent, hovered).0, c.accent)
-                } else if selected {
-                    (
-                        if hovered {
-                            mix(c.surface(), c.accent, 21)
-                        } else {
-                            c.active_surface()
-                        },
-                        c.accent,
-                    )
-                } else if navigation {
-                    (c.overlay(if hovered { 18 } else { 0 }), c.overlay(0))
-                } else {
-                    (
-                        c.overlay(if hovered { 24 } else { 9 }),
-                        c.overlay(if hovered { 58 } else { 30 }),
-                    )
-                };
-                Container::new(child)
-                    .with_horizontal_padding(if primary { 18. } else { 10. })
-                    .with_vertical_padding(8.)
-                    .with_corner_radius(radius(8.))
-                    .with_border(Border::all(1.).with_border_fill(Fill::Solid(border)))
-                    .with_background_color(background)
-                    .finish()
-            })
-            .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
-            .with_cursor(warpui::platform::Cursor::PointingHand)
-            .finish();
+            let style = if selected {
+                ButtonStyle::Selected
+            } else if matches!(action, Action::SettingsPage(_)) {
+                ButtonStyle::Quiet
+            } else {
+                ButtonStyle::Secondary
+            };
+            let row = control_button(c, mouse, child, Some(action), style, 10.);
             SavePosition::new(row, id).for_single_frame().finish()
         };
         let mut panel = Flex::column()
@@ -925,15 +921,28 @@ impl Workspace {
                 .with_background_color(c.bg)
                 .finish(),
         );
+        let validation = || {
+            self.settings.error.as_deref().map(|error| {
+                SavePosition::new(validation_message(c, self.ui, error), "settings_validation")
+                    .for_single_frame()
+                    .finish()
+            })
+        };
         let input_field = |input: &crate::input::Input, font| {
-            let field = Container::new(input.view(font, 14., c, &self.marked, None, true))
-                .with_horizontal_padding(12.)
-                .with_vertical_padding(10.)
-                .with_background_color(c.bg)
-                .with_border(Border::all(1.).with_border_fill(Fill::Solid(c.accent)))
-                .with_corner_radius(radius(8.))
+            let field = input_frame(c, input.view(font, 13., c, &self.marked, None, true), true);
+            let field = SavePosition::new(input.with_text_cursor(field), "settings_input")
+                .for_single_frame()
                 .finish();
-            input.with_text_cursor(field)
+            if let Some(error) = validation() {
+                Flex::column()
+                    .with_spacing(4.)
+                    .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+                    .with_child(field)
+                    .with_child(error)
+                    .finish()
+            } else {
+                field
+            }
         };
         let mut col = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
@@ -1005,6 +1014,9 @@ impl Workspace {
                         "Use a letter with Ctrl+Shift or Ctrl+Alt. Esc cancels."
                     };
                     hints.add_child(text(help, 13., c.muted));
+                    if let Some(error) = validation() {
+                        hints.add_child(error);
+                    }
                 }
                 col.add_child(hints.finish());
                 for &(name, rows) in shortcuts::GROUPS {
@@ -1012,6 +1024,18 @@ impl Workspace {
                 }
             }
             Page::Font => {
+                let step = |mouse: &MouseStateHandle, id: &str, label: &str, next: Preferences| {
+                    let enabled = &next != prefs;
+                    let button = control_button(
+                        c,
+                        mouse,
+                        text(label, 13., if enabled { c.fg } else { c.muted }),
+                        enabled.then_some(Action::Apply(next)),
+                        ButtonStyle::Secondary,
+                        10.,
+                    );
+                    SavePosition::new(button, id).for_single_frame().finish()
+                };
                 let mut fonts = Flex::row()
                     .with_spacing(6.)
                     .with_cross_axis_alignment(CrossAxisAlignment::Center);
@@ -1038,26 +1062,24 @@ impl Workspace {
                     .finish(),
                 );
                 if !self.settings.choosing_font {
-                    fonts.add_child(item(
+                    fonts.add_child(step(
                         &self.settings.smaller,
                         "font_smaller",
-                        false,
-                        text("−", 13., c.fg),
-                        Action::Apply(Preferences {
+                        "−",
+                        Preferences {
                             font_size: (prefs.font_size - 1).max(9),
                             ..prefs.clone()
-                        }),
+                        },
                     ));
                     fonts.add_child(text(&format!("{} pt", prefs.font_size), 12., c.fg));
-                    fonts.add_child(item(
+                    fonts.add_child(step(
                         &self.settings.larger,
                         "font_larger",
-                        false,
-                        text("+", 13., c.fg),
-                        Action::Apply(Preferences {
+                        "+",
+                        Preferences {
                             font_size: (prefs.font_size + 1).min(32),
                             ..prefs.clone()
-                        }),
+                        },
                     ));
                 }
                 col.add_child(fonts.finish());
@@ -1080,26 +1102,24 @@ impl Workspace {
                             .with_spacing(6.)
                             .with_cross_axis_alignment(CrossAxisAlignment::Center)
                             .with_child(Expanded::new(1., text("Line spacing", 14., c.fg)).finish())
-                            .with_child(item(
+                            .with_child(step(
                                 &self.settings.tighter,
                                 "line_spacing_tighter",
-                                false,
-                                text("−", 13., c.fg),
-                                Action::Apply(Preferences {
+                                "−",
+                                Preferences {
                                     line_spacing: prefs.line_spacing.step(-1),
                                     ..prefs.clone()
-                                }),
+                                },
                             ))
                             .with_child(text(&prefs.line_spacing.label(), 12., c.fg))
-                            .with_child(item(
+                            .with_child(step(
                                 &self.settings.looser,
                                 "line_spacing_looser",
-                                false,
-                                text("+", 13., c.fg),
-                                Action::Apply(Preferences {
+                                "+",
+                                Preferences {
                                     line_spacing: prefs.line_spacing.step(1),
                                     ..prefs.clone()
-                                }),
+                                },
                             ))
                             .with_child(item(
                                 &self.settings.auto_spacing,
@@ -1125,31 +1145,29 @@ impl Workspace {
                             .with_child(
                                 Expanded::new(1., text("Character spacing", 14., c.fg)).finish(),
                             )
-                            .with_child(item(
+                            .with_child(step(
                                 &self.settings.narrower,
                                 "character_spacing_narrower",
-                                false,
-                                text("−", 13., c.fg),
-                                Action::Apply(Preferences {
+                                "−",
+                                Preferences {
                                     character_spacing: prefs.character_spacing.saturating_sub(1),
                                     ..prefs.clone()
-                                }),
+                                },
                             ))
                             .with_child(text(
                                 &format!("+{} pt", prefs.character_spacing),
                                 12.,
                                 c.fg,
                             ))
-                            .with_child(item(
+                            .with_child(step(
                                 &self.settings.wider,
                                 "character_spacing_wider",
-                                false,
-                                text("+", 13., c.fg),
-                                Action::Apply(Preferences {
+                                "+",
+                                Preferences {
                                     character_spacing: (prefs.character_spacing + 1)
                                         .min(MAX_CHARACTER_SPACING),
                                     ..prefs.clone()
-                                }),
+                                },
                             ))
                             .finish(),
                     );
@@ -1503,9 +1521,6 @@ impl Workspace {
         .with_overlayed_scrollbar()
         .finish();
         panel.add_child(Expanded::new(1., body).finish());
-        if let Some(error) = &self.settings.error {
-            panel.add_child(text(error, 12., c.fg));
-        }
         let page = self.settings.page;
         let restore_label = match page {
             Page::Theme => Some("Restore Default Theme"),
@@ -1524,21 +1539,37 @@ impl Workspace {
             })
             .with_cross_axis_alignment(CrossAxisAlignment::Center);
         if let Some(label) = restore_label {
-            footer.add_child(item(
-                &self.settings.reset,
-                "restore_page_defaults",
-                false,
-                text(label, 13., c.fg),
-                Action::RestorePageDefaults(page),
-            ));
+            footer.add_child(
+                SavePosition::new(
+                    action_button(
+                        c,
+                        self.ui,
+                        &self.settings.reset,
+                        label,
+                        Action::RestorePageDefaults(page),
+                        ButtonStyle::Secondary,
+                    ),
+                    "restore_page_defaults",
+                )
+                .for_single_frame()
+                .finish(),
+            );
         }
-        footer.add_child(item(
-            &self.settings.done,
-            "settings_done",
-            false,
-            text("Done", 13., accent_ink),
-            Action::Dismiss,
-        ));
+        footer.add_child(
+            SavePosition::new(
+                action_button(
+                    c,
+                    self.ui,
+                    &self.settings.done,
+                    "Done",
+                    Action::Dismiss,
+                    ButtonStyle::Primary,
+                ),
+                "settings_done",
+            )
+            .for_single_frame()
+            .finish(),
+        );
         panel.add_child(
             Flex::column()
                 .with_spacing(8.)
@@ -1569,16 +1600,36 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn sidebar_metadata_and_primary_actions_are_readable_in_every_theme() {
-        for theme in super::THEMES {
+    fn panel_feedback_and_actions_are_readable_in_every_theme() {
+        for theme in THEMES {
             let colors = theme.colors();
-            for surface in [colors.bg, colors.surface(), colors.active_surface()] {
-                assert!(super::contrast(colors.muted, surface) >= 4.5, "{theme:?}");
+            for surface in [
+                colors.bg,
+                colors.surface(),
+                colors.active_surface(),
+                colors.selected_surface(5),
+                colors.selected_surface(10),
+            ] {
+                assert!(
+                    contrast(colors.muted, surface) >= 4.5,
+                    "{theme:?}: muted text"
+                );
+                assert!(
+                    contrast(colors.error_text, surface) >= 4.5,
+                    "{theme:?}: error text"
+                );
+                assert!(
+                    contrast(colors.focus_ring, surface) >= 3.,
+                    "{theme:?}: focus ring"
+                );
             }
-            for accent in [colors.accent, super::ColorU::from_u32(colors.ansi[0][1])] {
-                for hovered in [false, true] {
-                    let (fill, ink) = super::primary_colors(accent, hovered);
-                    assert!(super::contrast(fill, ink) >= 4.5, "{theme:?}");
+            for accent in [colors.accent, colors.destructive()] {
+                for emphasis in [0, 12, 24] {
+                    let (fill, ink) = primary_colors(accent, emphasis);
+                    assert!(
+                        contrast(fill, ink) >= 4.5,
+                        "{theme:?}: button at {emphasis}"
+                    );
                 }
             }
         }
