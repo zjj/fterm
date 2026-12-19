@@ -61,6 +61,12 @@ impl AssetProvider for Assets {
         if path == "terminal.svg" {
             return Ok(Cow::Borrowed(include_bytes!("../assets/terminal.svg")));
         }
+        if path == "chevron-up.svg" {
+            return Ok(Cow::Borrowed(include_bytes!("../assets/chevron-up.svg")));
+        }
+        if path == "close.svg" {
+            return Ok(Cow::Borrowed(include_bytes!("../assets/close.svg")));
+        }
         macro_rules! icons {
             ($($name:literal),*)=>{match path {
                 $($name=>include_bytes!(concat!("../vendor/warp/app/assets/bundled/svg/",$name)) as &[u8],)*
@@ -92,6 +98,8 @@ enum Target {
 enum Action {
     CopyText(String),
     SelectErrorText(Option<String>),
+    FindMatch { forward: bool },
+    CloseFind,
     WorkspaceType(bool),
     BrowseDirectory,
     DropDirectory(Vec<String>),
@@ -1727,6 +1735,12 @@ impl Workspace {
             find.search(&session, advance, forward);
         }
     }
+
+    fn close_find(&mut self) {
+        self.find = None;
+        self.marked.clear();
+    }
+
     fn can_hint(&self) -> bool {
         self.panel.menu.is_none()
             && self.panel.picker.is_none()
@@ -1939,8 +1953,7 @@ impl Workspace {
         if self.find.is_some() {
             match key.as_str() {
                 "escape" => {
-                    self.find = None;
-                    self.marked.clear();
+                    self.close_find();
                     return;
                 }
                 "enter" | "numpadenter" => {
@@ -2265,6 +2278,8 @@ impl TypedActionView for Workspace {
         }
         match *action {
             Action::CopyText(ref text) => copy_text(ctx, text),
+            Action::FindMatch { forward } => self.search_output(true, forward),
+            Action::CloseFind => self.close_find(),
             Action::SelectErrorText(ref selection) => {
                 self.panel.selected_error_text = selection.clone().filter(|s| !s.is_empty());
             }

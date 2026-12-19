@@ -66,9 +66,9 @@ use Binding::{App, Label, Platform};
 
 pub(super) type Rows = &'static [(&'static str, &'static [Binding])];
 
-const ESC: Binding = Label("Esc");
-const ENTER: Binding = Platform("Return", "Enter");
-const SHIFT_ENTER: Binding = Platform("⇧Return", "Shift + Enter");
+pub(super) const ESC: Binding = Label("Esc");
+pub(super) const ENTER: Binding = Platform("Return", "Enter");
+pub(super) const SHIFT_ENTER: Binding = Platform("⇧Return", "Shift + Enter");
 
 pub(super) const GROUPS: &[(&str, Rows)] = &[
     (

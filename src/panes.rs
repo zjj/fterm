@@ -176,14 +176,8 @@ impl PaneNode {
                 .with_propagate_drag()
                 .finish();
                 let grid = if let Some(hit) = hit.filter(|h| h.valid) {
-                    let tooltip = Container::new(
-                        Text::new(hit.label.clone(), workspace.ui, 12.)
-                            .with_color(workspace.colors.bg)
-                            .finish(),
-                    )
-                    .with_uniform_padding(5.)
-                    .with_background_color(workspace.colors.fg)
-                    .finish();
+                    let tooltip =
+                        crate::sidebar::tooltip(workspace.colors, workspace.ui, hit.label.clone());
                     Stack::new()
                         .with_child(grid)
                         .with_positioned_overlay_child(

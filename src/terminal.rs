@@ -6,7 +6,7 @@ use std::sync::Arc;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Boundary, Direction, Point, Side};
+use alacritty_terminal::index::{Boundary, Column, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::TermMode;
@@ -14,7 +14,7 @@ use alacritty_terminal::term::search::RegexSearch;
 use alacritty_terminal::{Term, tty, vte::ansi};
 use anyhow::{Result, ensure};
 use async_channel::Sender;
-use warpui::keymap::Keystroke;
+use warpui::{elements::MouseStateHandle, keymap::Keystroke};
 
 #[cfg(target_os = "macos")]
 use crate::proc;
@@ -299,6 +299,7 @@ impl Session {
 pub(super) struct Find {
     pub query: crate::input::Input,
     pub status: String,
+    pub buttons: [MouseStateHandle; 3],
 }
 
 impl Find {
@@ -313,23 +314,40 @@ impl Find {
             self.status = "Search too complex".into();
             return;
         };
+        let last = last.filter(|_| advance);
+        let top = Point::new(term.topmost_line(), Column(0));
         let mut origin = Point::new(term.bottommost_line(), term.last_column());
-        if advance && let Some(last) = last {
-            origin = if forward {
-                last.end.add(&*term, Boundary::None, 1)
-            } else {
-                last.start.sub(&*term, Boundary::None, 1)
-            };
+        let (mut newest, mut oldest, mut next) = (None, None, None);
+        let mut total = 0;
+        // Count and navigate the same non-overlapping matches, newest first.
+        while let Some(found) = term.regex_search_left(&mut regex, origin, top) {
+            total += 1;
+            let (start, end) = found.into_inner();
+            let hit = (start, end, total);
+            newest.get_or_insert(hit);
+            oldest = Some(hit);
+            if let Some(last) = &last {
+                if forward && start > last.end {
+                    next = Some(hit);
+                } else if !forward && end < last.start {
+                    next.get_or_insert(hit);
+                }
+            }
+            if start == top {
+                break;
+            }
+            origin = start.sub(&*term, Boundary::None, 1);
         }
-        let (direction, side) = if forward {
-            (Direction::Right, Side::Left)
+        let wrapped = if last.is_none() || !forward {
+            newest
         } else {
-            (Direction::Left, Side::Right)
+            oldest
         };
-        if let Some(found) = term.search_next(&mut regex, origin, direction, side, None) {
-            term.scroll_to_point(*found.start());
-            let mut selection = Selection::new(SelectionType::Simple, *found.start(), Side::Left);
-            selection.update(*found.end(), Side::Right);
+        if let Some((start, end, reverse_index)) = next.or(wrapped) {
+            self.status = format!("{}/{total}", total - reverse_index + 1);
+            term.scroll_to_point(start);
+            let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+            selection.update(end, Side::Right);
             term.selection = Some(selection);
         } else {
             self.status = "No matches".into();
@@ -747,16 +765,47 @@ mod tests {
         };
         find.search(&session, false, false);
         let latest = position();
+        assert_eq!(find.status, "2/2");
         find.search(&session, true, false);
         assert!(position() < latest);
-        find.search(&session, true, true);
+        assert_eq!(find.status, "1/2");
+        find.search(&session, true, false);
         assert_eq!(position(), latest);
+        assert_eq!(find.status, "2/2");
         find.search(&session, true, true);
         assert!(position() < latest);
+        assert_eq!(find.status, "1/2");
+        find.search(&session, true, true);
+        assert_eq!(position(), latest);
+        assert_eq!(find.status, "2/2");
         find.query = "not found".into();
         find.search(&session, false, false);
         assert_eq!(find.status, "No matches");
         assert!(session.grid.lock().selection.is_none());
+    }
+
+    #[test]
+    fn history_search_counts_overlapping_wide_matches_consistently() {
+        let (session, rx) = command("printf '文文文\\033[10;79H文\\033]2;ready\\007'; read x");
+        wait_until(|| matches!(rx.try_recv(),Ok((_,Event::Title(s))) if s=="ready"));
+        let mut find = Find {
+            query: "文".into(),
+            ..Default::default()
+        };
+        find.search(&session, false, false);
+        assert_eq!(find.status, "4/4");
+        find.search(&session, true, true);
+        assert_eq!(find.status, "1/4");
+
+        find.query = "文文".into();
+        find.search(&session, false, false);
+        assert_eq!(find.status, "1/1");
+        find.search(&session, true, true);
+        assert_eq!(find.status, "1/1");
+        assert_eq!(
+            session.grid.lock().selection_to_string().as_deref(),
+            Some("文文")
+        );
     }
 
     #[test]

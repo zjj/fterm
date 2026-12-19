@@ -894,7 +894,7 @@ impl Workspace {
         let mut panel = Flex::column()
             .with_spacing(14.)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
-        panel.add_child(text("Settings", 26., c.fg));
+        panel.add_child(text("Settings", 22., c.fg));
         let mut navigation = Flex::row().with_spacing(4.);
         for (mouse, (page, label, id)) in self.settings.navigation.iter().zip([
             (Page::Theme, "Theme", "nav_theme"),

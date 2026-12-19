@@ -16,19 +16,17 @@ use warpui::{
     elements::*,
     keymap::Keystroke,
     text_layout::{ClipConfig, ClipDirection},
-    ui_components::{
-        button::{Button, ButtonTooltipPosition},
-        components::{Coords, UiComponent, UiComponentStyles},
-    },
+    ui_components::button::ButtonTooltipPosition,
 };
 
 use crate::{
     Input, Workspace,
     input::{FormField, Pointer},
     links::RemotePath,
+    settings::Colors,
     sftp::{Direction, Outcome, Progress, cancellable},
     shortcuts::is_text_shortcut,
-    sidebar::CopyableText,
+    sidebar::{CopyableText, dialog_caption, dialog_title, icon_button, input_frame, tinted_icon},
     ssh, tmux,
     workspace::{self, WorkspaceId},
 };
@@ -1278,8 +1276,14 @@ impl Workspace {
         let picker = self.panel.picker.as_ref().unwrap();
         let colors = self.colors;
         let ui = self.ui;
-        let control = |mouse: &MouseStateHandle, label: String, action: Action, selected: bool| {
+        let control = |mouse: &MouseStateHandle,
+                       label: String,
+                       action: Action,
+                       selected: bool,
+                       entry: Option<&Entry>| {
             let primary = matches!(action, Action::Go);
+            let folder = matches!(entry, Some(Entry::Folder(_)));
+            let entry = entry.is_some();
             Hoverable::new(mouse.clone(), move |state| {
                 let hovered = state.is_hovered();
                 let (background, ink) = if primary {
@@ -1289,17 +1293,37 @@ impl Workspace {
                 } else {
                     (colors.overlay(if hovered { 26 } else { 12 }), colors.fg)
                 };
-                Container::new(
-                    Text::new_inline(label, ui, 13.)
-                        .with_clip(ClipConfig::ellipsis())
-                        .with_color(ink)
-                        .copyable(),
-                )
-                .with_horizontal_padding(8.)
-                .with_vertical_padding(6.)
-                .with_background_color(background)
-                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
-                .finish()
+                let text = Text::new_inline(label, ui, 13.)
+                    .with_clip(ClipConfig::ellipsis())
+                    .with_color(ink)
+                    .copyable();
+                let content = if entry {
+                    let leading = if folder {
+                        tinted_icon(colors.muted, "folder.svg", 14.)
+                    } else {
+                        ConstrainedBox::new(Empty::new().finish())
+                            .with_width(14.)
+                            .with_height(0.)
+                            .finish()
+                    };
+                    let mut row = Flex::row()
+                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                        .with_spacing(8.)
+                        .with_child(leading)
+                        .with_child(Expanded::new(1., text).finish());
+                    if folder {
+                        row.add_child(tinted_icon(colors.muted, "chevron-right.svg", 12.));
+                    }
+                    row.finish()
+                } else {
+                    text
+                };
+                Container::new(content)
+                    .with_horizontal_padding(8.)
+                    .with_vertical_padding(6.)
+                    .with_background_color(background)
+                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+                    .finish()
             })
             .on_click(move |ctx, _, _| {
                 ctx.dispatch_typed_action(crate::Action::Picker(action.clone()))
@@ -1307,32 +1331,39 @@ impl Workspace {
             .with_cursor(warpui::platform::Cursor::PointingHand)
         };
         let button = |mouse: &MouseStateHandle, label: String, action: Action| {
-            control(mouse, label, action, false).finish()
+            control(mouse, label, action, false, None).finish()
         };
         let message = |value: String| {
             Text::new(value, ui, 13.)
                 .with_color(colors.muted)
                 .copyable()
         };
+        let path_clip = ClipConfig {
+            direction: ClipDirection::Start,
+            ..ClipConfig::ellipsis()
+        };
+        let path_label = |value| {
+            Text::new_inline(value, ui, 13.)
+                .with_color(colors.fg)
+                .with_clip(path_clip)
+                .copyable()
+        };
+        let transfer_target = |target| {
+            SavePosition::new(path_label(target), "picker_transfer_target")
+                .for_single_frame()
+                .finish()
+        };
+        let caption = |value: &str| dialog_caption(colors, ui, value);
         let input = |input: &Input, active: bool, key: &str| {
-            let field = Container::new(input.view(
+            let field = input.view(
                 ui,
                 13.,
                 colors,
                 if active { &self.marked } else { "" },
                 Some((FormField::Name, active)),
                 true,
-            ))
-            .with_horizontal_padding(9.)
-            .with_vertical_padding(7.)
-            .with_background_color(colors.bg)
-            .with_border(Border::all(1.).with_border_fill(Fill::Solid(if active {
-                colors.accent
-            } else {
-                colors.overlay(40)
-            })))
-            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
-            .finish();
+            );
+            let field = input_frame(colors, field, active);
             SavePosition::new(input.with_text_cursor(field), key)
                 .for_single_frame()
                 .finish()
@@ -1342,16 +1373,15 @@ impl Workspace {
             picker.state,
             State::ResolvingDrop { .. } | State::ConfirmDrop(_)
         );
+        let cancelling =
+            matches!(&picker.state, State::Copying { cancel, .. } if cancel.is_closed());
         let mut body = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
             .with_spacing(12.);
-        let mut footer = Flex::row()
-            .with_main_axis_alignment(MainAxisAlignment::End)
+        let mut actions = Flex::row()
+            .with_main_axis_size(MainAxisSize::Min)
             .with_spacing(8.);
-        if confirming_drop {
-            footer = footer.with_main_axis_size(MainAxisSize::Max);
-        }
         let mut list = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
@@ -1361,29 +1391,23 @@ impl Workspace {
             State::Ready(_) | State::Loading | State::Error(_)
         );
         let transfer = picker.transfer.as_ref();
-        body.add_child(
-            Text::new_inline(
-                if let Some(transfer) = transfer {
-                    format!("{} File — {}", transfer.verb(), transfer.transport.host())
-                } else if let Some(upload) = &picker.drop_browser {
-                    format!("Select Destination — {}", upload.transport.host())
-                } else if confirming_drop {
-                    "Confirm SSH Upload".into()
-                } else if picker.is_transfer() {
-                    "Upload to SSH".into()
-                } else {
-                    picker.config.as_ref().map_or_else(
-                        || "Select Folder".into(),
-                        |config| format!("Select Folder — {}", config.host),
-                    )
-                },
-                ui,
-                16.,
+        let title = if matches!(picker.state, State::Complete { .. }) {
+            "Transfer complete".into()
+        } else if let Some(transfer) = transfer {
+            format!("{} File — {}", transfer.verb(), transfer.transport.host())
+        } else if let Some(upload) = &picker.drop_browser {
+            format!("Select Destination — {}", upload.transport.host())
+        } else if confirming_drop {
+            "Confirm SSH Upload".into()
+        } else if picker.is_transfer() {
+            "Upload to SSH".into()
+        } else {
+            picker.config.as_ref().map_or_else(
+                || "Select Folder".into(),
+                |config| format!("Select Folder — {}", config.host),
             )
-            .with_clip(ClipConfig::ellipsis())
-            .with_color(colors.fg)
-            .copyable(),
-        );
+        };
+        body.add_child(dialog_title(colors, ui, title));
         if browsing && let Some(transfer) = transfer {
             let side = if transfer.is_remote_side() {
                 transfer.transport.host()
@@ -1402,15 +1426,12 @@ impl Workspace {
                     Flex::row()
                         .with_spacing(6.)
                         .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                        .with_child(message("Source:".into()))
+                        .with_child(caption("Source"))
                         .with_child(
                             Expanded::new(
                                 1.,
                                 Text::new_inline(source, ui, 13.)
-                                    .with_clip(ClipConfig {
-                                        direction: ClipDirection::Start,
-                                        ..ClipConfig::ellipsis()
-                                    })
+                                    .with_clip(path_clip)
                                     .with_color(colors.muted)
                                     .copyable(),
                             )
@@ -1512,13 +1533,11 @@ impl Workspace {
                 for (entry, mouse) in picker.visible_entries() {
                     let name = entry.name();
                     let selected = picker.selected.as_deref() == Some(name);
-                    let (label, action) = match entry {
-                        Entry::Folder(_) => {
-                            (format!("{name}  ›"), Action::Open(picker.child_path(name)))
-                        }
-                        Entry::File(_) => (name.into(), Action::Choose(name.into())),
+                    let action = match entry {
+                        Entry::Folder(_) => Action::Open(picker.child_path(name)),
+                        Entry::File(_) => Action::Choose(name.into()),
                     };
-                    let mut row = control(mouse, label, action, selected);
+                    let mut row = control(mouse, name.into(), action, selected, Some(entry));
                     if matches!(entry, Entry::File(_)) {
                         let name = name.to_owned();
                         row = row.on_double_click(move |ctx, _, _| {
@@ -1540,24 +1559,8 @@ impl Workspace {
                         "No subfolders".into()
                     }));
                 }
-                footer.add_child(button(
-                    hidden,
-                    if picker.hidden {
-                        "✓ Show hidden"
-                    } else {
-                        "Show hidden"
-                    }
-                    .into(),
-                    Action::Hidden,
-                ));
             }
             State::ResolvingDrop { local, .. } | State::ConfirmDrop(DropUpload { local, .. }) => {
-                let caption = |value: &str| {
-                    Text::new_inline(value.to_owned(), ui, 11.)
-                        .with_color(colors.muted)
-                        .with_clip(ClipConfig::ellipsis())
-                        .copyable()
-                };
                 let group = || {
                     Flex::column()
                         .with_main_axis_size(MainAxisSize::Min)
@@ -1570,13 +1573,7 @@ impl Workspace {
                         .with_child(caption("From"))
                         .with_child(
                             SavePosition::new(
-                                Text::new_inline(local.display().to_string(), ui, 13.)
-                                    .with_clip(ClipConfig {
-                                        direction: ClipDirection::Start,
-                                        ..ClipConfig::ellipsis()
-                                    })
-                                    .with_color(colors.fg)
-                                    .copyable(),
+                                path_label(local.display().to_string()),
                                 "drop_upload_source",
                             )
                             .for_single_frame()
@@ -1585,40 +1582,15 @@ impl Workspace {
                         .finish(),
                 );
                 if let State::ConfirmDrop(upload) = &picker.state {
-                    let id = picker.id;
-                    let style = UiComponentStyles::default()
-                        .set_width(32.)
-                        .set_height(32.)
-                        .set_padding(Coords::uniform(7.))
-                        .set_background(Fill::Solid(colors.overlay(12)))
-                        .set_border_width(1.)
-                        .set_border_color(Fill::Solid(colors.overlay(34)))
-                        .set_border_radius(CornerRadius::with_all(Radius::Pixels(6.)));
-                    let browse = Button::new(location.clone(), style, None, None, None)
-                        .with_icon_label(Icon::new("folder.svg", colors.fg))
-                        .with_hovered_styles(
-                            UiComponentStyles::default()
-                                .set_background(Fill::Solid(colors.overlay(28)))
-                                .set_border_color(Fill::Solid(colors.overlay(52))),
-                        )
-                        .with_tooltip(move || {
-                            crate::sidebar::floating_panel(
-                                colors,
-                                Text::new_inline("Browse remote folders", ui, 11.)
-                                    .with_color(colors.fg)
-                                    .finish(),
-                            )
-                            .with_horizontal_padding(8.)
-                            .with_vertical_padding(4.)
-                            .finish()
-                        })
-                        .with_tooltip_position(ButtonTooltipPosition::AboveRight)
-                        .build()
-                        .with_hover_in_delay(Duration::from_millis(350))
-                        .on_click(move |ctx, _, _| {
-                            ctx.dispatch_typed_action(crate::Action::Picker(Action::BrowseDrop(id)))
-                        })
-                        .finish();
+                    let browse = icon_button(
+                        colors,
+                        ui,
+                        location,
+                        "folder.svg",
+                        "Browse remote folders",
+                        ButtonTooltipPosition::AboveRight,
+                        crate::Action::Picker(Action::BrowseDrop(picker.id)),
+                    );
                     let mut destination = group().with_child(
                         Flex::row()
                             .with_main_axis_size(MainAxisSize::Max)
@@ -1667,32 +1639,59 @@ impl Workspace {
                 }
             }
             State::Copying {
-                cancel,
                 progress,
                 direction,
                 target,
+                ..
             } => {
-                list.add_child(message(if cancel.is_closed() {
-                    "Cancelling transfer…".into()
-                } else if *direction == Direction::Upload {
-                    "Uploading…".into()
-                } else {
-                    "Downloading…".into()
-                }));
-                list.add_child(message(target.clone()));
-                if let Some(progress) = progress {
-                    list.add_child(message(format!(
-                        "{} of {}",
-                        display_size(progress.copied),
-                        display_size(progress.total)
-                    )));
+                list = list.with_spacing(8.);
+                let status = match progress {
+                    _ if cancelling => "Cancelling transfer…",
+                    None => "Preparing transfer…",
+                    Some(p) if p.copied >= p.total => "Finishing transfer…",
+                    Some(_) if *direction == Direction::Upload => "Uploading…",
+                    Some(_) => "Downloading…",
+                };
+                let percent = progress.and_then(transfer_percent);
+                list.add_child(transfer_target(target.clone()));
+                list.add_child(
+                    SavePosition::new(
+                        progress_track(
+                            colors,
+                            percent.unwrap_or(if progress.is_some() { 100 } else { 0 }),
+                        ),
+                        "picker_progress",
+                    )
+                    .for_single_frame()
+                    .finish(),
+                );
+                let mut summary = Flex::row()
+                    .with_main_axis_size(MainAxisSize::Max)
+                    .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_spacing(8.)
+                    .with_child(caption(status));
+                if let (Some(progress), Some(percent)) = (progress, percent) {
+                    summary.add_child(dialog_caption(
+                        colors,
+                        ui,
+                        format!(
+                            "{} of {} · {percent}%",
+                            display_size(progress.copied),
+                            display_size(progress.total)
+                        ),
+                    ));
                 }
+                list.add_child(summary.finish());
             }
             State::Complete { target, bytes } => {
-                list.add_child(message(format!(
-                    "Saved {} to\n{target}",
-                    display_size(*bytes)
-                )));
+                list = list.with_spacing(5.);
+                list.add_child(dialog_caption(
+                    colors,
+                    ui,
+                    format!("Saved {}", display_size(*bytes)),
+                ));
+                list.add_child(transfer_target(target.clone()));
             }
         }
         if browsing {
@@ -1725,7 +1724,7 @@ impl Workspace {
                         .finish(),
                 );
                 if let Some(dest) = &transfer.destination {
-                    body.add_child(message("File name".into()));
+                    body.add_child(caption("File name"));
                     body.add_child(input(
                         &dest.filename,
                         picker.filename_focused,
@@ -1749,7 +1748,7 @@ impl Workspace {
         } else {
             body.add_child(list.finish());
         }
-        if !matches!(&picker.state, State::Copying { cancel, .. } if cancel.is_closed()) {
+        if !cancelling {
             let complete = matches!(picker.state, State::Complete { .. });
             let action = crate::sidebar::action_button(
                 colors,
@@ -1759,7 +1758,7 @@ impl Workspace {
                 crate::Action::Picker(Action::Cancel),
                 complete.then_some(colors.accent),
             );
-            footer.add_child(
+            actions.add_child(
                 SavePosition::new(
                     action,
                     if complete {
@@ -1797,13 +1796,42 @@ impl Workspace {
                 crate::Action::Picker(action),
                 Some(colors.accent),
             );
-            footer.add_child(
+            actions.add_child(
                 SavePosition::new(action, "picker_primary")
                     .for_single_frame()
                     .finish(),
             );
         }
-        body.add_child(footer.finish());
+        if !cancelling {
+            let mut footer = Flex::row()
+                .with_main_axis_size(MainAxisSize::Max)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_spacing(8.);
+            if matches!(picker.state, State::Ready(_)) {
+                footer = footer
+                    .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
+                    .with_child(
+                        SavePosition::new(
+                            button(
+                                hidden,
+                                if picker.hidden {
+                                    "✓ Show hidden"
+                                } else {
+                                    "Show hidden"
+                                }
+                                .into(),
+                                Action::Hidden,
+                            ),
+                            "picker_hidden",
+                        )
+                        .for_single_frame()
+                        .finish(),
+                    );
+            } else {
+                footer = footer.with_main_axis_alignment(MainAxisAlignment::End);
+            }
+            body.add_child(footer.with_child(actions.finish()).finish());
+        }
         ConstrainedBox::new(
             crate::sidebar::floating_panel(colors, body.finish())
                 .with_uniform_padding(18.)
@@ -1812,6 +1840,39 @@ impl Workspace {
         .with_width(460.)
         .finish()
     }
+}
+
+fn transfer_percent(progress: Progress) -> Option<u8> {
+    let total = progress.total;
+    (total > 0).then(|| (u128::from(progress.copied.min(total)) * 100 / u128::from(total)) as u8)
+}
+
+fn progress_track(colors: Colors, percent: u8) -> Box<dyn Element> {
+    let radius = CornerRadius::with_all(Radius::Pixels(3.));
+    let mut track = Flex::row().with_main_axis_size(MainAxisSize::Max);
+    if percent > 0 {
+        track.add_child(
+            Expanded::new(
+                f32::from(percent),
+                Rect::new()
+                    .with_background(Fill::Solid(colors.accent))
+                    .with_corner_radius(radius)
+                    .finish(),
+            )
+            .finish(),
+        );
+    }
+    if percent < 100 {
+        track.add_child(Expanded::new(f32::from(100 - percent), Empty::new().finish()).finish());
+    }
+    ConstrainedBox::new(
+        Container::new(track.finish())
+            .with_background_color(colors.overlay(22))
+            .with_corner_radius(radius)
+            .finish(),
+    )
+    .with_height(5.)
+    .finish()
 }
 
 fn display_size(bytes: u64) -> String {
@@ -1837,6 +1898,31 @@ mod tests {
         let mut shell = Command::new("sh");
         shell.arg("-c");
         shell
+    }
+
+    #[test]
+    fn transfer_percentage_handles_empty_and_large_transfers() {
+        assert_eq!(
+            transfer_percent(Progress {
+                copied: 0,
+                total: 0
+            }),
+            None
+        );
+        assert_eq!(
+            transfer_percent(Progress {
+                copied: u64::MAX - 1,
+                total: u64::MAX
+            }),
+            Some(99),
+        );
+        assert_eq!(
+            transfer_percent(Progress {
+                copied: u64::MAX,
+                total: u64::MAX
+            }),
+            Some(100),
+        );
     }
 
     #[test]

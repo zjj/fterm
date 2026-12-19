@@ -18,12 +18,19 @@ use crate::{
 use pathfinder_geometry::vector::{Vector2F, vec2f};
 use std::any::Any;
 use warpui::{
-    SingletonEntity, TypedActionView, color::ColorU, elements::*, fonts::FamilyId,
+    SingletonEntity, TypedActionView,
+    color::ColorU,
+    elements::*,
+    fonts::FamilyId,
     text_layout::ClipConfig,
+    ui_components::{
+        button::{Button, ButtonTooltipPosition},
+        components::{Coords, UiComponent, UiComponentStyles},
+    },
 };
 
 use crate::settings::{Colors, Preferences, SidebarSize};
-use crate::shortcuts::AppChord;
+use crate::shortcuts::{AppChord, Binding, ENTER, ESC, SHIFT_ENTER};
 use crate::ssh;
 use crate::workspace::{self, WorkspaceConfig, WorkspaceId};
 
@@ -96,6 +103,11 @@ pub(super) enum Menu {
     Item(Target, Vector2F),
     Pane(Source, u64, Vector2F),
     Terminal(Vector2F, bool),
+}
+
+enum OptionMark {
+    Check(bool),
+    Shortcut(Binding),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -711,7 +723,7 @@ fn icon(colors: Colors, name: &'static str, size: f32) -> Box<dyn Element> {
     tinted_icon(colors.fg, name, size)
 }
 
-fn tinted_icon(color: ColorU, name: &'static str, size: f32) -> Box<dyn Element> {
+pub(super) fn tinted_icon(color: ColorU, name: &'static str, size: f32) -> Box<dyn Element> {
     ConstrainedBox::new(Icon::new(name, color).finish())
         .with_width(size)
         .with_height(size)
@@ -731,6 +743,96 @@ pub(super) fn floating_panel(colors: Colors, body: Box<dyn Element>) -> Containe
         .with_border(Border::all(1.).with_border_fill(Fill::Solid(colors.overlay(48))))
         .with_corner_radius(CornerRadius::with_all(Radius::Pixels(14.)))
         .with_drop_shadow(DropShadow::default())
+}
+
+pub(super) fn dialog_title(
+    colors: Colors,
+    ui: FamilyId,
+    title: impl Into<String>,
+) -> Box<dyn Element> {
+    Text::new_inline(title.into(), ui, 17.)
+        .with_color(colors.fg)
+        .with_clip(ClipConfig::ellipsis())
+        .copyable()
+}
+
+pub(super) fn dialog_caption(
+    colors: Colors,
+    ui: FamilyId,
+    label: impl Into<String>,
+) -> Box<dyn Element> {
+    Text::new_inline(label.into(), ui, 11.)
+        .with_color(colors.muted)
+        .with_clip(ClipConfig::ellipsis())
+        .copyable()
+}
+
+pub(super) fn input_frame(
+    colors: Colors,
+    field: Box<dyn Element>,
+    active: bool,
+) -> Box<dyn Element> {
+    Container::new(field)
+        .with_horizontal_padding(9.)
+        .with_vertical_padding(7.)
+        .with_background_color(colors.bg)
+        .with_border(Border::all(1.).with_border_fill(Fill::Solid(if active {
+            colors.accent
+        } else {
+            colors.overlay(40)
+        })))
+        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+        .finish()
+}
+
+pub(super) fn tooltip(colors: Colors, ui: FamilyId, label: impl Into<String>) -> Box<dyn Element> {
+    ConstrainedBox::new(
+        floating_panel(
+            colors,
+            Text::new(label.into(), ui, 12.)
+                .with_color(colors.fg)
+                .finish(),
+        )
+        .with_horizontal_padding(8.)
+        .with_vertical_padding(4.)
+        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(7.)))
+        .finish(),
+    )
+    .with_max_width(420.)
+    .finish()
+}
+
+pub(super) fn icon_button(
+    colors: Colors,
+    ui: FamilyId,
+    mouse: &MouseStateHandle,
+    image: &'static str,
+    hint: impl Into<String>,
+    position: ButtonTooltipPosition,
+    action: Action,
+) -> Box<dyn Element> {
+    let style = UiComponentStyles::default()
+        .set_width(32.)
+        .set_height(32.)
+        .set_padding(Coords::uniform(7.))
+        .set_background(Fill::Solid(colors.overlay(12)))
+        .set_border_width(1.)
+        .set_border_color(Fill::Solid(colors.overlay(34)))
+        .set_border_radius(CornerRadius::with_all(Radius::Pixels(6.)));
+    let hint = hint.into();
+    Button::new(mouse.clone(), style, None, None, None)
+        .with_icon_label(Icon::new(image, colors.fg))
+        .with_hovered_styles(
+            UiComponentStyles::default()
+                .set_background(Fill::Solid(colors.overlay(28)))
+                .set_border_color(Fill::Solid(colors.overlay(52))),
+        )
+        .with_tooltip(move || tooltip(colors, ui, hint))
+        .with_tooltip_position(position)
+        .build()
+        .with_hover_in_delay(std::time::Duration::from_millis(350))
+        .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
+        .finish()
 }
 
 pub(super) fn action_button(
@@ -1404,7 +1506,11 @@ impl Workspace {
         if matches!(menu, Menu::CheckingDirectory(_) | Menu::DirectoryError(_)) {
             col = col.with_spacing(8.);
             if let Menu::DirectoryError(id) = menu {
-                col.add_child(label("Cannot open working directory".into()));
+                col.add_child(dialog_title(
+                    self.colors,
+                    self.ui,
+                    "Cannot open working directory",
+                ));
                 if let Some(error) = &self.panel.session_error {
                     col.add_child(
                         Text::new(error.clone(), self.ui, 12.)
@@ -1424,7 +1530,11 @@ impl Workspace {
                     self.colors.accent,
                 ));
             } else {
-                col.add_child(label("Checking working directory…".into()));
+                col.add_child(dialog_title(
+                    self.colors,
+                    self.ui,
+                    "Checking working directory…",
+                ));
                 col.add_child(item(
                     &mouse[0],
                     "Cancel".into(),
@@ -1438,21 +1548,17 @@ impl Workspace {
             col = col.with_spacing(8.);
             let tmux = matches!(menu, Menu::NewTmux(_));
             let editing = matches!(menu, Menu::EditWorkspace(_) | Menu::ChangeDirectory(_));
-            if matches!(menu, Menu::NewWorkspace | Menu::EditWorkspace(_)) {
-                col.add_child(
-                    Text::new_inline(
-                        if editing {
-                            "Edit Workspace"
-                        } else {
-                            "New Workspace"
-                        },
-                        self.ui,
-                        20.,
-                    )
-                    .with_color(self.colors.fg)
-                    .copyable(),
-                );
-            }
+            let title = match menu {
+                Menu::NewWorkspace => "New Workspace".into(),
+                Menu::EditWorkspace(_) => "Edit Workspace".into(),
+                Menu::ChangeDirectory(id) => {
+                    format!("Change Working Directory — {}", self.panel.config(id).name)
+                }
+                Menu::NewTmux(_) => "New tmux Session".into(),
+                Menu::NameGroup(_) => "New Group".into(),
+                _ => "New Tab".into(),
+            };
+            col.add_child(dialog_title(self.colors, self.ui, title));
             if matches!(menu, Menu::NewWorkspace) {
                 let colors = self.colors;
                 let ui = self.ui;
@@ -1507,36 +1613,19 @@ impl Workspace {
                 }
                 col.add_child(types.finish());
             }
-            if let Menu::ChangeDirectory(id) = menu {
-                col.add_child(label(format!(
-                    "Change Working Directory — {}",
-                    self.panel.config(id).name
-                )));
-            } else {
-                col.add_child(label(
-                    if matches!(menu, Menu::NewWorkspace | Menu::EditWorkspace(_)) {
-                        "Workspace name"
-                    } else if tmux {
-                        "New tmux session name"
-                    } else if matches!(menu, Menu::NameGroup(_)) {
-                        "New group name"
-                    } else {
-                        "New tab name"
-                    }
-                    .into(),
-                ));
-            }
             for &id in self.panel.workspace_fields().unwrap_or(&[FormField::Name]) {
                 let caption = match id {
-                    FormField::Name => None,
-                    FormField::Host => Some("SSH host or config alias"),
-                    FormField::User => Some("User (optional)"),
-                    FormField::Port => Some("Port (optional)"),
-                    FormField::Directory => Some("Working Directory · Clear to use Home"),
+                    FormField::Name => match menu {
+                        Menu::NewWorkspace | Menu::EditWorkspace(_) => "Workspace name",
+                        Menu::NewTmux(_) => "Session name",
+                        Menu::NameGroup(_) => "Group name",
+                        _ => "Tab name",
+                    },
+                    FormField::Host => "SSH host or config alias",
+                    FormField::User => "User (optional)",
+                    FormField::Port => "Port (optional)",
+                    FormField::Directory => "Working directory",
                 };
-                if let Some(caption) = caption {
-                    col.add_child(label(caption.into()));
-                }
                 let value = self.panel.form_input(id);
                 let active = id == self.panel.field;
                 let input = value.view(
@@ -1547,43 +1636,42 @@ impl Workspace {
                     Some((id, active)),
                     true,
                 );
-                let border = if active {
-                    self.colors.accent
-                } else {
-                    self.colors.overlay(40)
-                };
-                let field = Container::new(input)
-                    .with_horizontal_padding(9.)
-                    .with_vertical_padding(7.)
-                    .with_background_color(self.colors.bg)
-                    .with_border(Border::all(1.).with_border_fill(Fill::Solid(border)))
-                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
-                    .finish();
-                let field = value.with_text_cursor(field);
-                if id == FormField::Directory {
+                let field = value.with_text_cursor(input_frame(self.colors, input, active));
+                let field = if id == FormField::Directory {
                     let field = SavePosition::new(field, "workspace_directory_input")
                         .for_single_frame()
                         .finish();
-                    let browse = button(
+                    let browse = icon_button(
                         self.colors,
+                        self.ui,
                         &mouse[8],
-                        icon(self.colors, "folder.svg", 18.),
+                        "folder.svg",
+                        "Browse folders",
+                        ButtonTooltipPosition::AboveRight,
                         Action::BrowseDirectory,
                     );
-                    col.add_child(
-                        Flex::row()
-                            .with_spacing(6.)
-                            .with_child(Expanded::new(1., field).finish())
-                            .with_child(
-                                SavePosition::new(browse, "browse_directory")
-                                    .for_single_frame()
-                                    .finish(),
-                            )
-                            .finish(),
-                    );
+                    Flex::row()
+                        .with_spacing(8.)
+                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                        .with_child(Expanded::new(1., field).finish())
+                        .with_child(
+                            SavePosition::new(browse, "browse_directory")
+                                .for_single_frame()
+                                .finish(),
+                        )
+                        .finish()
                 } else {
-                    col.add_child(field);
-                }
+                    field
+                };
+                col.add_child(
+                    Flex::column()
+                        .with_main_axis_size(MainAxisSize::Min)
+                        .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+                        .with_spacing(4.)
+                        .with_child(dialog_caption(self.colors, self.ui, caption))
+                        .with_child(field)
+                        .finish(),
+                );
             }
             if let Some(error) = &self.panel.session_error {
                 col.add_child(
@@ -2822,40 +2910,49 @@ impl Workspace {
         }
         col.finish()
     }
-    fn option(&self, index: usize, label: &str, checked: bool, action: Action) -> Box<dyn Element> {
+    fn option(
+        &self,
+        index: usize,
+        label: &str,
+        mark: Option<OptionMark>,
+        action: Action,
+    ) -> Box<dyn Element> {
         let colors = self.colors;
-        let text = if let Some((name, shortcut)) = label.split_once("    ") {
+        let text = Text::new_inline(label.to_owned(), self.ui, 12.)
+            .with_color(colors.fg)
+            .with_clip(ClipConfig::ellipsis());
+        let row = || {
             Flex::row()
                 .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_spacing(8.)
+                .with_spacing(6.)
+        };
+        let text = match mark {
+            Some(OptionMark::Check(checked)) => row()
                 .with_child(
-                    Expanded::new(
-                        1.,
-                        Text::new_inline(format!("     {name}"), self.ui, 12.)
-                            .with_color(colors.fg)
-                            .with_clip(ClipConfig::ellipsis())
-                            .copy_value(label.to_owned()),
+                    ConstrainedBox::new(
+                        Text::new_inline(if checked { "✓" } else { "" }, self.ui, 12.)
+                            .with_color(colors.accent)
+                            .finish(),
                     )
+                    .with_width(14.)
                     .finish(),
                 )
-                .with_child(
-                    Text::new_inline(shortcut.to_owned(), self.mono, 11.)
-                        .with_color(colors.muted)
-                        .copyable(),
-                )
-                .finish()
-        } else {
-            Text::new_inline(
-                if checked {
-                    format!("✓  {label}")
-                } else {
-                    format!("     {label}")
-                },
-                self.ui,
-                12.,
-            )
-            .with_color(colors.fg)
-            .copyable()
+                .with_child(text.copyable())
+                .finish(),
+            Some(OptionMark::Shortcut(binding)) => {
+                let shortcut = binding.displayed();
+                row()
+                    .with_child(
+                        Expanded::new(1., text.copy_value(format!("{label} {shortcut}"))).finish(),
+                    )
+                    .with_child(
+                        Text::new_inline(shortcut, self.mono, 11.)
+                            .with_color(colors.muted)
+                            .copyable(),
+                    )
+                    .finish()
+            }
+            None => text.copyable(),
         };
         let item = button(colors, &self.panel.menu_items[index], text, action);
         SavePosition::new(item, &format!("option_{index}_{label}"))
@@ -2906,11 +3003,7 @@ impl Workspace {
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
             .with_spacing(8.);
-        body.add_child(
-            Text::new_inline(title, self.ui, 17.)
-                .with_color(colors.fg)
-                .copyable(),
-        );
+        body.add_child(dialog_title(colors, self.ui, title));
         body.add_child(
             Text::new(detail, self.ui, 13.)
                 .soft_wrap(cfg!(target_os = "linux"))
@@ -2951,20 +3044,34 @@ impl Workspace {
         )
         .with_overlayed_scrollbar()
         .finish();
-        let actions = self.dialog_actions(
-            ("Copy", "error_copy", Action::CopyText(message.to_owned())),
-            ("OK", "error_ok", Action::Dismiss),
-            colors.accent,
-        );
-        let mut body = Flex::column()
+        let copy = ("Copy", "error_copy", Action::CopyText(message.to_owned()));
+        let actions = if let Some(problem) = self.panel.errors.front()
+            && let Some(retry) = &problem.retry
+        {
+            let right = self.dialog_actions(
+                problem
+                    .plain
+                    .as_ref()
+                    .map_or(("Cancel", "cancel_retry", Action::Dismiss), |plain| {
+                        ("Open Plain Terminal", "open_plain", plain.clone())
+                    }),
+                ("Retry", "retry_terminal", retry.clone()),
+                colors.accent,
+            );
+            Flex::row()
+                .with_spacing(8.)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_child(self.dialog_action(2, copy, None))
+                .with_child(Expanded::new(1., right).finish())
+                .finish()
+        } else {
+            self.dialog_actions(copy, ("OK", "error_ok", Action::Dismiss), colors.accent)
+        };
+        let body = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
             .with_spacing(14.)
-            .with_child(
-                Text::new_inline("Error", self.ui, 17.)
-                    .with_color(colors.fg)
-                    .copyable(),
-            )
+            .with_child(dialog_title(colors, self.ui, "Error"))
             .with_child(
                 Shrinkable::new(
                     1.,
@@ -2973,23 +3080,24 @@ impl Workspace {
                 .finish(),
             )
             .with_child(actions);
-        if let Some(problem) = self.panel.errors.front()
-            && let Some(retry) = &problem.retry
-        {
-            body.add_child(
-                self.dialog_actions(
-                    problem
-                        .plain
-                        .as_ref()
-                        .map_or(("Cancel", "cancel_retry", Action::Dismiss), |plain| {
-                            ("Open Plain Terminal", "open_plain", plain.clone())
-                        }),
-                    ("Retry", "retry_terminal", retry.clone()),
-                    colors.accent,
-                ),
-            );
-        }
         self.dialog_frame(body.finish())
+    }
+
+    fn dialog_action(
+        &self,
+        index: usize,
+        (label, key, action): (&str, &str, Action),
+        accent: Option<ColorU>,
+    ) -> Box<dyn Element> {
+        let item = action_button(
+            self.colors,
+            self.ui,
+            &self.panel.menu_items[index],
+            label,
+            action,
+            accent,
+        );
+        SavePosition::new(item, key).for_single_frame().finish()
     }
 
     fn dialog_actions(
@@ -2998,21 +3106,13 @@ impl Workspace {
         primary: (&'static str, &str, Action),
         accent: ColorU,
     ) -> Box<dyn Element> {
-        let mut actions = Flex::row()
+        Flex::row()
+            .with_main_axis_size(MainAxisSize::Max)
             .with_main_axis_alignment(MainAxisAlignment::End)
-            .with_spacing(8.);
-        for (index, (label, key, action)) in [secondary, primary].into_iter().enumerate() {
-            let item = action_button(
-                self.colors,
-                self.ui,
-                &self.panel.menu_items[index],
-                label,
-                action,
-                (index == 1).then_some(accent),
-            );
-            actions.add_child(SavePosition::new(item, key).for_single_frame().finish());
-        }
-        actions.finish()
+            .with_spacing(8.)
+            .with_child(self.dialog_action(0, secondary, None))
+            .with_child(self.dialog_action(1, primary, Some(accent)))
+            .finish()
     }
 
     fn dialog_frame(&self, body: Box<dyn Element>) -> Box<dyn Element> {
@@ -3038,6 +3138,9 @@ impl Workspace {
             .with_vertical_padding(6.)
             .finish()
         };
+        let check = |index, label, checked, action| {
+            self.option(index, label, Some(OptionMark::Check(checked)), action)
+        };
         let mut sizes = Flex::row();
         for (i, (size, label)) in [
             (SidebarSize::Small, "Small"),
@@ -3047,7 +3150,7 @@ impl Workspace {
         .into_iter()
         .enumerate()
         {
-            sizes.add_child(self.option(
+            sizes.add_child(check(
                 10 + i,
                 label,
                 self.prefs.sidebar_size == size,
@@ -3062,21 +3165,26 @@ impl Workspace {
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
             .with_child(header("View as"))
             .with_child(layout::density_control(
-                self.option(8, "Panes", p.view_panes, Action::ViewPanes(true)),
-                self.option(9, "Tabs", !p.view_panes, Action::ViewPanes(false)),
+                check(8, "Panes", p.view_panes, Action::ViewPanes(true)),
+                check(9, "Tabs", !p.view_panes, Action::ViewPanes(false)),
                 Fill::Solid(colors.overlay(20)),
             ))
             .with_child(header("Density"))
             .with_child(layout::density_control(
-                self.option(0, "Compact", !p.expanded, Action::Density(false)),
-                self.option(1, "Expanded", p.expanded, Action::Density(true)),
+                check(0, "Compact", !p.expanded, Action::Density(false)),
+                check(1, "Expanded", p.expanded, Action::Density(true)),
                 Fill::Solid(colors.overlay(20)),
             ))
             .with_child(header("Sidebar size"))
             .with_child(sizes.finish())
             .with_child(header("Pane title as"));
         for (i, (field, label)) in FIELDS.into_iter().enumerate() {
-            col.add_child(self.option(2 + i, label, p.primary == field, Action::Primary(field)));
+            col.add_child(check(
+                2 + i,
+                label,
+                p.primary == field,
+                Action::Primary(field),
+            ));
         }
         if !p.expanded {
             col.add_child(header("Additional metadata"));
@@ -3085,7 +3193,7 @@ impl Workspace {
                 .filter(|(f, _)| *f != p.primary)
                 .enumerate()
             {
-                col.add_child(self.option(
+                col.add_child(check(
                     5 + i,
                     label,
                     p.secondary == field,
@@ -3093,7 +3201,7 @@ impl Workspace {
                 ));
             }
         }
-        col.add_child(self.option(
+        col.add_child(check(
             7,
             "Show details on hover",
             p.hover_details,
@@ -3124,7 +3232,7 @@ impl Workspace {
                 self.option(
                     index,
                     title,
-                    false,
+                    None,
                     Action::TransferFile(workspace, direction, path),
                 ),
                 id,
@@ -3146,16 +3254,16 @@ impl Workspace {
             col.add_child(self.option(
                 0,
                 "Copy",
-                false,
+                None,
                 Action::Key(AppChord::Primary.keystroke("c"), None),
             ));
         } else {
-            col.add_child(self.option(0, "Select all", false, Action::SelectAll));
+            col.add_child(self.option(0, "Select all", None, Action::SelectAll));
         }
         col.add_child(self.option(
             1,
             "Paste",
-            false,
+            None,
             Action::Key(AppChord::Primary.keystroke("v"), None),
         ));
         if let (Some(workspace), Some(file)) =
@@ -3164,7 +3272,7 @@ impl Workspace {
             col.add_child(self.option(
                 10,
                 "Download This File…",
-                false,
+                None,
                 Action::TransferFile(
                     workspace,
                     crate::sftp::Direction::Download,
@@ -3175,37 +3283,34 @@ impl Workspace {
         col.add_child(self.session_divider());
         col.add_child(self.option(
             3,
-            if cfg!(target_os = "macos") {
-                "Split Pane Right    ⌘D"
-            } else {
-                "Split Pane Right    Ctrl+Shift+D"
-            },
-            false,
+            "Split Pane Right",
+            Some(OptionMark::Shortcut(Binding::Platform(
+                "⌘D",
+                "Ctrl+Shift+D",
+            ))),
             Action::Split(Direction::Right),
         ));
         col.add_child(self.option(
             4,
-            if cfg!(target_os = "macos") {
-                "Split Pane Down    ⌘⇧D"
-            } else {
-                "Split Pane Down    Ctrl+Shift+Alt+D"
-            },
-            false,
+            "Split Pane Down",
+            Some(OptionMark::Shortcut(Binding::Platform(
+                "⌘⇧D",
+                "Ctrl+Shift+Alt+D",
+            ))),
             Action::Split(Direction::Down),
         ));
-        col.add_child(self.option(5, "Split Pane Left", false, Action::Split(Direction::Left)));
-        col.add_child(self.option(6, "Split Pane Up", false, Action::Split(Direction::Up)));
+        col.add_child(self.option(5, "Split Pane Left", None, Action::Split(Direction::Left)));
+        col.add_child(self.option(6, "Split Pane Up", None, Action::Split(Direction::Up)));
         if let Some(tab) = self.current()
             && tab.panes.len() > 1
         {
             col.add_child(self.option(
                 7,
-                if cfg!(target_os = "macos") {
-                    "Close Pane    ⌘W"
-                } else {
-                    "Close Pane    Ctrl+Shift+W"
-                },
-                false,
+                "Close Pane",
+                Some(OptionMark::Shortcut(Binding::Platform(
+                    "⌘W",
+                    "Ctrl+Shift+W",
+                ))),
                 Action::ClosePane(tab.focused),
             ));
         }
@@ -3219,54 +3324,108 @@ impl Workspace {
         col.finish()
     }
 
+    fn find_bar(&self, find: &crate::terminal::Find) -> Box<dyn Element> {
+        let colors = self.colors;
+        let field = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(7.)
+            .with_child(tinted_icon(colors.muted, "search.svg", 14.))
+            .with_child(
+                Expanded::new(
+                    1.,
+                    find.query
+                        .view(self.ui, 13., colors, &self.marked, None, true),
+                )
+                .finish(),
+            )
+            .finish();
+        let field = find
+            .query
+            .with_text_cursor(input_frame(colors, field, true));
+        let mut row = Flex::row()
+            .with_main_axis_size(MainAxisSize::Max)
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(6.)
+            .with_child(Expanded::new(1., field).finish());
+        if !find.status.is_empty() {
+            row.add_child(
+                Shrinkable::new(
+                    1.,
+                    Container::new(dialog_caption(colors, self.ui, find.status.clone()))
+                        .with_horizontal_padding(7.)
+                        .with_vertical_padding(4.)
+                        .with_background_color(colors.overlay(16))
+                        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(5.)))
+                        .finish(),
+                )
+                .finish(),
+            );
+        }
+        for (mouse, (id, icon, hint, action)) in find.buttons.iter().zip([
+            (
+                "find_previous",
+                "chevron-up.svg",
+                format!(
+                    "Previous match · {} / {}",
+                    SHIFT_ENTER.displayed(),
+                    Binding::App(AppChord::Alternate, "g").displayed()
+                ),
+                Action::FindMatch { forward: false },
+            ),
+            (
+                "find_next",
+                "chevron-down.svg",
+                format!(
+                    "Next match · {} / {}",
+                    ENTER.displayed(),
+                    Binding::App(AppChord::Primary, "g").displayed()
+                ),
+                Action::FindMatch { forward: true },
+            ),
+            (
+                "find_close",
+                "close.svg",
+                format!("Close search · {}", ESC.displayed()),
+                Action::CloseFind,
+            ),
+        ]) {
+            row.add_child(
+                SavePosition::new(
+                    icon_button(
+                        colors,
+                        self.ui,
+                        mouse,
+                        icon,
+                        hint,
+                        ButtonTooltipPosition::BelowRight,
+                        action,
+                    ),
+                    id,
+                )
+                .for_single_frame()
+                .finish(),
+            );
+        }
+        ConstrainedBox::new(
+            floating_panel(colors, row.finish())
+                .with_uniform_padding(8.)
+                .finish(),
+        )
+        .with_width(390.)
+        .finish()
+    }
+
     pub fn with_menu(&self, content: Box<dyn Element>) -> Box<dyn Element> {
         let colors = self.colors;
         // SavePosition records pane bounds only inside a Stack namespace.
         let mut stack = Stack::new().with_child(content);
         if let Some(find) = &self.find {
-            let label = |text| {
-                Text::new_inline(text, self.ui, 12.)
-                    .with_color(colors.fg)
-                    .finish()
-            };
-            let row = Flex::row()
-                .with_main_axis_size(MainAxisSize::Min)
-                .with_spacing(5.)
-                .with_child(label("Find in pane:".to_owned()))
-                .with_child(
-                    Shrinkable::new(
-                        1.,
-                        ConstrainedBox::new(find.query.view(
-                            self.ui,
-                            12.,
-                            colors,
-                            &self.marked,
-                            None,
-                            false,
-                        ))
-                        .with_min_width(70.)
-                        .with_max_width(260.)
-                        .finish(),
-                    )
-                    .finish(),
-                )
-                .with_child(label(format!(
-                    "{}   ⇧↩ Previous   ↩ Next   Esc Close",
-                    find.status
-                )))
-                .finish();
             stack = stack.with_positioned_overlay_child(
-                SavePosition::new(
-                    Container::new(row)
-                        .with_background_color(colors.surface())
-                        .with_uniform_padding(5.)
-                        .finish(),
-                    "history_find",
-                )
-                .for_single_frame()
-                .finish(),
+                SavePosition::new(self.find_bar(find), "history_find")
+                    .for_single_frame()
+                    .finish(),
                 OffsetPositioning::offset_from_parent(
-                    vec2f(-12., 1.),
+                    vec2f(-12., 8.),
                     ParentOffsetBounds::WindowByPosition,
                     ParentAnchor::TopRight,
                     ChildAnchor::TopRight,
@@ -3376,7 +3535,7 @@ impl Workspace {
                 self.option(
                     0,
                     "Close Pane",
-                    false,
+                    None,
                     Action::ForSource(source, Box::new(Action::ClosePane(id))),
                 ),
                 at(pos),

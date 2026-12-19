@@ -2,7 +2,8 @@ use alacritty_terminal::tty;
 use pathfinder_geometry::vector::vec2f;
 use std::time::Duration;
 use warpui::{
-    Event, r#async::Timer,
+    Event,
+    r#async::Timer,
     keymap::Keystroke,
     platform::{Cursor, TerminationMode},
     presenter::CursorUpdate,
@@ -70,7 +71,10 @@ fn picker_type(ctx: &mut warpui::AppContext, id: warpui::WindowId, text: &str) {
 }
 
 fn drop_files(ctx: &mut warpui::AppContext, id: warpui::WindowId, pane: &str, paths: Vec<String>) {
-    let location = ctx.element_position_by_id_at_last_frame(id, pane).unwrap().center();
+    let location = ctx
+        .element_position_by_id_at_last_frame(id, pane)
+        .unwrap()
+        .center();
     assert!(ctx.simulate_window_event(
         Event::DragAndDropFiles { paths, location },
         id,
@@ -92,7 +96,10 @@ fn right(ctx: &mut warpui::AppContext, id: warpui::WindowId, x: f32, y: f32, shi
 }
 
 fn tab_menu(ctx: &mut warpui::AppContext, id: warpui::WindowId, tab: &str) {
-    let pos = ctx.element_position_by_id_at_last_frame(id, tab).unwrap().center();
+    let pos = ctx
+        .element_position_by_id_at_last_frame(id, tab)
+        .unwrap()
+        .center();
     right(ctx, id, pos.x(), pos.y(), false);
 }
 
@@ -145,7 +152,7 @@ pub fn run() -> anyhow::Result<()> {
         std::fs::create_dir(&dropped_folder).unwrap();
         let shell=tty::Shell::new("/bin/sh".into(),vec![
             "-c".into(),
-            "printf '\\033]2;Local shell\\007\\033[32m\\033]8;;https://example.org\\007Ready\\033]8;;\\007\\033[m\\r\\n'; IFS= read -r line; printf '%s' \"$line\" > \"$1\"; printf '\\033]2;Session A\\007\\007'; read next".into(),
+            "printf '\\033]2;Local shell\\007\\033[32m\\033]8;;https://example.org\\007Ready\\033]8;;\\007\\033[m\\r\\nREADY\\r\\n'; IFS= read -r line; printf '%s' \"$line\" > \"$1\"; printf '\\033]2;Session A\\007\\007'; read next".into(),
             "fterm-drop-test".into(),
             drop_input.to_str().unwrap().into(),
         ]);
@@ -550,14 +557,39 @@ pub fn run() -> anyhow::Result<()> {
             wait().await;
             app.update(|ctx|{
                 assert!(ctx.element_position_by_id_at_last_frame(id,"tab_1").is_some());
-                for e in [key("cmd-f"),Event::SetMarkedText{marked_text:"中文".into(),selected_range:2..2},Event::ClearMarkedText,Event::TypedCharacters{chars:"Ready".into()}] {
+                for e in [key("cmd-f"),Event::SetMarkedText{marked_text:"中文".into(),selected_range:2..2},Event::ClearMarkedText,Event::TypedCharacters{chars:"ready".into()}] {
                     ctx.simulate_window_event(e,id,ctx.presenter(id).unwrap());
                 }
             });
             wait().await;
             app.update(|ctx|{
-                assert!(ctx.element_position_by_id_at_last_frame(id,"history_find").is_some());
-                for e in [key("escape"),key("cmd-w")] {ctx.simulate_window_event(e,id,ctx.presenter(id).unwrap());}
+                let bounds = |name| ctx.element_position_by_id_at_last_frame(id, name).unwrap();
+                let bar = bounds("history_find");
+                let previous = bounds("find_previous");
+                let next = bounds("find_next");
+                let close = bounds("find_close");
+                assert!(bar.origin_x() < previous.origin_x());
+                assert!(previous.max_x() < next.origin_x() && next.max_x() < close.origin_x());
+                assert!(close.max_x() < bar.max_x());
+                for (control, expected) in [(None, "READY"), (Some("find_previous"), "Ready"), (Some("find_next"), "READY")] {
+                    if let Some(control) = control {
+                        choose(ctx, id, control);
+                    }
+                    ctx.simulate_window_event(key("cmd-c"), id, ctx.presenter(id).unwrap());
+                    assert_eq!(ctx.clipboard().read().plain_text, expected);
+                }
+                choose(ctx, id, "find_close");
+            });
+            wait().await;
+            app.update(|ctx|{
+                assert!(ctx.element_position_by_id_at_last_frame(id,"history_find").is_none());
+                ctx.clipboard().write(warpui::clipboard::ClipboardContent {
+                    plain_text: "cleared for copy check".into(),
+                    ..Default::default()
+                });
+                ctx.simulate_window_event(key("cmd-c"), id, ctx.presenter(id).unwrap());
+                assert_eq!(ctx.clipboard().read().plain_text, "READY");
+                ctx.simulate_window_event(key("cmd-w"),id,ctx.presenter(id).unwrap());
             });
             wait().await;
             app.update(|ctx|choose(ctx,id,"close_anyway"));
@@ -847,7 +879,19 @@ pub fn run() -> anyhow::Result<()> {
                             app.update(|ctx| ctx.simulate_window_event(key("enter"), deferred, ctx.presenter(deferred).unwrap()));
                         }
                         wait_until("transfer completion", || app.update(|ctx| visible(ctx, "picker_done"))).await;
-                        app.update(|ctx| choose(ctx, deferred, "picker_done"));
+                        app.update(|ctx| {
+                            let bounds = |name| ctx.element_position_by_id_at_last_frame(deferred, name).unwrap();
+                            let done = bounds("picker_done");
+                            let path = bounds("picker_transfer_target");
+                            assert!((bounds("popup").max_x() - done.max_x() - 19.).abs() < 1.);
+                            assert!(path.height() < 22.);
+                            if !upload {
+                                right(ctx, deferred, path.center().x(), path.center().y(), true);
+                                let saved = finished.canonicalize().unwrap().join(save_as);
+                                assert_eq!(ctx.clipboard().read().plain_text, saved.to_str().unwrap());
+                            }
+                            choose(ctx, deferred, "picker_done");
+                        });
                         wait_until("picker dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
                     }
                     assert_eq!(std::fs::read(finished.join("received.bin")).unwrap(), payload);
@@ -993,9 +1037,16 @@ pub fn run() -> anyhow::Result<()> {
                     wait_until("folder upload confirmation", || app.update(confirming)).await;
                     app.update(|ctx| choose(ctx, deferred, "picker_primary"));
                     wait_until("the in-progress folder upload", || {
-                        remote_cancelled.is_dir() && app.update(|ctx| visible(ctx, "picker_cancel"))
+                        remote_cancelled.is_dir() && app.update(|ctx| visible(ctx, "picker_progress"))
                     }).await;
-                    app.update(|ctx| choose(ctx, deferred, "picker_cancel"));
+                    app.update(|ctx| {
+                        let bounds = |name| ctx.element_position_by_id_at_last_frame(deferred, name).unwrap();
+                        let progress = bounds("picker_progress");
+                        let cancel = bounds("picker_cancel");
+                        assert!(progress.width() > 350. && progress.height() <= 6.);
+                        assert!((cancel.max_x() - progress.max_x()).abs() < 1.);
+                        choose(ctx, deferred, "picker_cancel");
+                    });
                     wait_until("upload cancellation and cleanup", || {
                         !remote_cancelled.exists() && app.update(|ctx| !visible(ctx, "popup"))
                     }).await;
@@ -1037,6 +1088,9 @@ pub fn run() -> anyhow::Result<()> {
                 let padding = popup.origin() + vec2f(10., 10.);
                 click(ctx, fresh, padding.x(), padding.y());
                 let directory = ctx.element_position_by_id_at_last_frame(fresh, "workspace_directory_input").unwrap();
+                let browse = ctx.element_position_by_id_at_last_frame(fresh, "browse_directory").unwrap();
+                assert!((browse.width() - 32.).abs() < 1. && (browse.height() - 32.).abs() < 1.);
+                assert!((browse.center().y() - directory.center().y()).abs() < 1.);
                 let position = directory.origin() + vec2f(4., 4.);
                 let cursor = ctx.presenter(fresh).unwrap().borrow_mut().dispatch_event(
                     Event::MouseMoved { position, cmd: false, shift: false, is_synthetic: false },
@@ -1067,7 +1121,15 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
             app.update(|ctx| {
-                assert!(ctx.element_position_by_id_at_last_frame(fresh, "picker_current").is_some());
+                let bounds = |name| ctx.element_position_by_id_at_last_frame(fresh, name).unwrap();
+                let hidden = bounds("picker_hidden");
+                let cancel = bounds("picker_cancel");
+                let select = bounds("picker_primary");
+                let popup = bounds("popup");
+                assert!(hidden.max_x() + 40. < cancel.origin_x());
+                assert!(cancel.max_x() < select.origin_x());
+                assert!((hidden.origin_x() - popup.origin_x() - 19.).abs() < 1.);
+                assert!((popup.max_x() - select.max_x() - 19.).abs() < 1.);
                 assert!(ctx.simulate_window_event(key("enter"), fresh, ctx.presenter(fresh).unwrap()));
             });
             wait().await;
@@ -2073,7 +2135,14 @@ pub fn run() -> anyhow::Result<()> {
                         assert_eq!(ctx.window_ids().count(), 1);
                         assert!(ctx.element_position_by_id_at_last_frame(fallback, "pane_1").is_none());
                         assert!(ctx.element_position_by_id_at_last_frame(fallback, "pane_7").is_none());
-                        choose(ctx, fallback, "error_ok");
+                        let bounds = |name| ctx.element_position_by_id_at_last_frame(fallback, name).unwrap();
+                        let copy = bounds("error_copy");
+                        let cancel = bounds("cancel_retry");
+                        let retry = bounds("retry_terminal");
+                        assert!(copy.max_x() < cancel.origin_x() && cancel.max_x() < retry.origin_x());
+                        assert!((copy.center().y() - retry.center().y()).abs() < 1.);
+                        assert!(ctx.element_position_by_id_at_last_frame(fallback, "error_ok").is_none());
+                        choose(ctx, fallback, "cancel_retry");
                     });
                     wait().await;
                     app.update(|ctx| {
