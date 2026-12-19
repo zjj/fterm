@@ -97,6 +97,7 @@ enum Target {
 #[derive(Clone, Debug)]
 enum Action {
     CopyText(String),
+    CopyRemotePath(String),
     SelectErrorText(Option<String>),
     FindMatch { forward: bool },
     CloseFind,
@@ -2278,6 +2279,10 @@ impl TypedActionView for Workspace {
         }
         match *action {
             Action::CopyText(ref text) => copy_text(ctx, text),
+            Action::CopyRemotePath(ref path) => {
+                copy_text(ctx, path);
+                self.panel.cancel();
+            }
             Action::FindMatch { forward } => self.search_output(true, forward),
             Action::CloseFind => self.close_find(),
             Action::SelectErrorText(ref selection) => {

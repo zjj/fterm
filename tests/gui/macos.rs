@@ -699,6 +699,7 @@ pub fn run() -> anyhow::Result<()> {
                     ctx.element_position_by_id_at_last_frame(deferred, id).is_some()
                 };
                 let path_item = "option_10_Download This File…";
+                let copy_path_item = "option_11_Copy Remote Path";
                 let split_item = "option_6_Split Pane Up";
                 let menu_y = |ctx: &mut warpui::AppContext, item| {
                     ctx.element_position_by_id_at_last_frame(deferred, item)
@@ -736,6 +737,24 @@ pub fn run() -> anyhow::Result<()> {
                     wait().await;
                     assert!(!app.update(has_tooltip), "moving off the path left a stale tooltip");
                     wait_until("remote file tooltip", || app.update(confirm_hover)).await;
+                    app.update(|ctx| {
+                        let position = ctx.element_position_by_id_at_last_frame(deferred, "pane_0")
+                            .unwrap().origin() + vec2f(4., 5.);
+                        right(ctx, deferred, position.x(), position.y(), true);
+                    });
+                    wait_until(copy_path_item, || app.update(|ctx| visible(ctx, copy_path_item))).await;
+                    app.update(|ctx| {
+                        assert!(menu_y(ctx, path_item) < menu_y(ctx, copy_path_item));
+                        assert!(menu_y(ctx, copy_path_item) < menu_y(ctx, split_item));
+                        ctx.clipboard().write(warpui::clipboard::ClipboardContent {
+                            plain_text: "old clipboard".into(),
+                            ..Default::default()
+                        });
+                        choose(ctx, deferred, copy_path_item);
+                        let copied = ctx.clipboard().read().plain_text;
+                        assert!(std::path::Path::new(&copied).is_absolute(), "{copied:?}");
+                    });
+                    wait_until("copy path menu dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
                     app.update(|ctx| hover(ctx, false));
                     wait().await;
                     assert!(!app.update(has_tooltip), "the remote file tooltip did not clear");
@@ -754,6 +773,7 @@ pub fn run() -> anyhow::Result<()> {
                             app.update(|ctx| {
                                 assert_transfer_footer(ctx);
                                 assert_eq!(visible(ctx, path_item), confirmed);
+                                assert_eq!(visible(ctx, copy_path_item), confirmed);
                                 if confirmed {
                                     assert!(menu_y(ctx, path_item) < menu_y(ctx, split_item));
                                 }

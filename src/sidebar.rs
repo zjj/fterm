@@ -3279,6 +3279,12 @@ impl Workspace {
                     Some(file.clone()),
                 ),
             ));
+            col.add_child(self.option(
+                11,
+                "Copy Remote Path",
+                None,
+                Action::CopyRemotePath(file.path.clone()),
+            ));
         }
         col.add_child(self.session_divider());
         col.add_child(self.option(
