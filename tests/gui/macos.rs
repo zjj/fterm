@@ -18,12 +18,22 @@ fn key(name: &str) -> Event {
 }
 
 fn click(ctx: &mut warpui::AppContext, id: warpui::WindowId, x: f32, y: f32) {
+    click_with_count(ctx, id, x, y, 1);
+}
+
+fn click_with_count(
+    ctx: &mut warpui::AppContext,
+    id: warpui::WindowId,
+    x: f32,
+    y: f32,
+    click_count: u32,
+) {
     let position = vec2f(x, y);
     for event in [
         Event::LeftMouseDown {
             position,
             modifiers: Default::default(),
-            click_count: 1,
+            click_count,
             is_first_mouse: false,
         },
         Event::LeftMouseUp {
@@ -615,20 +625,20 @@ pub fn run() -> anyhow::Result<()> {
                     let has_tooltip = |ctx: &mut warpui::AppContext| {
                         ctx.element_position_by_id_at_last_frame(deferred, "terminal_link").is_some()
                     };
+                    let confirm_hover = |ctx: &mut warpui::AppContext| {
+                        if has_tooltip(ctx) {
+                            return true;
+                        }
+                        hover(ctx, true);
+                        false
+                    };
                     app.update(|ctx| {
                         hover(ctx, true);
                         hover(ctx, false);
                     });
                     wait().await;
                     assert!(!app.update(has_tooltip), "moving off the path left a stale tooltip");
-                    app.update(|ctx| hover(ctx, true));
-                    for _ in 0..15 {
-                        if app.update(has_tooltip) {
-                            break;
-                        }
-                        wait().await;
-                    }
-                    assert!(app.update(has_tooltip), "the remote file did not get a tooltip");
+                    wait_until("remote file tooltip", || app.update(confirm_hover)).await;
                     app.update(|ctx| hover(ctx, false));
                     wait().await;
                     assert!(!app.update(has_tooltip), "the remote file tooltip did not clear");
@@ -636,8 +646,7 @@ pub fn run() -> anyhow::Result<()> {
                         for item in ["download_file", path_item] {
                             let confirmed = item == path_item;
                             if confirmed {
-                                app.update(|ctx| hover(ctx, true));
-                                wait_until("remote file tooltip", || app.update(has_tooltip)).await;
+                                wait_until("remote file tooltip after dismissing the picker", || app.update(confirm_hover)).await;
                             }
                             app.update(|ctx| {
                                 let position = ctx.element_position_by_id_at_last_frame(deferred, "pane_0")
@@ -653,9 +662,21 @@ pub fn run() -> anyhow::Result<()> {
                                 }
                                 choose(ctx, deferred, item);
                             });
-                            wait_until("a preselected source", || app.update(|ctx| visible(ctx, "picker_primary"))).await;
-                            app.update(|ctx| choose(ctx, deferred, "picker_primary"));
+                            wait_until("the initial transfer step", || app.update(|ctx| visible(ctx, "picker_primary"))).await;
+                            app.update(|ctx| {
+                                assert_eq!(visible(ctx, "transfer_filename"), confirmed,
+                                    "only the verified path should skip selecting a source");
+                                if !confirmed {
+                                    ctx.simulate_window_event(key("enter"), deferred, ctx.presenter(deferred).unwrap());
+                                }
+                            });
                             wait_until("the preselected file's destination", || app.update(|ctx| visible(ctx, "transfer_filename"))).await;
+                            if confirmed {
+                                app.update(|ctx| choose(ctx, deferred, "picker_change_source"));
+                                wait_until("the restored source selection", || app.update(|ctx| {
+                                    visible(ctx, "picker_primary") && !visible(ctx, "transfer_filename")
+                                })).await;
+                            }
                             app.update(|ctx| ctx.simulate_window_event(key("escape"), deferred, ctx.presenter(deferred).unwrap()));
                             wait_until("picker dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
                         }
@@ -673,8 +694,9 @@ pub fn run() -> anyhow::Result<()> {
                 if let Some(remote_dir) = transfer_dir {
                     let source = settings_dir.path().join("upload");
                     let destination = settings_dir.path().join("download");
+                    let finished = destination.join("finished");
                     std::fs::create_dir(&source).unwrap();
-                    std::fs::create_dir(&destination).unwrap();
+                    std::fs::create_dir_all(finished.join("archive")).unwrap();
                     let name = format!("fterm-{} [copy].bin", uuid::Uuid::new_v4());
                     let payload: Vec<u8> = (0..130_000).map(|i| (i % 251) as u8).collect();
                     std::fs::write(source.join("source.bin"), &payload).unwrap();
@@ -683,15 +705,18 @@ pub fn run() -> anyhow::Result<()> {
                         app.update(|ctx| choose(ctx, deferred, "sidebar_toggle"));
                         wait_until(workspace, || app.update(|ctx| visible(ctx, workspace))).await;
                     }
-                    let remote_entry = format!("picker_entry_{name}");
-                    for (item, folder, entry, target, save_as) in [
-                        ("upload_file", source.to_str().unwrap(), "picker_entry_source.bin", remote_dir.as_str(), name.as_str()),
-                        ("download_file", remote_dir.as_str(), remote_entry.as_str(), destination.to_str().unwrap(), "received.bin"),
+                    let send_key = |ctx: &mut warpui::AppContext, stroke| {
+                        assert!(ctx.simulate_window_event(key(stroke), deferred, ctx.presenter(deferred).unwrap()));
+                    };
+                    for (item, file, target, save_as) in [
+                        ("upload_file", source.join("source.bin"), remote_dir.as_str(), name.as_str()),
+                        ("download_file", std::path::Path::new(&remote_dir).join(&name), destination.to_str().unwrap(), "received.bin"),
                     ] {
+                        let upload = item == "upload_file";
                         app.update(|ctx| {
-                            let element = if item == "upload_file" { workspace } else { "pane_0" };
+                            let element = if upload { workspace } else { "pane_0" };
                             let center = ctx.element_position_by_id_at_last_frame(deferred, element).unwrap().center();
-                            right(ctx, deferred, center.x(), center.y(), item != "upload_file");
+                            right(ctx, deferred, center.x(), center.y(), !upload);
                         });
                         wait_until(item, || app.update(|ctx| visible(ctx, item))).await;
                         app.update(|ctx| {
@@ -702,26 +727,59 @@ pub fn run() -> anyhow::Result<()> {
                             choose(ctx, deferred, item);
                         });
                         wait_until("source browser", || app.update(|ctx| visible(ctx, "picker_go_to"))).await;
-                        app.update(|ctx| choose(ctx, deferred, "picker_go_to"));
+                        app.update(|ctx| send_key(ctx, "cmd-l"));
                         wait_until("source location input", || app.update(|ctx| visible(ctx, "picker_location_input"))).await;
-                        app.update(|ctx| picker_type(ctx, deferred, folder));
-                        wait_until(entry, || app.update(|ctx| visible(ctx, entry))).await;
-                        app.update(|ctx| choose(ctx, deferred, entry));
-                        wait_until("Next", || app.update(|ctx| visible(ctx, "picker_primary"))).await;
-                        app.update(|ctx| choose(ctx, deferred, "picker_primary"));
+                        app.update(|ctx| picker_type(ctx, deferred, file.to_str().unwrap()));
+                        wait_until("Next after entering a file path", || app.update(|ctx| visible(ctx, "picker_primary"))).await;
+                        if upload {
+                            app.update(|ctx| send_key(ctx, "enter"));
+                        } else {
+                            let entry = format!("picker_entry_{}", file.file_name().unwrap().to_str().unwrap());
+                            app.update(|ctx| {
+                                let pos = ctx.element_position_by_id_at_last_frame(deferred, &entry).unwrap().center();
+                                click_with_count(ctx, deferred, pos.x(), pos.y(), 2);
+                            });
+                        }
                         wait_until("destination browser", || app.update(|ctx| visible(ctx, "transfer_filename"))).await;
-                        app.update(|ctx| choose(ctx, deferred, "picker_go_to"));
+                        app.update(|ctx| send_key(ctx, "cmd-l"));
                         wait_until("destination location input", || app.update(|ctx| visible(ctx, "picker_location_input"))).await;
                         app.update(|ctx| picker_type(ctx, deferred, target));
                         wait_until("destination filename", || app.update(|ctx| visible(ctx, "transfer_filename"))).await;
+                        if !upload {
+                            app.update(|ctx| {
+                                assert!(visible(ctx, "picker_entry_finished"));
+                                send_key(ctx, "down");
+                                send_key(ctx, "enter");
+                            });
+                            wait_until("the selected destination subfolder", || app.update(|ctx| {
+                                visible(ctx, "transfer_filename") && visible(ctx, "picker_entry_archive")
+                            })).await;
+                            app.update(|ctx| send_key(ctx, "tab"));
+                        }
                         app.update(|ctx| {
-                            ctx.simulate_window_event(key("cmd-a"), deferred, ctx.presenter(deferred).unwrap());
-                            picker_type(ctx, deferred, save_as);
-                            if item == "upload_file" {
+                            send_key(ctx, "cmd-a");
+                            ctx.simulate_window_event(Event::TypedCharacters { chars: save_as.into() }, deferred, ctx.presenter(deferred).unwrap());
+                        });
+                        if !upload && let Some(path) = std::env::var_os("FTERM_TRANSFER_FRAME") {
+                            let (tx, rx) = async_channel::bounded(1);
+                            app.update(|ctx| {
+                                ctx.windows().platform_window(deferred).unwrap().as_ctx().request_frame_capture(
+                                    Box::new(move |frame| tx.try_send(frame).unwrap())
+                                );
+                                ctx.invalidate_all_views();
+                            });
+                            wait().await;
+                            let mut frame = rx.try_recv().expect("transfer picker frame");
+                            frame.ensure_rgba();
+                            image::save_buffer(path, &frame.data, frame.width, frame.height, image::ColorType::Rgba8).unwrap();
+                        }
+                        app.update(|ctx| {
+                            send_key(ctx, "enter");
+                            if upload {
                                 ctx.windows().close_window(deferred, TerminationMode::Cancellable);
                             }
                         });
-                        if item == "upload_file" {
+                        if upload {
                             wait_until("close confirmation", || app.update(|ctx| visible(ctx, "close_cancel"))).await;
                             app.update(|ctx| ctx.simulate_window_event(key("enter"), deferred, ctx.presenter(deferred).unwrap()));
                         }
@@ -729,8 +787,8 @@ pub fn run() -> anyhow::Result<()> {
                         app.update(|ctx| choose(ctx, deferred, "picker_done"));
                         wait_until("picker dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
                     }
-                    assert_eq!(std::fs::read(destination.join("received.bin")).unwrap(), payload);
-                    println!("SSH file picker: renamed upload and download preserved the complete file");
+                    assert_eq!(std::fs::read(finished.join("received.bin")).unwrap(), payload);
+                    println!("SSH file picker: keyboard navigation and renamed upload/download preserved the complete file");
                 }
             }
             app.update(|ctx| {

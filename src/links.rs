@@ -42,6 +42,7 @@ pub(super) struct Hover {
     check: Option<RemoteCheck>,
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct RemotePath {
     pub path: String,
     pub confirmed_file: bool,

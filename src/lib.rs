@@ -96,7 +96,7 @@ enum Action {
     BrowseDirectory,
     DropDirectory(Vec<String>),
     Picker(picker::Action),
-    TransferFile(WorkspaceId, sftp::Direction, Option<String>),
+    TransferFile(WorkspaceId, sftp::Direction, Option<links::RemotePath>),
     OpenInHome,
     InputPointer(Option<FormField>, input::Pointer),
     ToggleWorkspace(WorkspaceId),
@@ -1733,12 +1733,7 @@ impl Workspace {
         let Some(input) = self.active_input() else {
             return false;
         };
-        let command = if cfg!(target_os = "macos") {
-            k.cmd && !k.ctrl
-        } else {
-            k.ctrl && !k.cmd
-        } && !k.alt
-            && !k.meta;
+        let command = shortcuts::is_text_shortcut(k);
         let changed = match key {
             "a" if command => {
                 input.select_all();
@@ -2196,14 +2191,12 @@ impl TypedActionView for Workspace {
             match action {
                 Action::Key(key, _) => {
                     if !self.input_key(key, &key.key.to_ascii_lowercase(), ctx) {
-                        self.picker_key(&key.key, ctx);
+                        self.picker_key(key, ctx);
                     }
                 }
                 Action::InputPointer(_, pointer) => {
-                    if let Some(input) = self.active_input() {
-                        input.pointer(*pointer);
-                        self.marked.clear();
-                    }
+                    self.panel.picker.as_mut().unwrap().point_input(*pointer);
+                    self.marked.clear();
                 }
                 Action::Text(text) => {
                     if let Some(input) = self.active_input() {
@@ -2217,7 +2210,7 @@ impl TypedActionView for Workspace {
                 }
                 Action::CopyText(text) => copy_text(ctx, text),
                 Action::Picker(action) => self.picker_action(action, ctx),
-                Action::Dismiss => self.picker_key("escape", ctx),
+                Action::Dismiss => self.picker_action(&picker::Action::Dismiss, ctx),
                 _ => return,
             }
             ctx.notify();
@@ -2248,7 +2241,7 @@ impl TypedActionView for Workspace {
                 self.browse_directory(ctx);
             }
             Action::TransferFile(workspace, direction, ref preset) => {
-                self.begin_transfer(workspace, direction, preset.as_deref(), ctx);
+                self.begin_transfer(workspace, direction, preset.as_ref(), ctx);
             }
             Action::OpenInHome => {
                 if let Some(request) = self.panel.retry.take() {

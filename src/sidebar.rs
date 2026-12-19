@@ -2869,7 +2869,7 @@ impl Workspace {
     fn transfer_items(
         &self,
         workspace: WorkspaceId,
-        suggested_path: Option<&str>,
+        suggested_path: Option<&crate::links::RemotePath>,
     ) -> [Box<dyn Element>; 2] {
         use crate::sftp::Direction;
 
@@ -2880,7 +2880,7 @@ impl Workspace {
                 "Download File…",
                 "download_file",
                 Direction::Download,
-                suggested_path.map(str::to_owned),
+                suggested_path.cloned(),
             ),
         ]
         .map(|(index, title, id, direction, path)| {
@@ -2938,7 +2938,7 @@ impl Workspace {
                 Action::TransferFile(
                     workspace,
                     crate::sftp::Direction::Download,
-                    Some(file.path.clone()),
+                    Some(file.clone()),
                 ),
             ));
         }
@@ -2980,9 +2980,7 @@ impl Workspace {
         }
         if let Some(workspace) = ssh_workspace {
             col.add_child(self.session_divider());
-            let suggested_path = path
-                .filter(|path| !path.confirmed_file)
-                .map(|path| path.path.as_str());
+            let suggested_path = path.filter(|path| !path.confirmed_file);
             for item in self.transfer_items(workspace, suggested_path) {
                 col.add_child(item);
             }

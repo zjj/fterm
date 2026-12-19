@@ -10,12 +10,20 @@ use async_channel::Sender;
 use async_process::Command;
 use futures_lite::io::AsyncWriteExt;
 use uuid::Uuid;
-use warpui::{ViewContext, r#async::FutureExt, elements::*, text_layout::ClipConfig};
+use warpui::{
+    ViewContext,
+    r#async::FutureExt,
+    elements::*,
+    keymap::Keystroke,
+    text_layout::{ClipConfig, ClipDirection},
+};
 
 use crate::{
     Input, Workspace,
-    input::FormField,
+    input::{FormField, Pointer},
+    links::RemotePath,
     sftp::{Direction, Outcome, Progress},
+    shortcuts::is_text_shortcut,
     sidebar::CopyableText,
     ssh,
     workspace::{self, WorkspaceId},
@@ -24,9 +32,11 @@ use crate::{
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
     Cancel,
+    Dismiss,
     Back,
     Open(String),
     Choose(String),
+    OpenFile(String),
     Location,
     Go,
     Hidden,
@@ -71,7 +81,7 @@ struct Transfer {
     workspace: WorkspaceId,
     transport: ssh::Transport,
     direction: Direction,
-    start_dir: String,
+    destination_dir: String,
     destination: Option<Destination>,
 }
 
@@ -86,6 +96,14 @@ impl Transfer {
             Direction::Download => "Download",
         }
     }
+
+    fn path_label(&self, path: &str, remote: bool) -> String {
+        if remote {
+            format!("{}:{path}", self.transport.host())
+        } else {
+            path.to_owned()
+        }
+    }
 }
 
 pub(crate) struct Picker {
@@ -97,6 +115,7 @@ pub(crate) struct Picker {
     path: String,
     selected: Option<String>,
     location: Option<Input>,
+    filename_focused: bool,
     feedback: Option<String>,
     hidden: bool,
     state: State,
@@ -117,6 +136,7 @@ impl Picker {
             path,
             selected: None,
             location: None,
+            filename_focused: false,
             feedback: None,
             hidden: false,
             state: State::Loading,
@@ -141,21 +161,111 @@ impl Picker {
             .is_some_and(|t| t.destination.is_none())
     }
 
-    fn selected_file(&self) -> Option<&str> {
-        let name = self.selected.as_deref()?;
-        let State::Ready(entries) = &self.state else {
-            return None;
+    fn visible_entries(&self) -> impl DoubleEndedIterator<Item = &(Entry, MouseStateHandle)> {
+        let entries = match &self.state {
+            State::Ready(entries) => entries.as_slice(),
+            _ => &[],
         };
         entries
             .iter()
-            .any(|(entry, _)| matches!(entry, Entry::File(file) if file == name))
-            .then_some(name)
+            .filter(|(entry, _)| self.hidden || !entry.name().starts_with('.'))
+    }
+
+    fn selected_entry(&self) -> Option<&Entry> {
+        let name = self.selected.as_deref()?;
+        self.visible_entries()
+            .find_map(|(entry, _)| (entry.name() == name).then_some(entry))
+    }
+
+    fn selected_file(&self) -> Option<&str> {
+        match self.selected_entry()? {
+            Entry::File(name) => Some(name),
+            Entry::Folder(_) => None,
+        }
+    }
+
+    fn move_selection(&mut self, down: bool) {
+        let next = {
+            let current = self.selected_entry().map(Entry::name);
+            let mut names = self.visible_entries().map(|(entry, _)| entry.name());
+            match (current, down) {
+                (Some(current), true) => names
+                    .find(|name| *name == current)
+                    .and_then(|_| names.next()),
+                (Some(current), false) => names
+                    .rfind(|name| *name == current)
+                    .and_then(|_| names.next_back()),
+                (None, true) => names.next(),
+                (None, false) => names.next_back(),
+            }
+            .map(str::to_owned)
+        };
+        if let Some(name) = next {
+            self.selected = Some(name);
+        }
+        self.filename_focused = false;
+        self.reveal_selection();
+    }
+
+    fn reveal_selection(&self) {
+        if let Some(entry) = self.selected_entry() {
+            self.scroll.scroll_to_position(ScrollTarget {
+                position_id: format!("picker_entry_{}", entry.name()),
+                mode: ScrollToPositionMode::FullyIntoView,
+            });
+        }
+    }
+
+    fn child_path(&self, name: &str) -> String {
+        Path::new(&self.path)
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn parent_action(&self) -> Option<Action> {
+        let parent = Path::new(&self.path).parent().filter(|p| p.is_absolute())?;
+        Some(Action::Open(parent.to_str()?.to_owned()))
+    }
+
+    fn return_action(&self) -> Action {
+        if self.location.is_some() {
+            Action::Go
+        } else if matches!(self.state, State::Complete { .. }) {
+            Action::Cancel
+        } else if !self.filename_focused
+            && let Some(Entry::Folder(name)) = self.selected_entry()
+        {
+            Action::Open(self.child_path(name))
+        } else {
+            Action::Select
+        }
+    }
+
+    fn target_path(&self) -> Option<String> {
+        let name = self
+            .transfer
+            .as_ref()?
+            .destination
+            .as_ref()?
+            .filename
+            .as_str();
+        valid_name(name).then(|| self.child_path(name))
+    }
+
+    pub fn point_input(&mut self, pointer: Pointer) {
+        if self.location.is_none() {
+            self.filename_focused = true;
+        }
+        if let Some(input) = self.input() {
+            input.pointer(pointer);
+        }
     }
 
     pub fn input(&mut self) -> Option<&mut Input> {
         if self.location.is_some() {
             self.location.as_mut()
-        } else if matches!(self.state, State::Ready(_)) {
+        } else if self.filename_focused && matches!(self.state, State::Ready(_)) {
             Some(&mut self.transfer.as_mut()?.destination.as_mut()?.filename)
         } else {
             None
@@ -168,12 +278,25 @@ impl Picker {
         self.hidden = selected.as_ref().is_some_and(|name| name.starts_with('.'));
         self.selected = selected;
         self.location = None;
+        self.filename_focused = self
+            .transfer
+            .as_ref()
+            .is_some_and(|t| t.destination.is_some());
         self.feedback = None;
         self.transport = self
             .transfer
             .as_ref()
             .filter(|t| t.is_remote_side())
             .map(|t| t.transport.clone());
+    }
+
+    fn set_source(&mut self, source: String, name: &str) {
+        let mut filename = Input::from(name);
+        filename.select_all();
+        let transfer = self.transfer.as_mut().unwrap();
+        transfer.destination = Some(Destination { source, filename });
+        let path = transfer.destination_dir.clone();
+        self.change_side(path, None);
     }
 }
 
@@ -200,6 +323,13 @@ fn initial_directory(value: &str) -> Result<PathBuf> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Listing {
+    path: String,
+    selected: Option<String>,
+    entries: Vec<Entry>,
+}
+
 // Keep the command constant: the requested path is data on stdin, never shell source.
 const LIST: &str = r#"sh -c '
 IFS= read -r mode && IFS= read -r dir || exit 1
@@ -209,9 +339,15 @@ case "$dir" in
     /*) ;;
     *) exit 1 ;;
 esac
+selected=
+if [ "$mode" = files ] && [ -f "$dir" ]; then
+    selected=${dir##*/}
+    dir=${dir%/*}
+    dir=${dir:-/}
+fi
 cd -P "$dir" || exit 1
 if ! [ -r . ]; then echo "Permission denied" >&2; exit 1; fi
-printf "\000%s\000" "$PWD"
+printf "\000%s\000%s\000" "$PWD" "$selected"
 for entry in ./* ./.[!.]* ./..?*; do
     if [ -d "$entry" ]; then printf "d%s\000" "${entry#./}"
     elif [ "$mode" = files ] && [ -f "$entry" ]; then printf "f%s\000" "${entry#./}"
@@ -219,11 +355,7 @@ for entry in ./* ./.[!.]* ./..?*; do
 done
 '"#;
 
-async fn list_remote(
-    mut command: Command,
-    path: &str,
-    files: bool,
-) -> Result<(String, Vec<Entry>)> {
+async fn list_remote(mut command: Command, path: &str, files: bool) -> Result<Listing> {
     ensure!(!path.chars().any(char::is_control), "Invalid folder name.");
     let mut child = command
         .arg(LIST)
@@ -253,6 +385,11 @@ async fn list_remote(
         cwd.starts_with('/') && !cwd.chars().any(char::is_control),
         "Invalid remote directory."
     );
+    let selected = std::str::from_utf8(fields.next().context("Missing remote selection.")?)?;
+    ensure!(
+        selected.is_empty() || (files && valid_name(selected)),
+        "Invalid remote file name."
+    );
     let mut entries: Vec<_> = fields
         .filter_map(|bytes| {
             let (kind, name) = bytes.split_first()?;
@@ -268,17 +405,34 @@ async fn list_remote(
         })
         .collect();
     entries.sort();
-    Ok((cwd.to_owned(), entries))
+    Ok(Listing {
+        path: cwd.to_owned(),
+        selected: (!selected.is_empty()).then(|| selected.to_owned()),
+        entries,
+    })
 }
 
 fn valid_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.contains('/') && !name.chars().any(char::is_control)
 }
 
-fn list_local(path: &str, files: bool) -> Result<(String, Vec<Entry>)> {
+fn list_local(path: &str, files: bool) -> Result<Listing> {
     let path = local_path(path)?;
+    let (path, selected) = if files && path.is_file() {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Invalid file name.")?;
+        ensure!(valid_name(name), "Invalid file name.");
+        (
+            path.parent().context("Missing source folder.")?,
+            Some(name.to_owned()),
+        )
+    } else {
+        (path.as_path(), None)
+    };
     let path =
-        fs::canonicalize(&path).with_context(|| format!("Cannot open {}.", path.display()))?;
+        fs::canonicalize(path).with_context(|| format!("Cannot open {}.", path.display()))?;
     ensure!(path.is_dir(), "{} is not a folder.", path.display());
     let mut entries = Vec::new();
     for entry in fs::read_dir(&path).with_context(|| format!("Cannot list {}.", path.display()))? {
@@ -302,7 +456,11 @@ fn list_local(path: &str, files: bool) -> Result<(String, Vec<Entry>)> {
         .to_str()
         .context("Folder path is not valid UTF-8.")?
         .to_owned();
-    Ok((path, entries))
+    Ok(Listing {
+        path,
+        selected,
+        entries,
+    })
 }
 
 impl Workspace {
@@ -310,7 +468,7 @@ impl Workspace {
         &mut self,
         workspace: WorkspaceId,
         direction: Direction,
-        preset: Option<&str>,
+        preset: Option<&RemotePath>,
         ctx: &mut ViewContext<Self>,
     ) {
         let transport = match self.panel.transport(workspace) {
@@ -329,17 +487,30 @@ impl Workspace {
             .as_deref()
             .unwrap_or("~")
             .to_owned();
-        let initial = preset.and_then(|path| {
-            let path = Path::new(path);
-            Some((
-                path.parent()?.to_str()?.to_owned(),
-                path.file_name()?.to_str()?.to_owned(),
+        let initial = preset.and_then(|preset| {
+            let path = Path::new(&preset.path);
+            let name = path.file_name()?.to_str()?;
+            (path.is_absolute() && valid_name(name)).then_some((
+                preset,
+                path.parent()?.to_str()?,
+                name,
             ))
         });
         let (path, selected) = match (direction, initial) {
-            (Direction::Download, Some((path, name))) => (path, Some(name)),
+            (Direction::Download, Some((_, path, name))) => {
+                (path.to_owned(), Some(name.to_owned()))
+            }
             (Direction::Download, None) => (start_dir.clone(), None),
             (Direction::Upload, _) => ("~".into(), None),
+        };
+        let destination_dir = match direction {
+            Direction::Upload => start_dir,
+            Direction::Download
+                if std::env::home_dir().is_some_and(|home| home.join("Downloads").is_dir()) =>
+            {
+                "~/Downloads".into()
+            }
+            Direction::Download => "~".into(),
         };
         self.panel.cancel();
         self.find = None;
@@ -356,9 +527,14 @@ impl Workspace {
             workspace,
             transport,
             direction,
-            start_dir,
+            destination_dir,
             destination: None,
         });
+        if direction == Direction::Download
+            && let Some((preset, _, name)) = initial.filter(|(preset, _, _)| preset.confirmed_file)
+        {
+            picker.set_source(preset.path.clone(), name);
+        }
         self.panel.picker = Some(picker);
         self.load_directory(ctx);
         ctx.notify();
@@ -465,23 +641,25 @@ impl Workspace {
                 };
                 picker.scroll = Default::default();
                 picker.state = match result {
-                    Ok((path, names)) => {
-                        picker.path = path;
+                    Ok(listing) => {
+                        picker.path = listing.path;
+                        if let Some(name) = listing.selected {
+                            picker.hidden |= name.starts_with('.');
+                            picker.selected = Some(name);
+                        }
                         State::Ready(
-                            names
+                            listing
+                                .entries
                                 .into_iter()
-                                .map(|name| (name, Default::default()))
+                                .map(|entry| (entry, Default::default()))
                                 .collect(),
                         )
                     }
                     Err(err) => State::Error(format!("{err:#}")),
                 };
                 if matches!(picker.state, State::Ready(_)) && picker.choosing_file() {
-                    if let Some(name) = picker.selected_file() {
-                        picker.scroll.scroll_to_position(ScrollTarget {
-                            position_id: format!("picker_entry_{name}"),
-                            mode: ScrollToPositionMode::FullyIntoView,
-                        });
+                    if picker.selected_file().is_some() {
+                        picker.reveal_selection();
                     } else if picker.selected.take().is_some() {
                         picker.feedback = Some(
                             "The suggested path is not an available file. Choose a file to continue."
@@ -509,13 +687,15 @@ impl Workspace {
             return;
         };
         match action {
-            Action::Cancel => {
-                if let State::Copying { cancel, .. } = &picker.state {
+            Action::Cancel | Action::Dismiss => {
+                if matches!(action, Action::Dismiss) && picker.location.take().is_some() {
+                    picker.feedback = None;
+                } else if let State::Copying { cancel, .. } = &picker.state {
                     cancel.close();
                 } else {
                     self.panel.picker = None;
-                    self.marked.clear();
                 }
+                self.marked.clear();
             }
             _ if matches!(picker.state, State::Copying { .. } | State::Complete { .. }) => return,
             Action::Back => {
@@ -543,6 +723,7 @@ impl Workspace {
                 picker.selected = None;
                 picker.location = None;
                 picker.feedback = None;
+                self.marked.clear();
                 self.load_directory(ctx);
             }
             Action::Location => {
@@ -562,16 +743,27 @@ impl Workspace {
                     let open = Action::Open(path.to_owned());
                     self.picker_action(&open, ctx);
                 } else {
-                    picker.feedback =
-                        Some("Enter an absolute folder path or a path starting with ~/.".into());
+                    let kind = if picker.choosing_file() {
+                        "file or folder"
+                    } else {
+                        "folder"
+                    };
+                    picker.feedback = Some(format!(
+                        "Enter an absolute {kind} path or a path starting with ~/."
+                    ));
                 }
             }
-            Action::Choose(name) => {
+            Action::Choose(name) | Action::OpenFile(name) if picker.choosing_file() => {
                 picker.selected = Some(name.clone());
                 picker.location = None;
                 picker.feedback = None;
                 self.marked.clear();
+                if matches!(action, Action::OpenFile(_)) {
+                    self.select_transfer_path(ctx);
+                    return;
+                }
             }
+            Action::Choose(_) | Action::OpenFile(_) => return,
             Action::Retry => {
                 if !picker.is_transfer() && picker.private.is_none() {
                     let transport = self
@@ -586,6 +778,7 @@ impl Workspace {
             Action::Hidden => {
                 picker.hidden = !picker.hidden;
                 picker.scroll = Default::default();
+                picker.reveal_selection();
             }
             Action::Select => {
                 if matches!(picker.state, State::Ready(_)) {
@@ -612,27 +805,10 @@ impl Workspace {
     fn select_transfer_path(&mut self, ctx: &mut ViewContext<Self>) {
         let picker = self.panel.picker.as_mut().unwrap();
         if picker.choosing_file() {
-            let Some(name) = picker.selected_file() else {
+            let Some(name) = picker.selected_file().map(str::to_owned) else {
                 return;
             };
-            let source = Path::new(&picker.path)
-                .join(name)
-                .to_string_lossy()
-                .into_owned();
-            let mut filename = Input::from(name);
-            filename.select_all();
-            let transfer = picker.transfer.as_mut().unwrap();
-            let path = match transfer.direction {
-                Direction::Upload => transfer.start_dir.clone(),
-                Direction::Download
-                    if std::env::home_dir().is_some_and(|home| home.join("Downloads").is_dir()) =>
-                {
-                    "~/Downloads".into()
-                }
-                Direction::Download => "~".into(),
-            };
-            transfer.destination = Some(Destination { source, filename });
-            picker.change_side(path, None);
+            picker.set_source(picker.child_path(&name), &name);
             self.load_directory(ctx);
         } else {
             self.copy_file(ctx);
@@ -646,11 +822,9 @@ impl Workspace {
         let transfer = picker.transfer.as_ref().unwrap();
         let destination = transfer.destination.as_ref().unwrap();
         let request = (|| {
-            let name = destination.filename.as_str();
-            ensure!(
-                valid_name(name),
-                "Enter a file name without slashes or control characters."
-            );
+            let target = picker
+                .target_path()
+                .context("Enter a file name without slashes or control characters.")?;
             let transport = self
                 .panel
                 .transport(transfer.workspace)
@@ -660,17 +834,10 @@ impl Workspace {
                 .context(
                     "The SSH connection changed. Close this picker and start the transfer again.",
                 )?;
-            let target = Path::new(&picker.path)
-                .join(name)
-                .to_string_lossy()
-                .into_owned();
-            let (local, remote, display) = match transfer.direction {
-                Direction::Upload => (
-                    destination.source.clone(),
-                    target.clone(),
-                    format!("{}:{target}", transport.host()),
-                ),
-                Direction::Download => (target.clone(), destination.source.clone(), target),
+            let display = transfer.path_label(&target, transfer.is_remote_side());
+            let (local, remote) = match transfer.direction {
+                Direction::Upload => (destination.source.clone(), target),
+                Direction::Download => (target, destination.source.clone()),
             };
             Ok::<_, anyhow::Error>((transport, transfer.direction, local, remote, display))
         })();
@@ -737,45 +904,66 @@ impl Workspace {
         );
     }
 
-    pub(crate) fn picker_key(&mut self, key: &str, ctx: &mut ViewContext<Self>) {
-        let location = self
-            .panel
-            .picker
-            .as_ref()
-            .is_some_and(|p| p.location.is_some());
-        match key {
-            "escape" if location => self.picker_action(&Action::Location, ctx),
-            "escape" => self.picker_action(&Action::Cancel, ctx),
-            "enter" | "numpadenter" if location => self.picker_action(&Action::Go, ctx),
-            "enter" | "numpadenter" => {
-                let action = if self
-                    .panel
-                    .picker
-                    .as_ref()
-                    .is_some_and(|p| matches!(p.state, State::Complete { .. }))
-                {
-                    Action::Cancel
-                } else {
-                    Action::Select
-                };
-                self.picker_action(&action, ctx);
+    pub(crate) fn picker_key(&mut self, key: &Keystroke, ctx: &mut ViewContext<Self>) {
+        let picker = self.panel.picker.as_mut().unwrap();
+        let browsing = picker.is_transfer()
+            && matches!(picker.state, State::Ready(_))
+            && picker.location.is_none()
+            && !(key.cmd || key.ctrl || key.alt || key.meta);
+        let action = match key.key.as_str() {
+            "escape" => Action::Dismiss,
+            "enter" | "numpadenter" => picker.return_action(),
+            "l" | "L" if picker.is_transfer() && is_text_shortcut(key) && !key.shift => {
+                if let Some(location) = &mut picker.location {
+                    location.select_all();
+                    self.marked.clear();
+                    return;
+                }
+                Action::Location
             }
-            _ => {}
-        }
+            "up" | "down" if browsing && !key.shift => {
+                picker.move_selection(key.key == "down");
+                self.marked.clear();
+                return;
+            }
+            "tab" if browsing && !picker.choosing_file() => {
+                picker.filename_focused = !picker.filename_focused;
+                self.marked.clear();
+                return;
+            }
+            "backspace" if browsing && !picker.filename_focused && !key.shift => {
+                let Some(action) = picker.parent_action() else {
+                    return;
+                };
+                action
+            }
+            _ => return,
+        };
+        self.picker_action(&action, ctx);
     }
 
     pub(crate) fn picker_view(&self) -> Box<dyn Element> {
         let picker = self.panel.picker.as_ref().unwrap();
         let colors = self.colors;
         let ui = self.ui;
-        let button = |mouse: &MouseStateHandle, label: String, action: Action| {
+        let control = |mouse: &MouseStateHandle, label: String, action: Action, selected: bool| {
             let primary = matches!(action, Action::Select | Action::Retry | Action::Go);
             Hoverable::new(mouse.clone(), move |state| {
-                let alpha = if state.is_hovered() { 32 } else { 12 };
+                let alpha = if selected {
+                    48
+                } else if state.is_hovered() {
+                    32
+                } else {
+                    12
+                };
                 Container::new(
                     Text::new_inline(label, ui, 13.)
                         .with_clip(ClipConfig::ellipsis())
-                        .with_color(if primary { colors.accent } else { colors.fg })
+                        .with_color(if primary || selected {
+                            colors.accent
+                        } else {
+                            colors.fg
+                        })
                         .copyable(),
                 )
                 .with_horizontal_padding(8.)
@@ -787,7 +975,9 @@ impl Workspace {
             .on_click(move |ctx, _, _| {
                 ctx.dispatch_typed_action(crate::Action::Picker(action.clone()))
             })
-            .finish()
+        };
+        let button = |mouse: &MouseStateHandle, label: String, action: Action| {
+            control(mouse, label, action, false).finish()
         };
         let message = |value: String| {
             Text::new(value, ui, 13.)
@@ -853,21 +1043,54 @@ impl Workspace {
         );
         if browsing && let Some(transfer) = transfer {
             let side = if transfer.is_remote_side() {
-                "remote"
+                transfer.transport.host()
             } else {
-                "local"
+                "This computer"
             };
-            let step = if let Some(dest) = &transfer.destination {
-                format!(
-                    "2 of 2 · Choose a {side} destination folder\nSource: {}",
-                    dest.source
-                )
+            let step = if transfer.destination.is_some() {
+                "Destination"
             } else {
-                format!("1 of 2 · Choose a {side} file")
+                "Choose a file"
             };
-            body.add_child(message(step));
+            body.add_child(message(format!("{step} · {side}")));
+            if let Some(dest) = &transfer.destination {
+                let source = transfer.path_label(&dest.source, !transfer.is_remote_side());
+                body.add_child(
+                    Flex::row()
+                        .with_spacing(6.)
+                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                        .with_child(message("Source:".into()))
+                        .with_child(
+                            Expanded::new(
+                                1.,
+                                Text::new_inline(source, ui, 13.)
+                                    .with_clip(ClipConfig {
+                                        direction: ClipDirection::Start,
+                                        ..ClipConfig::ellipsis()
+                                    })
+                                    .with_color(colors.muted)
+                                    .copyable(),
+                            )
+                            .finish(),
+                        )
+                        .with_child(
+                            SavePosition::new(
+                                button(back, "Change Source…".into(), Action::Back),
+                                "picker_change_source",
+                            )
+                            .for_single_frame()
+                            .finish(),
+                        )
+                        .finish(),
+                );
+            }
         }
         if let Some(path) = &picker.location {
+            body.add_child(message(if picker.choosing_file() {
+                "Enter or paste a file or folder path.".into()
+            } else {
+                "Enter or paste a folder path.".into()
+            }));
             body.add_child(
                 Flex::row()
                     .with_spacing(6.)
@@ -913,17 +1136,18 @@ impl Workspace {
             .with_overlayed_scrollbar()
             .finish();
             row.add_child(Expanded::new(1., scroll).finish());
-            if let Some(parent) = path.parent().filter(|p| p.is_absolute()) {
-                row.add_child(button(
-                    up,
-                    "↑ Up".into(),
-                    Action::Open(parent.to_string_lossy().into_owned()),
-                ));
+            if let Some(action) = picker.parent_action() {
+                row.add_child(button(up, "↑ Up".into(), action));
             }
             if transfer.is_some() {
+                let shortcut = if cfg!(target_os = "macos") {
+                    "⌘L"
+                } else {
+                    "Ctrl+L"
+                };
                 row.add_child(
                     SavePosition::new(
-                        button(location, "Go to…".into(), Action::Location),
+                        button(location, format!("Go to…  {shortcut}"), Action::Location),
                         "picker_go_to",
                     )
                     .for_single_frame()
@@ -941,43 +1165,32 @@ impl Workspace {
                 },
             )),
             State::Error(err) => list.add_child(message(err.clone())),
-            State::Ready(entries) => {
-                let mut empty = true;
-                for (entry, mouse) in entries {
+            State::Ready(_) => {
+                for (entry, mouse) in picker.visible_entries() {
                     let name = entry.name();
-                    if !picker.hidden && name.starts_with('.') {
-                        continue;
-                    }
-                    empty = false;
+                    let selected = picker.selected.as_deref() == Some(name);
                     let (label, action) = match entry {
-                        Entry::Folder(_) => (
-                            format!("{name}  ›"),
-                            Action::Open(
-                                Path::new(&picker.path)
-                                    .join(name)
-                                    .to_string_lossy()
-                                    .into_owned(),
-                            ),
-                        ),
-                        Entry::File(_) => (
-                            if picker.selected.as_deref() == Some(name) {
-                                format!("✓ {name}")
-                            } else {
-                                name.into()
-                            },
-                            Action::Choose(name.into()),
-                        ),
+                        Entry::Folder(_) => {
+                            (format!("{name}  ›"), Action::Open(picker.child_path(name)))
+                        }
+                        Entry::File(_) => (name.into(), Action::Choose(name.into())),
                     };
+                    let mut row = control(mouse, label, action, selected);
+                    if matches!(entry, Entry::File(_)) {
+                        let name = name.to_owned();
+                        row = row.on_double_click(move |ctx, _, _| {
+                            ctx.dispatch_typed_action(crate::Action::Picker(Action::OpenFile(
+                                name.clone(),
+                            )))
+                        });
+                    }
                     list.add_child(
-                        SavePosition::new(
-                            button(mouse, label, action),
-                            &format!("picker_entry_{name}"),
-                        )
-                        .for_single_frame()
-                        .finish(),
+                        SavePosition::new(row.finish(), &format!("picker_entry_{name}"))
+                            .for_single_frame()
+                            .finish(),
                     );
                 }
-                if empty {
+                if picker.visible_entries().next().is_none() {
                     list.add_child(message(if picker.choosing_file() {
                         "No files or subfolders".into()
                     } else {
@@ -1033,11 +1246,37 @@ impl Workspace {
                 Shrinkable::new(1., ConstrainedBox::new(scroll).with_height(208.).finish())
                     .finish(),
             );
-            if let Some(dest) = transfer.and_then(|t| t.destination.as_ref()) {
-                footer.add_child(button(back, "Back".into(), Action::Back));
-                if matches!(picker.state, State::Ready(_)) && picker.location.is_none() {
+            if let Some(transfer) = transfer
+                && matches!(picker.state, State::Ready(_))
+                && picker.location.is_none()
+            {
+                let hint = if transfer.destination.is_some() {
+                    "↑/↓ Browse folders · Tab Switch focus"
+                } else {
+                    "↑/↓ Select · Return Open or Next"
+                };
+                body.add_child(
+                    Text::new_inline(hint, ui, 11.)
+                        .with_color(colors.muted)
+                        .finish(),
+                );
+                if let Some(dest) = &transfer.destination {
                     body.add_child(message("File name".into()));
-                    body.add_child(input(&dest.filename, true, "transfer_filename"));
+                    body.add_child(input(
+                        &dest.filename,
+                        picker.filename_focused,
+                        "transfer_filename",
+                    ));
+                    let preview = picker.target_path().map_or_else(
+                        || "Enter a file name to see where it will be saved.".into(),
+                        |target| {
+                            format!(
+                                "Save as: {}",
+                                transfer.path_label(&target, transfer.is_remote_side())
+                            )
+                        },
+                    );
+                    body.add_child(message(preview));
                 }
             }
             if let Some(err) = &picker.feedback {
@@ -1151,13 +1390,14 @@ mod tests {
         std::fs::write(folder.join("file"), "").unwrap();
         assert_eq!(
             list_local(folder.to_str().unwrap(), false).unwrap(),
-            (
-                folder.to_string_lossy().into_owned(),
-                vec![
+            Listing {
+                path: folder.to_string_lossy().into_owned(),
+                selected: None,
+                entries: vec![
                     Entry::Folder("..hidden".into()),
                     Entry::Folder(".config".into())
-                ]
-            )
+                ],
+            }
         );
     }
 
@@ -1174,10 +1414,11 @@ mod tests {
         std::fs::write(folder.join("file"), "").unwrap();
         let mut command = shell();
         command.env("HOME", home);
-        let (cwd, names) = block_on(list_remote(command, &format!("~/{name}"), false)).unwrap();
-        assert_eq!(Path::new(&cwd), folder);
+        let listing = block_on(list_remote(command, &format!("~/{name}"), false)).unwrap();
+        assert_eq!(Path::new(&listing.path), folder);
+        assert_eq!(listing.selected, None);
         assert_eq!(
-            names,
+            listing.entries,
             [
                 Entry::Folder(name.into()),
                 Entry::Folder("..hidden".into()),
@@ -1203,11 +1444,57 @@ mod tests {
         fs::write(dir.path().join(name), b"").unwrap();
         let special = std::os::unix::net::UnixListener::bind(dir.path().join("socket")).unwrap();
         let expected = [Entry::Folder("folder".into()), Entry::File(name.into())];
-        assert_eq!(list_local(folder, true).unwrap().1, expected);
+        assert_eq!(list_local(folder, true).unwrap().entries, expected);
         assert_eq!(
-            block_on(list_remote(shell(), folder, true)).unwrap().1,
+            block_on(list_remote(shell(), folder, true))
+                .unwrap()
+                .entries,
             expected
         );
         drop(special);
+    }
+
+    #[test]
+    fn pasted_file_path_opens_its_parent_and_selects_its_literal_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let name = ".release ' [1] $HOME.bin";
+        let path = folder.join(name);
+        fs::write(&path, b"").unwrap();
+        let mut command = shell();
+        command.env("HOME", &folder);
+        let expected = Listing {
+            path: folder.to_str().unwrap().into(),
+            selected: Some(name.into()),
+            entries: vec![Entry::File(name.into())],
+        };
+        assert_eq!(list_local(path.to_str().unwrap(), true).unwrap(), expected);
+        assert_eq!(
+            block_on(list_remote(command, &format!("~/{name}"), true)).unwrap(),
+            expected
+        );
+        assert!(list_local(path.to_str().unwrap(), false).is_err());
+    }
+
+    #[test]
+    fn arrow_selection_skips_hidden_rows_and_return_opens_folders() {
+        let mut picker = Picker::new("/source".into(), None, None);
+        picker.state = State::Ready(
+            [
+                Entry::Folder(".hidden".into()),
+                Entry::Folder("build".into()),
+                Entry::File("notes.txt".into()),
+            ]
+            .into_iter()
+            .map(|entry| (entry, Default::default()))
+            .collect(),
+        );
+        picker.move_selection(true);
+        assert!(matches!(picker.return_action(), Action::Open(path) if path == "/source/build"));
+        picker.move_selection(true);
+        assert_eq!(picker.selected_file(), Some("notes.txt"));
+        assert!(matches!(picker.return_action(), Action::Select));
+        picker.move_selection(false);
+        assert!(matches!(picker.return_action(), Action::Open(path) if path == "/source/build"));
     }
 }

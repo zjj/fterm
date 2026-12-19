@@ -1,5 +1,14 @@
 use warpui::keymap::Keystroke;
 
+pub(super) fn is_text_shortcut(key: &Keystroke) -> bool {
+    let primary = if cfg!(target_os = "macos") {
+        key.cmd && !key.ctrl
+    } else {
+        key.ctrl && !key.cmd
+    };
+    primary && !key.alt && !key.meta
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum AppChord {
     Primary,
