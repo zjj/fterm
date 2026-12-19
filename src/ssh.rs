@@ -122,7 +122,7 @@ impl Config {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Transport {
     socket: String,
     host: String,
@@ -146,6 +146,10 @@ fn directory_command(path: &str, interactive: bool) -> String {
 }
 
 impl Transport {
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
     pub fn tmux_missing(&self) -> Result<bool> {
         // An SSH failure or a broken executable must not silently change the backend.
         let check = r#"command -v tmux >/dev/null && exit 1

@@ -82,6 +82,7 @@ pub(super) enum Menu {
     NewWorkspace,
     EditWorkspace(WorkspaceId),
     ChangeDirectory(WorkspaceId),
+    FileTransfer,
     CheckingDirectory(uuid::Uuid),
     DirectoryError(WorkspaceId),
     NewTmux(WorkspaceId),
@@ -303,6 +304,7 @@ pub struct Panel {
     form_inputs: [Input; FormField::ALL.len()],
     pub(super) field: FormField,
     pub(super) picker: Option<crate::picker::Picker>,
+    pub(super) terminal_file: Option<crate::links::RemotePath>,
     pub(super) preview: Option<(ssh::Config, ssh::Connection)>,
     pub(super) retry: Option<crate::Launch>,
     pub session_error: Option<String>,
@@ -336,6 +338,7 @@ impl Default for Panel {
             form_inputs: Default::default(),
             field: FormField::Name,
             picker: None,
+            terminal_file: None,
             preview: None,
             retry: None,
             session_error: None,
@@ -583,7 +586,11 @@ impl Panel {
         &self,
         id: WorkspaceId,
     ) -> Result<Option<ssh::Transport>, &'static str> {
-        let folder = self.folder(id);
+        let folder = self
+            .folders
+            .iter()
+            .find(|f| f.workspace.id == id)
+            .ok_or("SSH workspace is no longer available.")?;
         if folder.workspace.ssh.is_none() {
             return Ok(None);
         }
@@ -616,7 +623,14 @@ impl Panel {
         }
     }
     pub fn cancel(&mut self) {
-        self.picker = None;
+        if !self
+            .picker
+            .as_ref()
+            .is_some_and(crate::picker::Picker::is_transfer)
+        {
+            self.picker = None;
+        }
+        self.terminal_file = None;
         self.preview = None;
         self.retry = None;
         self.field = FormField::Name;
@@ -1559,6 +1573,12 @@ impl Workspace {
                     "Active"
                 };
                 col.add_child(label(format!("Session persistence: {status}")));
+                if matches!(self.panel.transport(id), Ok(Some(_))) {
+                    col.add_child(self.session_divider());
+                    for item in self.transfer_items(id, None) {
+                        col.add_child(item);
+                    }
+                }
                 if self.persistent {
                     col.add_child(self.session_divider());
                     col.add_child(item(
@@ -2591,12 +2611,19 @@ impl Workspace {
             Close::App { window: None, .. } => "Quit fterm?",
         };
         let detail = match target {
-            Close::App { save_failed, .. } => {
+            Close::App {
+                save_failed,
+                copying,
+                ..
+            } => {
                 let mut detail = format!(
                     "{count} local pane(s), {busy} with active or unknown jobs. Local terminals will not be restored; tmux sessions stay running."
                 );
                 if save_failed {
                     detail.push_str("\nWorkspace could not be saved; see stderr.");
+                }
+                if copying {
+                    detail.push_str("\nAn SSH file transfer is in progress. Closing may leave a temporary file.");
                 }
                 detail
             }
@@ -2839,7 +2866,43 @@ impl Workspace {
         col.finish()
     }
 
+    fn transfer_items(
+        &self,
+        workspace: WorkspaceId,
+        suggested_path: Option<&str>,
+    ) -> [Box<dyn Element>; 2] {
+        use crate::sftp::Direction;
+
+        [
+            (8, "Upload File…", "upload_file", Direction::Upload, None),
+            (
+                9,
+                "Download File…",
+                "download_file",
+                Direction::Download,
+                suggested_path.map(str::to_owned),
+            ),
+        ]
+        .map(|(index, title, id, direction, path)| {
+            SavePosition::new(
+                self.option(
+                    index,
+                    title,
+                    false,
+                    Action::TransferFile(workspace, direction, path),
+                ),
+                id,
+            )
+            .for_single_frame()
+            .finish()
+        })
+    }
+
     fn terminal_menu(&self, selected: bool) -> Box<dyn Element> {
+        let ssh_workspace = self
+            .workspace_id()
+            .filter(|&workspace| matches!(self.panel.transport(workspace), Ok(Some(_))));
+        let path = self.panel.terminal_file.as_ref();
         let mut col = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
@@ -2865,6 +2928,20 @@ impl Workspace {
             self.panel.right_paste,
             Action::RightPaste,
         ));
+        if let (Some(workspace), Some(file)) =
+            (ssh_workspace, path.filter(|path| path.confirmed_file))
+        {
+            col.add_child(self.option(
+                10,
+                "Download This File…",
+                false,
+                Action::TransferFile(
+                    workspace,
+                    crate::sftp::Direction::Download,
+                    Some(file.path.clone()),
+                ),
+            ));
+        }
         col.add_child(self.option(
             3,
             if cfg!(target_os = "macos") {
@@ -2900,6 +2977,15 @@ impl Workspace {
                 false,
                 Action::ClosePane(tab.focused),
             ));
+        }
+        if let Some(workspace) = ssh_workspace {
+            col.add_child(self.session_divider());
+            let suggested_path = path
+                .filter(|path| !path.confirmed_file)
+                .map(|path| path.path.as_str());
+            for item in self.transfer_items(workspace, suggested_path) {
+                col.add_child(item);
+            }
         }
         col.finish()
     }
@@ -2962,6 +3048,17 @@ impl Workspace {
             .panel
             .current_error()
             .map(|_| Menu::Error)
+            .or(self
+                .panel
+                .menu
+                .filter(|menu| matches!(menu, Menu::Confirm(..))))
+            .or_else(|| {
+                self.panel
+                    .picker
+                    .as_ref()
+                    .filter(|p| p.is_transfer())
+                    .map(|_| Menu::FileTransfer)
+            })
             .or(self.panel.menu)
         else {
             return stack.finish();
@@ -2991,6 +3088,7 @@ impl Workspace {
             | Menu::DirectoryError(_)
             | Menu::EditWorkspace(_)
             | Menu::ChangeDirectory(_)
+            | Menu::FileTransfer
             | Menu::NewTmux(_)
             | Menu::NameTab(_)
             | Menu::NameGroup(_) => (
@@ -3056,6 +3154,7 @@ impl Workspace {
                 Menu::Settings
                     | Menu::Confirm(..)
                     | Menu::Error
+                    | Menu::FileTransfer
                     | Menu::CheckingDirectory(_)
                     | Menu::DirectoryError(_)
             ) {
@@ -3077,7 +3176,11 @@ impl Workspace {
                         .finish(),
                 )
                 .prevent_interaction_with_other_elements()
-                .on_dismiss(|ctx, _| ctx.dispatch_typed_action(Action::Dismiss))
+                .on_dismiss(move |ctx, _| {
+                    if !matches!(menu, Menu::FileTransfer) {
+                        ctx.dispatch_typed_action(Action::Dismiss);
+                    }
+                })
                 .finish(),
                 position,
             )
@@ -3317,9 +3420,7 @@ impl Workspace {
         let colors = self.colors;
         let scale = self.prefs.sidebar_size.factor();
         if self.panel.hidden {
-            return Flex::column()
-                .with_child(self.sidebar_toggle())
-                .finish();
+            return Flex::column().with_child(self.sidebar_toggle()).finish();
         }
         let mut tree = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)

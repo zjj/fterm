@@ -139,7 +139,11 @@ Runtime errors such as SSH disconnections appear in a dialog. Drag to select tex
 
 Drag to select text, double-click to select a word, or double-click and drag to select whole words. Releasing the left mouse button copies the selected text to the clipboard. Middle-click to paste. If a program such as Vim has captured the mouse, hold `Shift` to select or paste in fterm.
 
-Hover over a link to check its actual target, then **⌘-click** on macOS or **Ctrl-click** on Linux to open it. HTTP, HTTPS, mailto and OSC 8 links are supported. Local workspaces also recognize existing files and directories, including `~/`, relative paths and `src/main.rs:42` (opens the file, not the line). SSH workspaces never open local paths. Hold `Shift` to select instead.
+Hover over a link to check its actual target, then **⌘-click** on macOS or **Ctrl-click** on Linux to open it. HTTP, HTTPS, mailto and OSC 8 links are supported. Local workspaces also recognize existing files and directories, including `~/`, relative paths and `src/main.rs:42` (opens the file, not the line). Hold `Shift` to select instead.
+
+In an fterm SSH workspace, hovering over a plain-text absolute path checks via SFTP whether it is a file on the configured host. Confirmed files are underlined and show `host:/path`; hovering alone never transfers or opens a file.
+
+Right-click a terminal or a connected SSH workspace to **Upload File…** or **Download File…**. In the terminal, both are grouped at the bottom of the menu. If the file under the pointer is underlined after hover, right-click for **Download This File…** near the top. If you right-click an absolute path before it's verified, **Download File…** can still preselect the file. Use the built-in picker to choose the source file and destination folder (**Go to…** accepts a pasted folder path), then optionally rename the file before confirming. Transfers reuse the SSH connection, show progress, support cancellation, and never overwrite an existing destination. This works in plain SSH terminals and remote tmux panes, not in manual or nested SSH sessions.
 
 On both platforms, press `Ctrl+B` followed by an arrow key to switch tmux panes, or press `Ctrl+B` followed by `%` or `"` to split right or down, respectively.
 

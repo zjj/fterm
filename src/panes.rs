@@ -137,6 +137,7 @@ impl PaneNode {
                 let focused = *id == tab.focused;
                 let terminal_input = workspace.find.is_none()
                     && workspace.panel.edit.is_none()
+                    && workspace.panel.picker.is_none()
                     && workspace.panel.menu.is_none();
                 let mut prefs = workspace.prefs.clone();
                 if let Some((size, cell)) = pane.zoom {
@@ -157,10 +158,11 @@ impl PaneNode {
                     },
                 );
                 let pane_id = *id;
-                let hit = workspace
-                    .link
-                    .as_ref()
-                    .filter(|h| h.pane == pane_id && workspace.panel.menu.is_none());
+                let hit = workspace.link.hit.as_ref().filter(|h| {
+                    h.pane == pane_id
+                        && workspace.panel.menu.is_none()
+                        && (h.is_openable() || h.unchanged(&pane.session))
+                });
                 grid.link = hit.cloned();
                 let grid = Hoverable::new(pane.pointer.clone(), |_| {
                     Clipped::new(grid.finish()).finish()

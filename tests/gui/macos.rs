@@ -43,6 +43,22 @@ fn choose(ctx: &mut warpui::AppContext, id: warpui::WindowId, name: &str) {
     click(ctx, id, pos.x(), pos.y());
 }
 
+async fn wait_until(expected: &str, mut ready: impl FnMut() -> bool) {
+    for _ in 0..100 {
+        if ready() {
+            return;
+        }
+        Timer::after(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {expected}");
+}
+
+fn picker_type(ctx: &mut warpui::AppContext, id: warpui::WindowId, text: &str) {
+    for event in [Event::TypedCharacters { chars: text.into() }, key("enter")] {
+        ctx.simulate_window_event(event, id, ctx.presenter(id).unwrap());
+    }
+}
+
 fn right(ctx: &mut warpui::AppContext, id: warpui::WindowId, x: f32, y: f32, shift: bool) {
     assert!(ctx.simulate_window_event(
         Event::RightMouseDown {
@@ -572,6 +588,79 @@ pub fn run() -> anyhow::Result<()> {
                     assert!(ctx.element_position_by_id_at_last_frame(deferred, "pane_0").is_some(),
                         "remote tmux was not restored after selecting the folder during SSH authentication");
                 });
+                let visible = |ctx: &mut warpui::AppContext, id| {
+                    ctx.element_position_by_id_at_last_frame(deferred, id).is_some()
+                };
+                let path_item = "option_10_Download This File…";
+                let split_item = "option_6_Split Pane Up";
+                let menu_y = |ctx: &mut warpui::AppContext, item| {
+                    ctx.element_position_by_id_at_last_frame(deferred, item)
+                        .unwrap_or_else(|| panic!("missing {item}")).origin().y()
+                };
+                let assert_transfer_footer = |ctx: &mut warpui::AppContext| {
+                    let split = menu_y(ctx, split_item);
+                    assert!(menu_y(ctx, "upload_file") > split, "upload should follow the pane actions");
+                    assert!(menu_y(ctx, "download_file") > split, "download should follow the pane actions");
+                };
+                let transfer_dir = std::env::var("FTERM_TEST_SSH_TRANSFER_DIR").ok();
+                if std::env::var("FTERM_TEST_SSH_HOVER").is_ok_and(|value| value == "1") {
+                    let hover = |ctx: &mut warpui::AppContext, over_path| {
+                        let bounds = ctx.element_position_by_id_at_last_frame(deferred, "pane_0").unwrap();
+                        let dx = if over_path { 4. } else { bounds.width() - 12. };
+                        let position = bounds.origin() + vec2f(dx, 5.);
+                        ctx.simulate_window_event(Event::MouseMoved {
+                            position, cmd: false, shift: false, is_synthetic: false,
+                        }, deferred, ctx.presenter(deferred).unwrap());
+                    };
+                    let has_tooltip = |ctx: &mut warpui::AppContext| {
+                        ctx.element_position_by_id_at_last_frame(deferred, "terminal_link").is_some()
+                    };
+                    app.update(|ctx| {
+                        hover(ctx, true);
+                        hover(ctx, false);
+                    });
+                    wait().await;
+                    assert!(!app.update(has_tooltip), "moving off the path left a stale tooltip");
+                    app.update(|ctx| hover(ctx, true));
+                    for _ in 0..15 {
+                        if app.update(has_tooltip) {
+                            break;
+                        }
+                        wait().await;
+                    }
+                    assert!(app.update(has_tooltip), "the remote file did not get a tooltip");
+                    app.update(|ctx| hover(ctx, false));
+                    wait().await;
+                    assert!(!app.update(has_tooltip), "the remote file tooltip did not clear");
+                    if transfer_dir.is_some() {
+                        for item in ["download_file", path_item] {
+                            let confirmed = item == path_item;
+                            if confirmed {
+                                app.update(|ctx| hover(ctx, true));
+                                wait_until("remote file tooltip", || app.update(has_tooltip)).await;
+                            }
+                            app.update(|ctx| {
+                                let position = ctx.element_position_by_id_at_last_frame(deferred, "pane_0")
+                                    .unwrap().origin() + vec2f(4., 5.);
+                                right(ctx, deferred, position.x(), position.y(), true);
+                            });
+                            wait_until(item, || app.update(|ctx| visible(ctx, item))).await;
+                            app.update(|ctx| {
+                                assert_transfer_footer(ctx);
+                                assert_eq!(visible(ctx, path_item), confirmed);
+                                if confirmed {
+                                    assert!(menu_y(ctx, path_item) < menu_y(ctx, split_item));
+                                }
+                                choose(ctx, deferred, item);
+                            });
+                            wait_until("a preselected source", || app.update(|ctx| visible(ctx, "picker_primary"))).await;
+                            app.update(|ctx| choose(ctx, deferred, "picker_primary"));
+                            wait_until("the preselected file's destination", || app.update(|ctx| visible(ctx, "transfer_filename"))).await;
+                            app.update(|ctx| ctx.simulate_window_event(key("escape"), deferred, ctx.presenter(deferred).unwrap()));
+                            wait_until("picker dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
+                        }
+                    }
+                }
                 if let Ok(marker) = std::env::var("FTERM_TEST_SSH_HISTORY") {
                     wait().await;
                     app.update(|ctx| {
@@ -580,6 +669,68 @@ pub fn run() -> anyhow::Result<()> {
                         }
                         assert_eq!(ctx.clipboard().read().plain_text, marker);
                     });
+                }
+                if let Some(remote_dir) = transfer_dir {
+                    let source = settings_dir.path().join("upload");
+                    let destination = settings_dir.path().join("download");
+                    std::fs::create_dir(&source).unwrap();
+                    std::fs::create_dir(&destination).unwrap();
+                    let name = format!("fterm-{} [copy].bin", uuid::Uuid::new_v4());
+                    let payload: Vec<u8> = (0..130_000).map(|i| (i % 251) as u8).collect();
+                    std::fs::write(source.join("source.bin"), &payload).unwrap();
+                    let workspace = "workspace_fterm-ws-000000000000002a";
+                    if !app.update(|ctx| visible(ctx, workspace)) {
+                        app.update(|ctx| choose(ctx, deferred, "sidebar_toggle"));
+                        wait_until(workspace, || app.update(|ctx| visible(ctx, workspace))).await;
+                    }
+                    let remote_entry = format!("picker_entry_{name}");
+                    for (item, folder, entry, target, save_as) in [
+                        ("upload_file", source.to_str().unwrap(), "picker_entry_source.bin", remote_dir.as_str(), name.as_str()),
+                        ("download_file", remote_dir.as_str(), remote_entry.as_str(), destination.to_str().unwrap(), "received.bin"),
+                    ] {
+                        app.update(|ctx| {
+                            let element = if item == "upload_file" { workspace } else { "pane_0" };
+                            let center = ctx.element_position_by_id_at_last_frame(deferred, element).unwrap().center();
+                            right(ctx, deferred, center.x(), center.y(), item != "upload_file");
+                        });
+                        wait_until(item, || app.update(|ctx| visible(ctx, item))).await;
+                        app.update(|ctx| {
+                            if item == "download_file" {
+                                assert_transfer_footer(ctx);
+                                assert!(!visible(ctx, path_item));
+                            }
+                            choose(ctx, deferred, item);
+                        });
+                        wait_until("source browser", || app.update(|ctx| visible(ctx, "picker_go_to"))).await;
+                        app.update(|ctx| choose(ctx, deferred, "picker_go_to"));
+                        wait_until("source location input", || app.update(|ctx| visible(ctx, "picker_location_input"))).await;
+                        app.update(|ctx| picker_type(ctx, deferred, folder));
+                        wait_until(entry, || app.update(|ctx| visible(ctx, entry))).await;
+                        app.update(|ctx| choose(ctx, deferred, entry));
+                        wait_until("Next", || app.update(|ctx| visible(ctx, "picker_primary"))).await;
+                        app.update(|ctx| choose(ctx, deferred, "picker_primary"));
+                        wait_until("destination browser", || app.update(|ctx| visible(ctx, "transfer_filename"))).await;
+                        app.update(|ctx| choose(ctx, deferred, "picker_go_to"));
+                        wait_until("destination location input", || app.update(|ctx| visible(ctx, "picker_location_input"))).await;
+                        app.update(|ctx| picker_type(ctx, deferred, target));
+                        wait_until("destination filename", || app.update(|ctx| visible(ctx, "transfer_filename"))).await;
+                        app.update(|ctx| {
+                            ctx.simulate_window_event(key("cmd-a"), deferred, ctx.presenter(deferred).unwrap());
+                            picker_type(ctx, deferred, save_as);
+                            if item == "upload_file" {
+                                ctx.windows().close_window(deferred, TerminationMode::Cancellable);
+                            }
+                        });
+                        if item == "upload_file" {
+                            wait_until("close confirmation", || app.update(|ctx| visible(ctx, "close_cancel"))).await;
+                            app.update(|ctx| ctx.simulate_window_event(key("enter"), deferred, ctx.presenter(deferred).unwrap()));
+                        }
+                        wait_until("transfer completion", || app.update(|ctx| visible(ctx, "picker_done"))).await;
+                        app.update(|ctx| choose(ctx, deferred, "picker_done"));
+                        wait_until("picker dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
+                    }
+                    assert_eq!(std::fs::read(destination.join("received.bin")).unwrap(), payload);
+                    println!("SSH file picker: renamed upload and download preserved the complete file");
                 }
             }
             app.update(|ctx| {

@@ -21,6 +21,7 @@ pub(super) enum Close {
     App {
         window: Option<WindowId>,
         save_failed: bool,
+        copying: bool,
     },
 }
 
@@ -671,12 +672,19 @@ pub fn save(ctx: &AppContext) -> Result<()> {
 fn approve(ctx: &mut AppContext, window: Option<WindowId>, system: bool) -> ApproveTerminateResult {
     let mut count = 0;
     let mut busy = 0;
+    let mut copying = false;
     for id in ctx
         .window_ids()
         .filter(|id| window.is_none_or(|w| w == *id))
     {
         if let Some(handle) = ctx.root_view::<Workspace>(id) {
-            for pane in handle.as_ref(ctx).local_tabs().flat_map(|t| &t.panes) {
+            let workspace = handle.as_ref(ctx);
+            copying |= workspace
+                .panel
+                .picker
+                .as_ref()
+                .is_some_and(crate::picker::Picker::is_copying);
+            for pane in workspace.local_tabs().flat_map(|t| &t.panes) {
                 count += 1;
                 busy += usize::from(pane.busy());
             }
@@ -690,7 +698,7 @@ fn approve(ctx: &mut AppContext, window: Option<WindowId>, system: bool) -> Appr
     if let Some(e) = &save_error {
         eprintln!("Cannot save workspace: {e}");
     }
-    if system || (busy == 0 && count <= 1 && save_error.is_none()) {
+    if system || (!copying && busy == 0 && count <= 1 && save_error.is_none()) {
         return ApproveTerminateResult::Terminate;
     }
     let active = ctx.windows().active_window();
@@ -713,6 +721,7 @@ fn approve(ctx: &mut AppContext, window: Option<WindowId>, system: bool) -> Appr
             let target = Close::App {
                 window,
                 save_failed: save_error.is_some(),
+                copying,
             };
             workspace.panel.menu = Some(Menu::Confirm(target, count, busy));
             ctx.notify();

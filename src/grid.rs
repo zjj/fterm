@@ -659,23 +659,29 @@ impl Grid {
                     && !ctx.is_covered(Point::from_vec2f(*position, z))
                 {
                     use warpui::platform::Cursor;
+                    let position = *position - bounds.origin();
                     let hit = if *is_synthetic {
-                        self.link.clone().map(|mut hit| {
-                            hit.valid &= hit.size == self.session.size.get();
-                            hit
-                        })
+                        let size = self.session.size.get();
+                        self.link
+                            .clone()
+                            .filter(|hit| hit.is_openable() || hit.contains(size, position))
+                            .map(|mut hit| {
+                                hit.valid &= hit.size == size;
+                                hit
+                            })
                     } else {
-                        self.session.link_at(self.id, *position - bounds.origin())
+                        self.session.link_at(self.id, position)
                     };
                     ctx.set_cursor(
-                        if hit.as_ref().is_some_and(|h| h.valid) {
+                        if hit.as_ref().is_some_and(|h| h.valid && h.is_openable()) {
                             Cursor::PointingHand
                         } else {
                             Cursor::IBeam
                         },
                         z,
                     );
-                    if hit != self.link {
+                    // The view may already have a pending remote check that this frame does not show.
+                    if (self.session.remote && !is_synthetic) || hit != self.link {
                         ctx.dispatch_typed_action(Action::HoverLink(self.id, hit));
                     }
                 }

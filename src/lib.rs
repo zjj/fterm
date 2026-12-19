@@ -13,6 +13,7 @@ pub use settings::install as install_settings;
 #[cfg(target_os = "macos")]
 #[path = "../vendor/alacritty/alacritty/src/macos/proc.rs"]
 mod proc;
+mod sftp;
 mod shortcuts;
 mod sidebar;
 mod ssh;
@@ -95,6 +96,7 @@ enum Action {
     BrowseDirectory,
     DropDirectory(Vec<String>),
     Picker(picker::Action),
+    TransferFile(WorkspaceId, sftp::Direction, Option<String>),
     OpenInHome,
     InputPointer(Option<FormField>, input::Pointer),
     ToggleWorkspace(WorkspaceId),
@@ -305,7 +307,7 @@ struct Workspace {
     active: u64,
     panel: Panel,
     grid_pressed: Option<u64>,
-    link: Option<links::Hit>,
+    link: links::Hover,
     resizing: Option<warpui::EntityId>,
     ui: FamilyId,
     mono: FamilyId,
@@ -473,7 +475,7 @@ fn open_window(
             next: 1,
             panel: Panel::default(),
             grid_pressed: None,
-            link: None,
+            link: Default::default(),
             resizing: None,
             ui,
             mono,
@@ -591,7 +593,7 @@ impl Workspace {
     }
 
     fn reset_terminal_ui(&mut self) {
-        self.link = None;
+        self.link = Default::default();
         self.tmux_prefix = false;
         self.find = None;
         self.grid_pressed = None;
@@ -1170,7 +1172,7 @@ impl Workspace {
         }
     }
     fn select(&mut self, id: u64) {
-        self.link = None;
+        self.link = Default::default();
         self.find = None;
         let Some(i) = self.index(id) else { return };
         if let Some(g) = self.tabs[i].group.and_then(|g| self.group_mut(g)) {
@@ -1536,6 +1538,9 @@ impl Workspace {
         if foreground && self.current_pane().is_some_and(|p| p.id == id) {
             self.find = None;
         }
+        if foreground && self.link.hit.as_ref().is_some_and(|hit| hit.pane == id) {
+            self.link = Default::default();
+        }
         let Some(i) = self.owner(id) else { return };
         if self.tabs[i].panes.len() == 1 {
             self.close(self.tabs[i].id, ctx, foreground);
@@ -1573,6 +1578,7 @@ impl Workspace {
         }
         self.panel.cancel();
         if self.tabs.is_empty() {
+            self.link = Default::default();
             if self.persistent {
                 self.active = 0;
                 self.grid_pressed = None;
@@ -1629,12 +1635,12 @@ impl Workspace {
         match event {
             Event::Wakeup => {
                 if visible
-                    && let Some(hit) = &mut self.link
-                    && hit.valid
+                    && let Some(hit) = &self.link.hit
+                    && (hit.valid || !hit.is_openable())
                     && hit.pane == id
                     && !hit.unchanged(&tab.session)
                 {
-                    hit.valid = false;
+                    self.link.invalidate();
                     ctx.notify();
                 }
                 let mut directory_changed = false;
@@ -1687,6 +1693,7 @@ impl Workspace {
     }
     fn can_hint(&self) -> bool {
         self.panel.menu.is_none()
+            && self.panel.picker.is_none()
             && self.panel.current_error().is_none()
             && self.panel.edit.is_none()
             && self.find.is_none()
@@ -1699,7 +1706,11 @@ impl Workspace {
     }
 
     fn active_input(&mut self) -> Option<&mut Input> {
-        if self.panel.naming() {
+        if matches!(self.panel.menu, Some(Menu::Confirm(..))) {
+            None
+        } else if self.panel.picker.is_some() {
+            self.panel.picker.as_mut()?.input()
+        } else if self.panel.naming() {
             Some(self.panel.form_input_mut(self.panel.field))
         } else if matches!(self.panel.menu, Some(Menu::Settings)) {
             self.settings.edit.as_mut().map(|(_, input)| input)
@@ -1715,7 +1726,7 @@ impl Workspace {
     }
 
     fn input_key(&mut self, k: &Keystroke, key: &str, ctx: &mut ViewContext<Self>) -> bool {
-        let naming = self.panel.naming();
+        let naming = self.panel.picker.is_none() && self.panel.naming();
         let directory = naming && self.panel.field == FormField::Directory;
         let settings = matches!(self.panel.menu, Some(Menu::Settings));
         let finding = self.find.is_some() && self.panel.menu.is_none();
@@ -2139,11 +2150,8 @@ impl TypedActionView for Workspace {
     type Action = Action;
     fn handle_action(&mut self, action: &Action, ctx: &mut ViewContext<Self>) {
         if let Action::HoverLink(id, hit) = action {
-            if (hit.is_some() || self.link.as_ref().is_some_and(|old| old.pane == *id))
-                && self.link != *hit
-            {
-                self.link = hit.clone();
-                ctx.notify();
+            if self.panel.picker.is_none() {
+                self.hover_link(*id, hit.as_ref(), ctx);
             }
             return;
         }
@@ -2184,9 +2192,30 @@ impl TypedActionView for Workspace {
                 _ => {}
             }
         }
-        if self.panel.picker.is_some() {
+        if self.panel.picker.is_some() && !matches!(self.panel.menu, Some(Menu::Confirm(..))) {
             match action {
-                Action::Key(key, _) => self.picker_key(&key.key, ctx),
+                Action::Key(key, _) => {
+                    if !self.input_key(key, &key.key.to_ascii_lowercase(), ctx) {
+                        self.picker_key(&key.key, ctx);
+                    }
+                }
+                Action::InputPointer(_, pointer) => {
+                    if let Some(input) = self.active_input() {
+                        input.pointer(*pointer);
+                        self.marked.clear();
+                    }
+                }
+                Action::Text(text) => {
+                    if let Some(input) = self.active_input() {
+                        input.insert(text);
+                        self.marked.clear();
+                    }
+                }
+                Action::Marked(text, caret) if self.active_input().is_some() => {
+                    self.marked.clone_from(text);
+                    self.marked_caret = *caret;
+                }
+                Action::CopyText(text) => copy_text(ctx, text),
                 Action::Picker(action) => self.picker_action(action, ctx),
                 Action::Dismiss => self.picker_key("escape", ctx),
                 _ => return,
@@ -2217,6 +2246,9 @@ impl TypedActionView for Workspace {
                 self.marked.clear();
                 self.panel.select_field(FormField::Directory);
                 self.browse_directory(ctx);
+            }
+            Action::TransferFile(workspace, direction, ref preset) => {
+                self.begin_transfer(workspace, direction, preset.as_deref(), ctx);
             }
             Action::OpenInHome => {
                 if let Some(request) = self.panel.retry.take() {
@@ -2491,8 +2523,11 @@ impl TypedActionView for Workspace {
                 }
                 let t = self.tabs[i].pane(id);
                 if open {
-                    let previous = self.link.take().filter(|hit| hit.pane == id);
-                    let current = t.session.link_at(id, vec2f(x, y));
+                    let previous = self.link.take_openable(id);
+                    let current = t
+                        .session
+                        .link_at(id, vec2f(x, y))
+                        .filter(links::Hit::is_openable);
                     if previous.is_some() || current.is_some() {
                         self.grid_pressed = None;
                         match current {
@@ -2507,10 +2542,8 @@ impl TypedActionView for Workspace {
                         return;
                     }
                 }
-                if matches!(event, Pointer::Scroll(_))
-                    && let Some(hit) = &mut self.link
-                {
-                    hit.valid = false;
+                if matches!(event, Pointer::Scroll(_)) {
+                    self.link.invalidate();
                 }
                 match t.session.pointer(x, y, event, shift) {
                     Some(PointerAction::Copy(text)) => ctx.clipboard().write(ClipboardContent {
@@ -2527,6 +2560,12 @@ impl TypedActionView for Workspace {
                         if !shift && self.panel.right_paste {
                             t.session.paste(ctx.clipboard().read().plain_text);
                         } else {
+                            if t.session.remote {
+                                self.panel.terminal_file = t
+                                    .session
+                                    .link_at(id, vec2f(x, y))
+                                    .and_then(|hit| self.link.remote_path(hit));
+                            }
                             self.panel.menu = Some(Menu::Terminal(position, selected));
                         }
                     }

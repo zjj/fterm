@@ -22,6 +22,8 @@ alacritty_terminal = { path = "vendor/alacritty/alacritty_terminal" }
 warpui = { path = "vendor/warp/crates/warpui" }
 anyhow = "1"
 async-channel = "2"
+async-process = "2"
+futures-lite = "2"
 pathfinder_geometry = "0.5.1"
 uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
@@ -43,7 +45,6 @@ yeslogic-fontconfig-sys = "5"
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 zbus = "5"
-futures-lite = "2"
 
 [dev-dependencies]
 warpui = { path = "vendor/warp/crates/warpui", features = ["test-util"] }

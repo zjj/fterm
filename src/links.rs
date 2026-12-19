@@ -8,9 +8,20 @@ use pathfinder_geometry::vector::Vector2F;
 use std::{
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
 };
 use url::Url;
-use warpui::ViewContext;
+use warpui::{
+    ViewContext,
+    r#async::{SpawnedFutureHandle, Timer},
+};
+
+#[derive(Clone, Debug, PartialEq)]
+enum Target {
+    Open(String),
+    RemoteFile,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Hit {
@@ -22,7 +33,70 @@ pub(super) struct Hit {
     pub valid: bool,
     text: String,
     osc: bool,
-    uri: String,
+    target: Target,
+}
+
+#[derive(Default)]
+pub(super) struct Hover {
+    pub hit: Option<Hit>,
+    check: Option<RemoteCheck>,
+}
+
+pub(super) struct RemotePath {
+    pub path: String,
+    pub confirmed_file: bool,
+}
+
+struct RemoteCheck {
+    request: Rc<()>,
+    task: SpawnedFutureHandle,
+}
+
+impl Drop for RemoteCheck {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Hover {
+    pub fn invalidate(&mut self) {
+        self.check = None;
+        if let Some(hit) = self.hit.as_mut().filter(|hit| hit.is_openable()) {
+            hit.valid = false;
+        } else {
+            self.hit = None;
+        }
+    }
+
+    pub fn take_openable(&mut self, pane: u64) -> Option<Hit> {
+        if self.hit.as_ref().is_some_and(Hit::is_openable) {
+            self.hit.take().filter(|hit| hit.pane == pane)
+        } else {
+            None
+        }
+    }
+
+    pub fn remote_path(&self, hit: Hit) -> Option<RemotePath> {
+        (hit.target == Target::RemoteFile).then(|| RemotePath {
+            confirmed_file: self
+                .hit
+                .as_ref()
+                .is_some_and(|hover| hover.valid && same_hover(Some(hover), Some(&hit))),
+            path: hit.label,
+        })
+    }
+}
+
+fn same_hover(old: Option<&Hit>, new: Option<&Hit>) -> bool {
+    old == new
+        || old.zip(new).is_some_and(|(old, new)| {
+            new.target == Target::RemoteFile
+                && old.target == new.target
+                && old.pane == new.pane
+                && old.size == new.size
+                && old.cells == new.cells
+                && old.text == new.text
+        })
 }
 
 pub(super) fn open_modifier(cmd: bool, ctrl: bool, shift: bool) -> bool {
@@ -52,7 +126,7 @@ fn resolve(
     osc: bool,
     remote: bool,
     cwd: impl FnOnce() -> Option<PathBuf>,
-) -> Option<(String, String)> {
+) -> Option<(String, Target)> {
     if text.is_empty() || text.chars().any(char::is_control) {
         return None;
     }
@@ -74,9 +148,11 @@ fn resolve(
             "http" | "https"
                 if uri.host().is_some() && text.split_once(':')?.1.starts_with("//") =>
             {
-                return Some((text.into(), uri.into()));
+                return Some((text.into(), Target::Open(uri.into())));
             }
-            "mailto" if !uri.path().is_empty() => return Some((text.into(), uri.into())),
+            "mailto" if !uri.path().is_empty() => {
+                return Some((text.into(), Target::Open(uri.into())));
+            }
             "file"
                 if osc
                     && !remote
@@ -88,8 +164,12 @@ fn resolve(
             _ => return None,
         }
     } else {
-        if osc || remote || text.contains(['$', '*', '?', '"', '\'', '`']) {
+        if osc || text.contains(['$', '*', '?', '"', '\'', '`']) {
             return None;
+        }
+        if remote {
+            return (path.starts_with('/') && !path.starts_with("//"))
+                .then(|| (path.into(), Target::RemoteFile));
         }
         if let Some(rest) = path.strip_prefix("~/") {
             std::env::home_dir()?.join(rest.trim_start_matches('/'))
@@ -109,7 +189,8 @@ fn resolve(
     if !metadata.is_file() && !metadata.is_dir() {
         return None;
     }
-    Some((label.to_owned(), Url::from_file_path(path).ok()?.into()))
+    let uri = Url::from_file_path(&path).ok()?.into();
+    Some((label.to_owned(), Target::Open(uri)))
 }
 
 fn candidate(grid: &Grid<Cell>, at: usize) -> Option<(Range<usize>, String, bool)> {
@@ -173,34 +254,114 @@ fn candidate(grid: &Grid<Cell>, at: usize) -> Option<(Range<usize>, String, bool
         .then(|| (start..end, token.to_owned(), false))
 }
 
+fn cell_at(GridSize(cols, rows, [w, h]): GridSize, position: Vector2F) -> Option<usize> {
+    let x = (position.x() / f32::from(w)) as usize;
+    let y = (position.y() / f32::from(h)) as usize;
+    (x < cols && y < rows).then(|| y * cols + x)
+}
+
 impl Session {
     pub(super) fn link_at(&self, pane: u64, position: Vector2F) -> Option<Hit> {
-        let size @ GridSize(cols, rows, [w, h]) = self.size.get();
-        let x = (position.x() / f32::from(w)) as usize;
-        let y = (position.y() / f32::from(h)) as usize;
-        if x >= cols || y >= rows {
-            return None;
-        }
-        let position = Vector2F::new(x as f32 * f32::from(w), y as f32 * f32::from(h));
-        let (cells, text, osc) = candidate(self.grid.lock().grid(), y * cols + x)?;
-        let (label, uri) = resolve(&text, osc, self.remote, || self.directory())?;
+        let size @ GridSize(cols, _, [w, h]) = self.size.get();
+        let at = cell_at(size, position)?;
+        let position = Vector2F::new(
+            (at % cols) as f32 * f32::from(w),
+            (at / cols) as f32 * f32::from(h),
+        );
+        let (cells, text, osc) = candidate(self.grid.lock().grid(), at)?;
+        let (label, target) = resolve(&text, osc, self.remote, || self.directory())?;
         Some(Hit {
             pane,
             position,
             size,
             cells,
             label,
-            uri,
+            valid: matches!(target, Target::Open(_)),
+            target,
             text,
             osc,
-            valid: true,
         })
     }
 }
 
+impl Workspace {
+    pub(super) fn hover_link(&mut self, pane: u64, hit: Option<&Hit>, ctx: &mut ViewContext<Self>) {
+        if same_hover(self.link.hit.as_ref(), hit)
+            || (hit.is_none() && self.link.hit.as_ref().is_some_and(|old| old.pane != pane))
+        {
+            return;
+        }
+        self.link = Hover {
+            hit: hit.cloned(),
+            check: None,
+        };
+        ctx.notify();
+        let Some(hit) = hit.filter(|hit| !hit.is_openable()) else {
+            return;
+        };
+        let Some(source) = self.source else { return };
+        let transport = match self.panel.transport(source.workspace) {
+            Ok(Some(transport)) => transport,
+            Ok(None) => return,
+            Err(err) => {
+                eprintln!("Cannot check a remote file: {err}");
+                return;
+            }
+        };
+        let path = hit.label.clone();
+        let request = Rc::new(());
+        let pending = request.clone();
+        let task = ctx.spawn(
+            async move {
+                Timer::after(Duration::from_millis(200)).await;
+                let result = transport.is_file(&path).await;
+                (transport, result)
+            },
+            move |view, (transport, result), ctx| {
+                if !view.link.check.as_ref().is_some_and(|check| Rc::ptr_eq(&check.request, &pending)) {
+                    return;
+                }
+                view.link.check = None;
+                if view.source != Some(source)
+                    || !matches!(view.panel.transport(source.workspace), Ok(Some(current)) if current == transport)
+                {
+                    return;
+                }
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(err) => {
+                        eprintln!("Cannot check a remote file on {}: {err:#}", transport.host());
+                        return;
+                    }
+                }
+                let unchanged = view
+                    .current()
+                    .and_then(|tab| tab.panes.iter().find(|p| p.id == pane))
+                    .zip(view.link.hit.as_ref())
+                    .is_some_and(|(pane, hit)| hit.unchanged(&pane.session));
+                if let Some(hit) = view.link.hit.as_mut().filter(|_| unchanged) {
+                    hit.label = format!("{}:{}", transport.host(), hit.label);
+                    hit.valid = true;
+                    ctx.notify();
+                }
+            },
+        );
+        self.link.check = Some(RemoteCheck { request, task });
+    }
+}
+
 impl Hit {
+    pub fn is_openable(&self) -> bool {
+        matches!(self.target, Target::Open(_))
+    }
+
+    pub fn contains(&self, size: GridSize, position: Vector2F) -> bool {
+        self.size == size && cell_at(size, position).is_some_and(|at| self.cells.contains(&at))
+    }
+
     pub fn matches(&self, hit: &Self) -> bool {
-        self.valid && self.size == hit.size && self.cells == hit.cells && self.uri == hit.uri
+        self.valid && self.size == hit.size && self.cells == hit.cells && self.target == hit.target
     }
 
     pub fn unchanged(&self, session: &Session) -> bool {
@@ -211,6 +372,9 @@ impl Hit {
     }
 
     pub fn open(self, ctx: &mut ViewContext<Workspace>) {
+        let Target::Open(uri) = self.target else {
+            return;
+        };
         ctx.spawn(
             async move {
                 #[cfg(target_os = "macos")]
@@ -218,7 +382,7 @@ impl Hit {
                 #[cfg(target_os = "linux")]
                 let opener = "xdg-open";
                 std::process::Command::new(opener)
-                    .arg(self.uri)
+                    .arg(uri)
                     .stdin(std::process::Stdio::null())
                     .status()
                     .map_err(|err| err.to_string())
@@ -300,5 +464,75 @@ mod tests {
         assert!(!open_modifier(true, true, true));
         assert!(open_modifier(true, true, false));
         assert!(!open_modifier(false, false, false));
+    }
+
+    #[test]
+    fn ssh_probes_plain_absolute_paths_without_resolving_a_local_directory() {
+        let resolve_remote = |text, osc| resolve(text, osc, true, || panic!("local cwd"));
+        assert_eq!(
+            resolve_remote("/remote/project/main.rs:12:3", false),
+            Some(("/remote/project/main.rs".into(), Target::RemoteFile))
+        );
+        for path in [
+            "main.rs",
+            "./main.rs",
+            "~/main.rs",
+            "//host/main.rs",
+            "/project/*.rs",
+        ] {
+            assert!(resolve_remote(path, false).is_none(), "{path}");
+        }
+        assert!(resolve_remote("file://other-host/remote/main.rs", true).is_none());
+        assert!(matches!(
+            resolve_remote("https://example.org/main.rs", false),
+            Some((_, Target::Open(_)))
+        ));
+    }
+
+    #[test]
+    fn ssh_hover_reuses_a_verified_hit_only_for_the_same_token_and_does_not_open_it() {
+        let candidate = Hit {
+            pane: 1,
+            position: Vector2F::new(0., 0.),
+            size: GridSize(20, 2, [8, 16]),
+            cells: 0..9,
+            label: "/file.txt".into(),
+            valid: false,
+            text: "/file.txt".into(),
+            osc: false,
+            target: Target::RemoteFile,
+        };
+        let mut verified = candidate.clone();
+        verified.label = "host:/file.txt".into();
+        verified.valid = true;
+        let shifted = Hit {
+            position: Vector2F::new(8., 0.),
+            ..candidate.clone()
+        };
+        let replaced = Hit {
+            text: "/else.txt".into(),
+            ..candidate.clone()
+        };
+        assert!(same_hover(Some(&verified), Some(&shifted)));
+        assert!(!same_hover(Some(&verified), Some(&replaced)));
+
+        let mut hover = Hover {
+            hit: Some(verified),
+            check: None,
+        };
+        let path = hover.remote_path(shifted).unwrap();
+        assert!(path.confirmed_file);
+        assert_eq!(path.path, "/file.txt");
+        assert!(!hover.remote_path(replaced).unwrap().confirmed_file);
+        let other_pane = Hit {
+            pane: 2,
+            ..candidate.clone()
+        };
+        assert!(!hover.remote_path(other_pane).unwrap().confirmed_file);
+        assert!(hover.take_openable(1).is_none());
+        assert!(hover.hit.as_ref().is_some_and(|hit| hit.valid));
+        hover.invalidate();
+        assert!(hover.hit.is_none());
+        assert!(!hover.remote_path(candidate).unwrap().confirmed_file);
     }
 }
