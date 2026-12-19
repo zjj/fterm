@@ -46,6 +46,9 @@ pub(crate) enum Action {
     Select,
     BrowseDrop(Uuid),
     ConfirmDrop(Uuid),
+    CopyTarget,
+    #[cfg(target_os = "macos")]
+    RevealTarget,
 }
 
 enum State {
@@ -64,9 +67,21 @@ enum State {
         target: String,
     },
     Complete {
-        target: String,
+        target: TransferTarget,
         bytes: u64,
     },
+}
+
+struct TransferTarget {
+    path: String,
+    host: Option<String>,
+}
+
+fn transfer_path_label(path: &str, host: Option<&str>) -> String {
+    match host {
+        Some(host) => format!("{host}:{path}"),
+        None => path.to_owned(),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,11 +131,7 @@ impl Transfer {
     }
 
     fn path_label(&self, path: &str, remote: bool) -> String {
-        if remote {
-            format!("{}:{path}", self.transport.host())
-        } else {
-            path.to_owned()
-        }
+        transfer_path_label(path, remote.then(|| self.transport.host()))
     }
 }
 
@@ -140,7 +151,7 @@ pub(crate) struct Picker {
     state: State,
     scroll: ClippedScrollStateHandle,
     breadcrumbs: ClippedScrollStateHandle,
-    buttons: [MouseStateHandle; 8],
+    buttons: [MouseStateHandle; 10],
     ancestors: Vec<(PathBuf, MouseStateHandle)>,
 }
 
@@ -698,18 +709,21 @@ impl Workspace {
                 return;
             }
         };
-        let display = format!("{}:{destination}", transport.host());
+        let target = TransferTarget {
+            host: Some(transport.host().to_owned()),
+            path: destination.clone(),
+        };
         let local = upload.local.clone();
         self.run_copy(
             Direction::Upload,
-            display.clone(),
+            target,
             move |cancel, progress| async move {
                 let remote = if let Some(relative) = destination.strip_prefix("~/") {
                     let Some(home) =
                         cancellable(&cancel, ssh_listing(&transport, "~", RemoteMode::Resolve))
                             .await?
                     else {
-                        return Ok((Outcome::Cancelled, display));
+                        return Ok((Outcome::Cancelled, destination));
                     };
                     Path::new(&home.path)
                         .join(relative.trim_start_matches('/'))
@@ -722,7 +736,7 @@ impl Workspace {
                 let result = transport
                     .upload_drop(&local, &remote, &cancel, &progress)
                     .await?;
-                Ok((result, format!("{}:{remote}", transport.host())))
+                Ok((result, remote))
             },
             ctx,
         );
@@ -988,6 +1002,50 @@ impl Workspace {
                 self.confirm_drop_upload(*id, ctx);
                 return;
             }
+            Action::CopyTarget => {
+                if let State::Complete { target, .. } = &picker.state {
+                    crate::copy_text(ctx, &target.path);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Action::RevealTarget => {
+                let State::Complete { target, .. } = &picker.state else {
+                    return;
+                };
+                if target.host.is_some() {
+                    return;
+                }
+                let id = picker.id;
+                let path = target.path.clone();
+                picker.feedback = None;
+                ctx.spawn(
+                    async move {
+                        let output = Command::new("/usr/bin/open")
+                            .arg("-R")
+                            .arg(path)
+                            .output()
+                            .await?;
+                        ensure!(
+                            output.status.success(),
+                            "{} ({})",
+                            String::from_utf8_lossy(&output.stderr).trim(),
+                            output.status
+                        );
+                        Ok::<_, anyhow::Error>(())
+                    },
+                    move |view, result, ctx| {
+                        if let Err(err) = result {
+                            let message = format!("Cannot show the file in Finder: {err:#}");
+                            if let Some(picker) = view.panel.picker.as_mut().filter(|p| p.id == id) {
+                                picker.feedback = Some(message);
+                            } else {
+                                view.panel.report_error(message);
+                            }
+                            ctx.notify();
+                        }
+                    },
+                );
+            }
             _ if matches!(
                 picker.state,
                 State::ResolvingDrop { .. }
@@ -1138,14 +1196,18 @@ impl Workspace {
                 .context(
                     "The SSH connection changed. Close this picker and start the transfer again.",
                 )?;
-            let display = transfer.path_label(&target, transfer.is_remote_side());
-            let (local, remote) = match transfer.direction {
-                Direction::Upload => (destination.source.clone(), target),
-                Direction::Download => (target, destination.source.clone()),
+            let target = TransferTarget {
+                path: target,
+                host: (transfer.direction == Direction::Upload)
+                    .then(|| transport.host().to_owned()),
             };
-            Ok::<_, anyhow::Error>((transport, transfer.direction, local, remote, display))
+            let (local, remote) = match transfer.direction {
+                Direction::Upload => (destination.source.clone(), target.path.clone()),
+                Direction::Download => (target.path.clone(), destination.source.clone()),
+            };
+            Ok::<_, anyhow::Error>((transport, transfer.direction, local, remote, target))
         })();
-        let (transport, direction, local, remote, display) = match request {
+        let (transport, direction, local, remote, target) = match request {
             Ok(request) => request,
             Err(error) => {
                 self.panel.picker.as_mut().unwrap().feedback = Some(error.to_string());
@@ -1154,12 +1216,17 @@ impl Workspace {
         };
         self.run_copy(
             direction,
-            display.clone(),
+            target,
             move |cancel, progress| async move {
                 let result = transport
                     .transfer_file(direction, Path::new(&local), &remote, &cancel, &progress)
                     .await?;
-                Ok((result, display))
+                let path = if direction == Direction::Upload {
+                    remote
+                } else {
+                    local
+                };
+                Ok((result, path))
             },
             ctx,
         );
@@ -1168,7 +1235,7 @@ impl Workspace {
     fn run_copy<F>(
         &mut self,
         direction: Direction,
-        target: String,
+        target: TransferTarget,
         copy: impl FnOnce(Receiver<()>, Sender<Progress>) -> F,
         ctx: &mut ViewContext<Self>,
     ) where
@@ -1178,12 +1245,13 @@ impl Workspace {
         let id = picker.id;
         let (cancel, cancellation) = async_channel::bounded(1);
         let (progress_tx, progress_rx) = async_channel::bounded(2);
+        let display = transfer_path_label(&target.path, target.host.as_deref());
         picker.feedback = None;
         picker.state = State::Copying {
             cancel,
             progress: None,
             direction,
-            target: target.clone(),
+            target: display.clone(),
         };
         ctx.spawn_stream_local(
             progress_rx,
@@ -1202,8 +1270,11 @@ impl Workspace {
                 return;
             };
             let message = match result {
-                Ok((Outcome::Saved(bytes), target)) => {
-                    picker.state = State::Complete { target, bytes };
+                Ok((Outcome::Saved(bytes), path)) => {
+                    picker.state = State::Complete {
+                        target: TransferTarget { path, ..target },
+                        bytes,
+                    };
                     ctx.notify();
                     return;
                 }
@@ -1215,12 +1286,12 @@ impl Workspace {
                 Err(err) if picker.transfer.is_none() => {
                     view.panel.picker = None;
                     view.panel
-                        .report_error(format!("Cannot upload {target}: {err:#}"));
+                        .report_error(format!("Cannot upload {display}: {err:#}"));
                     ctx.notify();
                     return;
                 }
                 Ok((Outcome::Cancelled, _)) => "Transfer cancelled.".into(),
-                Err(err) => format!("Cannot save {target}: {err:#}"),
+                Err(err) => format!("Cannot save {display}: {err:#}"),
             };
             picker.feedback = Some(message);
             view.load_directory(ctx);
@@ -1368,7 +1439,7 @@ impl Workspace {
                 .for_single_frame()
                 .finish()
         };
-        let [home, up, hidden, cancel, primary, back, location, go] = &picker.buttons;
+        let [home, up, hidden, cancel, primary, back, location, go, copy, _reveal] = &picker.buttons;
         let confirming_drop = matches!(
             picker.state,
             State::ResolvingDrop { .. } | State::ConfirmDrop(_)
@@ -1691,7 +1762,41 @@ impl Workspace {
                     ui,
                     format!("Saved {}", display_size(*bytes)),
                 ));
-                list.add_child(transfer_target(target.clone()));
+                list.add_child(transfer_target(transfer_path_label(
+                    &target.path,
+                    target.host.as_deref(),
+                )));
+                if let Some(error) = &picker.feedback {
+                    list.add_child(message(error.clone()));
+                }
+                #[cfg(target_os = "macos")]
+                if target.host.is_none() {
+                    actions.add_child(
+                        SavePosition::new(
+                            button(_reveal, "Show in Finder".into(), Action::RevealTarget),
+                            "picker_show_in_finder",
+                        )
+                        .for_single_frame()
+                        .finish(),
+                    );
+                }
+                actions.add_child(
+                    SavePosition::new(
+                        button(
+                            copy,
+                            if target.host.is_some() {
+                                "Copy Remote Path"
+                            } else {
+                                "Copy Local Path"
+                            }
+                            .into(),
+                            Action::CopyTarget,
+                        ),
+                        "picker_copy_path",
+                    )
+                    .for_single_frame()
+                    .finish(),
+                );
             }
         }
         if browsing {

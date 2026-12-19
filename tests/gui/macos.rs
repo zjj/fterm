@@ -885,10 +885,20 @@ pub fn run() -> anyhow::Result<()> {
                             let path = bounds("picker_transfer_target");
                             assert!((bounds("popup").max_x() - done.max_x() - 19.).abs() < 1.);
                             assert!(path.height() < 22.);
+                            assert_eq!(visible(ctx, "picker_show_in_finder"), !upload);
+                            right(ctx, deferred, path.center().x(), path.center().y(), true);
+                            let label = ctx.clipboard().read().plain_text;
+                            choose(ctx, deferred, "picker_copy_path");
+                            let copied = ctx.clipboard().read().plain_text;
+                            if upload {
+                                assert!(std::path::Path::new(&copied).is_absolute());
+                                assert!(copied.ends_with(&format!("/{save_as}")));
+                                assert!(label.strip_suffix(&copied).is_some_and(|host| host.ends_with(':')));
+                            }
                             if !upload {
-                                right(ctx, deferred, path.center().x(), path.center().y(), true);
                                 let saved = finished.canonicalize().unwrap().join(save_as);
-                                assert_eq!(ctx.clipboard().read().plain_text, saved.to_str().unwrap());
+                                assert_eq!(copied, saved.to_str().unwrap());
+                                assert_eq!(copied, label);
                             }
                             choose(ctx, deferred, "picker_done");
                         });
@@ -1010,7 +1020,13 @@ pub fn run() -> anyhow::Result<()> {
                         wait_until("dropped upload result", || app.update(|ctx| {
                             visible(ctx, "picker_done") || visible(ctx, "error_ok")
                         })).await;
-                        app.update(|ctx| choose(ctx, deferred, "picker_done"));
+                        app.update(|ctx| {
+                            assert!(!visible(ctx, "picker_show_in_finder"));
+                            choose(ctx, deferred, "picker_copy_path");
+                            let target = if path == &file { &expected_selection } else { target };
+                            assert_eq!(ctx.clipboard().read().plain_text, target.to_str().unwrap());
+                            choose(ctx, deferred, "picker_done");
+                        });
                         wait_until("upload dismissal", || app.update(|ctx| !visible(ctx, "popup"))).await;
                     }
                     assert_eq!(std::fs::read(&received_file).unwrap(), payload);
