@@ -312,7 +312,6 @@ pub struct Panel {
     empty_actions: [MouseStateHandle; 2],
     pub hidden: bool,
     pub menu: Option<Menu>,
-    pub right_paste: bool,
     view_panes: bool,
     expanded: bool,
     primary: Field,
@@ -347,7 +346,6 @@ impl Default for Panel {
             hidden: false,
             menu: None,
             expanded: false,
-            right_paste: false,
             view_panes: false,
             primary: Field::Command,
             secondary: Field::Directory,
@@ -1999,7 +1997,6 @@ impl Workspace {
                 self.prune();
             }
             Action::Menu(menu) => self.panel.menu = Some(menu),
-            Action::RightPaste => self.panel.right_paste = !self.panel.right_paste,
             Action::ViewPanes(value) => {
                 self.panel.view_panes = value;
                 for tab in self
@@ -2921,12 +2918,6 @@ impl Workspace {
             "Paste",
             false,
             Action::Key(AppChord::Primary.keystroke("v"), None),
-        ));
-        col.add_child(self.option(
-            2,
-            "Paste on right-click",
-            self.panel.right_paste,
-            Action::RightPaste,
         ));
         if let (Some(workspace), Some(file)) =
             (ssh_workspace, path.filter(|path| path.confirmed_file))

@@ -446,6 +446,8 @@ pub fn run() -> anyhow::Result<()> {
             app.update(|ctx|{
                 let menu=ctx.element_position_by_id_at_last_frame(id,"popup").unwrap();
                 assert!(menu.origin().x()+menu.width()<=1040. && menu.origin().y()+menu.height()<=660.);
+                assert!(ctx.element_position_by_id_at_last_frame(id, "option_1_Paste").is_some());
+                assert!(ctx.element_position_by_id_at_last_frame(id, "option_2_Paste on right-click").is_none());
                 choose(ctx,id,"option_0_Select all");
             });
             wait().await;

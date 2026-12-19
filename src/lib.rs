@@ -139,7 +139,6 @@ enum Action {
     Primary(Field),
     Secondary(Field),
     HoverDetails,
-    RightPaste,
     SelectAll,
     Rename(Target),
     Reset(u64),
@@ -2550,17 +2549,13 @@ impl TypedActionView for Workspace {
                         }
                     }
                     Some(PointerAction::ContextMenu(position, selected)) => {
-                        if !shift && self.panel.right_paste {
-                            t.session.paste(ctx.clipboard().read().plain_text);
-                        } else {
-                            if t.session.remote {
-                                self.panel.terminal_file = t
-                                    .session
-                                    .link_at(id, vec2f(x, y))
-                                    .and_then(|hit| self.link.remote_path(hit));
-                            }
-                            self.panel.menu = Some(Menu::Terminal(position, selected));
+                        if t.session.remote {
+                            self.panel.terminal_file = t
+                                .session
+                                .link_at(id, vec2f(x, y))
+                                .and_then(|hit| self.link.remote_path(hit));
                         }
+                        self.panel.menu = Some(Menu::Terminal(position, selected));
                     }
                     None => (),
                 }
