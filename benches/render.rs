@@ -17,6 +17,18 @@ use warpui::{
 const BATCHES: usize = 600;
 const ROWS: usize = 32;
 
+fn split_key(binding: &str) -> Event {
+    Event::KeyDown {
+        keystroke: Keystroke::parse(binding).unwrap(),
+        chars: String::new(),
+        is_composing: false,
+        details: warpui::event::KeyEventDetails {
+            key_without_modifiers: Some("d".into()),
+            ..Default::default()
+        },
+    }
+}
+
 fn producer(dir: &Path) -> anyhow::Result<()> {
     let id = env::var("ALACRITTY_WINDOW_ID")?;
     anyhow::ensure!(
@@ -134,32 +146,28 @@ fn main() -> anyhow::Result<()> {
             let (right, down) = ("cmd-d", "cmd-shift-D");
             #[cfg(target_os = "linux")]
             let (right, down) = ("ctrl-shift-D", "ctrl-shift-alt-D");
-            for (count, name) in [(1, right), (2, down)] {
+            for (count, name) in [(1, right), (2, down), (3, down)] {
                 wait_for(dir.path(), "ready", count).await;
+                // The PTY can be ready before Wayland has presented its first frame.
+                let pane = format!("pane_{count}");
+                let start = Instant::now();
+                while !app.update(|ctx| ctx.element_position_by_id_at_last_frame(id, &pane).is_some()) {
+                    assert!(start.elapsed().as_secs() < 5, "missing {pane}");
+                    Timer::after(Duration::from_millis(10)).await;
+                }
                 app.update(|ctx| {
-                    let key=Event::KeyDown{keystroke:Keystroke::parse(name).unwrap(),chars:String::new(),is_composing:false,details:Default::default()};
-                    assert!(ctx.simulate_window_event(key,id,ctx.presenter(id).unwrap()));
+                    if count == 3 {
+                        let position = ctx.element_position_by_id_at_last_frame(id, "pane_1").unwrap().center();
+                        for event in [
+                            Event::LeftMouseDown { position, modifiers: Default::default(), click_count: 1, is_first_mouse: false },
+                            Event::LeftMouseUp { position, modifiers: Default::default() },
+                        ] {
+                            ctx.simulate_window_event(event, id, ctx.presenter(id).unwrap());
+                        }
+                    }
+                    assert!(ctx.simulate_window_event(split_key(name), id, ctx.presenter(id).unwrap()), "unhandled {name} after {pane}");
                 });
             }
-            wait_for(dir.path(), "ready", 3).await;
-            let layout_start = Instant::now();
-            let position = loop {
-                if let Some(pane) = app.update(|ctx| {
-                    ctx.element_position_by_id_at_last_frame(id, "pane_3")?;
-                    ctx.element_position_by_id_at_last_frame(id, "pane_1")
-                }) {
-                    break pane.center();
-                }
-                assert!(layout_start.elapsed().as_secs() < 5, "missing first pane");
-                Timer::after(Duration::from_millis(10)).await;
-            };
-            app.update(|ctx|{
-                for e in [Event::LeftMouseDown{position,modifiers:Default::default(),click_count:1,is_first_mouse:false},
-                    Event::LeftMouseUp{position,modifiers:Default::default()},
-                    Event::KeyDown{keystroke:Keystroke::parse(down).unwrap(),chars:String::new(),is_composing:false,details:Default::default()}] {
-                    ctx.simulate_window_event(e,id,ctx.presenter(id).unwrap());
-                }
-            });
             wait_for(dir.path(),"ready",4).await;
             Timer::after(Duration::from_millis(250)).await;
             frames.borrow_mut().clear();

@@ -829,6 +829,17 @@ impl Workspace {
     }
 
     fn on_tmux(&mut self, source: Source, update: tmux::Update, ctx: &mut ViewContext<Self>) {
+        if self.source != Some(source) && !self.parked.contains_key(&source) {
+            return;
+        }
+        // OpenSSH can close multiplexed channels before the master exit reaches the UI.
+        // The master callback retires all of these views and offers one reconnect.
+        if matches!(update, tmux::Update::Disconnected(_))
+            && let Ok(Some(remote)) = self.panel.transport(source.workspace)
+            && !remote.has_control_socket()
+        {
+            return;
+        }
         if matches!(update, tmux::Update::Ended | tmux::Update::Disconnected(_)) {
             if let tmux::Update::Disconnected(error) = update {
                 let mut retry = None;
@@ -2237,6 +2248,8 @@ impl TypedActionView for Workspace {
         if self.hints.is_some() && !self.can_hint() {
             self.hints = None;
         }
+        let retrying_ssh = self.panel.current_error().is_some()
+            && matches!(action, Action::SelectWorkspace(_));
         if let Some(message) = self.panel.current_error() {
             match action {
                 Action::NewTerminal(..)
@@ -2275,7 +2288,10 @@ impl TypedActionView for Workspace {
                 _ => {}
             }
         }
-        if self.panel.picker.is_some() && !matches!(self.panel.menu, Some(Menu::Confirm(..))) {
+        if self.panel.picker.is_some()
+            && !retrying_ssh
+            && !matches!(self.panel.menu, Some(Menu::Confirm(..)))
+        {
             match action {
                 Action::Key(key, _) => {
                     if !self.input_key(key, &key.key.to_ascii_lowercase(), ctx) {

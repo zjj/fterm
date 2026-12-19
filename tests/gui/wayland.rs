@@ -278,6 +278,7 @@ pub fn run() -> anyhow::Result<()> {
                                 scale
                             });
                             assert_glyphs_match(&frame, scale);
+                            println!("Wayland frame: {}x{} at {scale}x", frame.width, frame.height);
                             return true;
                         }
                     }
@@ -642,12 +643,14 @@ pub fn run() -> anyhow::Result<()> {
                         key("b", Some("b")), remote, ctx.presenter(remote).unwrap(),
                     ));
                 });
-                wait_for(|| app.update(|ctx| visible(ctx, remote, "error_ok"))).await;
+                wait_for(|| app.update(|ctx| visible(ctx, remote, "retry_terminal"))).await;
                 app.update(|ctx| {
+                    assert!(!visible(ctx, remote, "open_plain"));
+                    assert!(!visible(ctx, remote, "pane_1"));
                     ctx.simulate_window_event(key("ctrl-shift-C", Some("c")), remote, ctx.presenter(remote).unwrap());
                     let copied = ctx.clipboard().read().plain_text;
-                    assert!(copied.starts_with("Server\nSSH disconnected:"), "{copied:?}");
-                    click(ctx, remote, "error_ok");
+                    assert!(copied.starts_with("Server\nSSH connection failed:"), "{copied:?}");
+                    click(ctx, remote, "cancel_retry");
                 });
                 wait_for(|| app.update(|ctx| !visible(ctx, remote, "popup"))).await;
                 app.update(|ctx| right_click(ctx, remote, region, true));

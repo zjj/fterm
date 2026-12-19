@@ -698,23 +698,6 @@ impl Panel {
         self.folders.iter_mut().find(|f| f.workspace.id == id)
     }
 
-    pub(super) fn preview_disconnected(&mut self, connection_id: uuid::Uuid, error: String) {
-        if self
-            .preview
-            .as_ref()
-            .is_some_and(|(_, c)| c.id == connection_id)
-        {
-            self.preview = None;
-            self.session_error = Some(error);
-        } else if let Some(folder) = self
-            .folders
-            .iter_mut()
-            .find(|f| f.connection.as_ref().is_some_and(|c| c.id == connection_id))
-        {
-            let id = folder.workspace.id;
-            self.ssh_disconnected(id, error);
-        }
-    }
     pub(super) fn reveal_workspace(&mut self, id: WorkspaceId) {
         self.folder_mut(id).collapsed = false;
     }
@@ -1034,6 +1017,40 @@ fn button_hoverable(
 }
 
 impl Workspace {
+    pub(super) fn ssh_connection_lost(&mut self, connection_id: uuid::Uuid, error: String) {
+        if self
+            .panel
+            .preview
+            .as_ref()
+            .is_some_and(|(_, c)| c.id == connection_id)
+        {
+            self.panel.preview = None;
+            self.panel.session_error = Some(error);
+            return;
+        }
+        let Some(folder) = self
+            .panel
+            .folders
+            .iter()
+            .find(|f| f.connection.as_ref().is_some_and(|c| c.id == connection_id))
+        else {
+            return;
+        };
+        let id = folder.workspace.id;
+        if self.workspace_id() == Some(id) && self.tmux.is_some() {
+            if let Some(name) = self.confirmed_tmux_name() {
+                self.deferred_restore = Some((id, name.to_owned()));
+            }
+            self.switch_local();
+        }
+        if let Some(runtime) = self.workspaces.get_mut(&id) {
+            runtime.selected = Source::local(id);
+        }
+        self.parked
+            .retain(|source, _| source.workspace != id || source.connection == 0);
+        self.panel.ssh_disconnected(id, error);
+    }
+
     pub(super) fn await_ssh(
         &mut self,
         action: &Action,
@@ -1097,7 +1114,7 @@ impl Workspace {
                 };
                 match result {
                     Err(err) => {
-                        view.panel.ssh_disconnected(id, format!("{err:#}"));
+                        view.ssh_connection_lost(connection_id, format!("{err:#}"));
                     }
                     Ok(transport) => {
                         folder.connection.as_mut().unwrap().transport = Some(transport);

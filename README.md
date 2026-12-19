@@ -47,7 +47,7 @@ Right-click a workspace, terminal, or tmux session to move it up or down among i
 
 Creating or opening a remote workspace connects through system OpenSSH. It uses your SSH config, keys and agent. When input is needed, OpenSSH opens an authentication dialog. The built-in macOS dialog hides the password by default; click the eye to show or hide it. An external `SSH_ASKPASS` helper supplies its own dialog. On Linux, install one if needed. Passwords and passphrases are not saved by fterm. Cancel and click the folder to retry.
 
-Within an app window, plain terminals and tmux share the workspace's SSH connection. fterm does not connect over SSH at startup; open the remote workspace to connect or resume its saved session. After a connection failure or disconnect, **Retry** reconnects to that workspace without repeating a pending terminal creation or file transfer.
+Within an app window, plain terminals and tmux share the workspace's SSH connection. fterm does not connect over SSH at startup; open the remote workspace to connect or resume its saved session. After a disconnect, **Retry** reconnects to that workspace and reattaches the active tmux session if it still exists. It does not repeat a pending terminal creation or file transfer. If an interrupted upload cannot be cleaned up, the error identifies the remote path to check.
 
 ## Persistent terminals
 

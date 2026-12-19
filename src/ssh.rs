@@ -158,6 +158,10 @@ fn directory_command(path: &str, interactive: bool) -> String {
 }
 
 impl Transport {
+    pub fn has_control_socket(&self) -> bool {
+        Path::new(&self.socket).exists()
+    }
+
     pub fn host(&self) -> &str {
         &self.host
     }

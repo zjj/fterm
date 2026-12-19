@@ -139,7 +139,129 @@ fn drag_and_release(
     }
 }
 
+fn disconnect_test_master() {
+    // Only the dedicated master owned by this test process, never a user's SSH client.
+    let master = std::process::Command::new("/usr/bin/pgrep")
+        .args(["-P", &std::process::id().to_string(), "-f", "^/usr/bin/ssh -M -N -T -S /tmp/fterm-"])
+        .output().unwrap();
+    assert!(master.status.success());
+    let pid = std::str::from_utf8(&master.stdout).unwrap().trim().parse::<u32>().unwrap();
+    assert!(pid > 1);
+    assert!(std::process::Command::new("/bin/kill").arg(pid.to_string()).status().unwrap().success());
+}
+
+fn ssh_reconnect() -> anyhow::Result<()> {
+    let destination = std::env::var("FTERM_TEST_SSH_HOST")?;
+    let (user, host) = destination.split_once('@').unwrap_or(("", &destination));
+    let workspace = std::env::var("FTERM_TEST_SSH_WORKSPACE_ID")
+        .map_or(Ok(42), |id| id.parse::<u64>())?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("workspace.json");
+    std::fs::write(&file, serde_json::json!({
+        "version":4,
+        "workspaces":[{"id":workspace,"name":"Recovery","ssh":{"host":host,"user":user,"port":null}}],
+        "windows":[{"workspace":workspace,"hidden":false,"tmux_session":"dev"}]
+    }).to_string())?;
+    fterm::app_builder().run(move |ctx| {
+        fterm::install_settings(ctx, dir.path().join("settings.json"));
+        fterm::reopen(ctx, false);
+        let id = ctx.window_ids().next().unwrap();
+        let weak = ctx.weak_app();
+        ctx.foreground_executor().spawn(async move {
+            let mut app = weak.upgrade().unwrap();
+            let visible = |ctx: &warpui::AppContext, name: &str| {
+                ctx.element_position_by_id_at_last_frame(id, name).is_some()
+            };
+            let panes = |ctx: &mut warpui::AppContext| {
+                visible(ctx, "pane_0") && visible(ctx, "pane_1") && !visible(ctx, "popup")
+            };
+            let folder = format!("workspace_fterm-ws-{workspace:016x}");
+            wait_until("SSH workspace", || app.update(|ctx| visible(ctx, &folder))).await;
+            app.update(|ctx| choose(ctx, id, &folder));
+            wait_until("initial SSH panes", || app.update(panes)).await;
+            disconnect_test_master();
+            wait_until("SSH disconnect retry", || app.update(|ctx| visible(ctx, "retry_terminal"))).await;
+            app.update(|ctx| {
+                assert!(!visible(ctx, "open_plain") && !visible(ctx, "pane_0"));
+                fterm::save_workspace(ctx).unwrap();
+                let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                assert_eq!(saved["windows"][0]["tmux_session"], "dev");
+                choose(ctx, id, "retry_terminal");
+            });
+            wait_until("restored SSH panes after retry", || app.update(panes)).await;
+            println!("SSH retry restored both remote panes without another prompt");
+            if let Ok(remote_dir) = std::env::var("FTERM_TEST_SSH_TRANSFER_DIR") {
+                let name = format!("recovery-{}.bin", uuid::Uuid::new_v4());
+                let local = dir.path().join(&name);
+                for attempt in ["original", "conflict", "cancel", "interrupt"] {
+                    let large = matches!(attempt, "cancel" | "interrupt");
+                    let target = if large { format!("{attempt}-{name}") } else { name.clone() };
+                    if large {
+                        std::fs::File::create(&local).unwrap().set_len(64 * 1024 * 1024).unwrap();
+                    } else {
+                        std::fs::write(&local, attempt).unwrap();
+                    }
+                    app.update(|ctx| drop_files(ctx, id, "pane_0", vec![local.to_str().unwrap().into()]));
+                    wait_until("drop destination", || app.update(|ctx| visible(ctx, "drop_upload_destination"))).await;
+                    app.update(|ctx| {
+                        choose(ctx, id, "drop_upload_destination");
+                        for event in [key("cmd-a"), Event::TypedCharacters { chars: format!("{remote_dir}/{target}") }] {
+                            ctx.simulate_window_event(event, id, ctx.presenter(id).unwrap());
+                        }
+                        choose(ctx, id, "picker_primary");
+                    });
+                    match attempt {
+                        "original" => {
+                            wait_until("first upload", || app.update(|ctx| visible(ctx, "picker_done"))).await;
+                            app.update(|ctx| choose(ctx, id, "picker_done"));
+                        }
+                        "conflict" => {
+                            wait_until("name conflict", || app.update(|ctx| visible(ctx, "drop_upload_error"))).await;
+                            app.update(|ctx| {
+                                ctx.simulate_window_event(key("cmd-c"), id, ctx.presenter(id).unwrap());
+                                assert_eq!(ctx.clipboard().read().plain_text, name);
+                                choose(ctx, id, "picker_cancel");
+                            });
+                        }
+                        _ => {
+                            wait_until("upload progress", || app.update(|ctx| visible(ctx, "transfer_in_progress"))).await;
+                            if attempt == "cancel" {
+                                app.update(|ctx| choose(ctx, id, "picker_cancel"));
+                            } else {
+                                disconnect_test_master();
+                                let mut cleanup = false;
+                                let mut retry = false;
+                                wait_until("cleanup warning and reconnect", || app.update(|ctx| {
+                                    if !cleanup && visible(ctx, "error_ok") {
+                                        choose(ctx, id, "error_copy");
+                                        let message = ctx.clipboard().read().plain_text;
+                                        assert!(message.contains("Could not clean up") && message.contains(".part"), "{message}");
+                                        choose(ctx, id, "error_ok");
+                                        cleanup = true;
+                                    } else if !retry && visible(ctx, "retry_terminal") {
+                                        choose(ctx, id, "retry_terminal");
+                                        retry = true;
+                                    }
+                                    cleanup && retry
+                                })).await;
+                            }
+                        }
+                    }
+                    wait_until("dismissed upload", || app.update(panes)).await;
+                }
+                println!("Verify {remote_dir}/{name} and remove the reported interrupted .part file");
+            }
+            dir.close().unwrap();
+            app.update(|ctx| ctx.terminate_app(TerminationMode::ForceTerminate, Some(Ok(()))));
+        }).detach();
+    })
+}
+
 pub fn run() -> anyhow::Result<()> {
+    if std::env::var("FTERM_TEST_SSH_RECONNECT").as_deref() == Ok("1") {
+        tty::setup_env();
+        return ssh_reconnect();
+    }
     let askpass = std::process::Command::new("/usr/bin/osascript")
         .args([
             "-lJavaScript",

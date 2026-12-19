@@ -921,8 +921,7 @@ impl Workspace {
                 move |view, result, ctx| {
                     let Some(picker) = view.panel.picker.as_mut().filter(|p| p.id == id) else {
                         if let Err(err) = result {
-                            view.panel
-                                .preview_disconnected(connection_id, format!("{err:#}"));
+                            view.ssh_connection_lost(connection_id, format!("{err:#}"));
                             ctx.notify();
                         }
                         return;
@@ -1195,9 +1194,7 @@ impl Workspace {
                 picker.reveal_selection();
             }
             Action::Select => {
-                if let State::ConfirmDrop(upload) = &mut picker.state {
-                    upload.destination.select_filename();
-                } else if matches!(picker.state, State::Ready(_)) {
+                if matches!(picker.state, State::Ready(_)) {
                     if let Some(upload) = picker.drop_browser.take() {
                         picker.return_to_drop(upload, true);
                         self.marked.clear();
@@ -1348,7 +1345,9 @@ impl Workspace {
                 }
                 Err(err) if err.is::<DestinationExists>() => {
                     picker.state = previous;
-                    if matches!(picker.state, State::Ready(_)) {
+                    if let State::ConfirmDrop(upload) = &mut picker.state {
+                        upload.destination.select_filename();
+                    } else if matches!(picker.state, State::Ready(_)) {
                         picker.filename_focused = true;
                         if let Some(input) = picker.input() {
                             input.select_all();
@@ -1859,7 +1858,16 @@ impl Workspace {
                         ),
                     ));
                 }
-                list.add_child(summary.finish());
+                let summary = summary.finish();
+                if progress.is_some_and(|p| p.copied > 0 && p.copied < p.total) {
+                    list.add_child(
+                        SavePosition::new(summary, "transfer_in_progress")
+                            .for_single_frame()
+                            .finish(),
+                    );
+                } else {
+                    list.add_child(summary);
+                }
             }
             State::Complete { target, bytes } => {
                 list = list.with_spacing(5.);

@@ -171,7 +171,7 @@ Settings → Shell → **Session Persistence**（`session_persistence`）控制�
 
 ### 工作区恢复
 
-- 主动关标签或窗格会结束对应 window 或 pane；关闭应用窗口或退出 fterm 只断开客户端。当前 tmux 会话结束或断线时，返回同工作区的普通终端或空态；后台会话结束不改变当前视图。
+- 主动关标签或窗格会结束对应 window 或 pane；关闭应用窗口或退出 fterm 只断开客户端。当前 tmux 会话结束或断线时，返回同工作区的普通终端或空态；后台会话结束不改变当前视图。SSH 主连接断开时保留前台已确认的 tmux 会话名，丢弃该连接的旧视图，点 **Retry** 按原名恢复，不创建新会话。
 - 正常退出或关闭最后一个窗口时，记录各窗口当前已确认会话的工作区 ID、会话名和侧栏显隐，保留尚待重连的 SSH 记录。下次启动直接重连本地会话；SSH 显示侧栏，等用户选择工作区。
 - 仅在原工作区按完整名称重连，不预启动 Shell；失败提示，不另建同名会话。后台会话可从工作区重连。原服务端和会话必须仍在运行，命名规则和工作区文件不能替代磁盘备份。
 - 本地和 SSH 普通终端的进程与布局都不恢复，旧存档的普通布局也忽略；不影响 Shell 自己的历史。`-e` 窗口不参与保存或恢复。
@@ -238,6 +238,7 @@ Settings → Shell → **Session Persistence**（`session_persistence`）控制�
 | 环境变量 | 夹具与检查 |
 | --- | --- |
 | `FTERM_TEST_SSH_HOST` | 指定测试主机，启用 SSH 用例。 |
+| `FTERM_TEST_SSH_RECONNECT=1` | 单独运行 macOS 断线回归。专用 `dev` 会话同一窗口需有 `%0`、`%1` 两个窗格。中止测试进程自己的 SSH 主连接，验证恢复记录和重试。若同时指定 `FTERM_TEST_SSH_TRANSFER_DIR`，还测试同名上传、取消和传输中断；检查原文件内容为 `original`、取消和中断的目标未发布，并清理测试文件和报错指定的 `.part`。 |
 | `FTERM_TEST_SSH_HISTORY` | 设为只存在于该窗格历史中的文本，核对重连后的查找与复制。 |
 | `FTERM_TEST_SSH_HOVER=1` | 首个可见行从存在的普通文件绝对路径开始，行尾留空。核对悬停确认、迅速移开不误显示和移开清除。 |
 | `FTERM_TEST_SSH_HOVER=checks` | 同上，第二、三行再分别放一个不存在的绝对路径和一个目录的绝对路径；额外验证未确认提示及普通下载入口。 |
@@ -259,7 +260,7 @@ Settings → Shell → **Session Persistence**（`session_persistence`）控制�
 
 [原生渲染适配器](./src/native.rs)按窗口共享离屏 OpenGL 上下文（macOS 用 CGL，Linux 用 Wayland EGL）、Alacritty 字形缓存和帧缓冲。每个窗格独立提交字符、背景、光标、输入法预编辑与装饰线，按显示比例渲染。纯输出更新复用视图树，窗格内容、尺寸和比例未变时复用上一张图。变化的窗格通过 `glReadPixels` 读回 RGBA，翻转行序后由 WarpUI 合成，保留裁剪、分隔条和菜单层级。这不是零拷贝，也不是独立 Alacritty 窗口直出。
 
-每个窗口复用一个按最大窗格字节数增长的 RGBA 读回缓冲区，按逆行序复制到各窗格独立持有的图像。在 [fterm](./) 运行 `sh build.sh bench --offline --locked --bench render`。基准使用临时本地工作区并禁用 tmux，等待四个普通 PTY 就绪。可设置 `FTERM_BENCH_FRAME="$PWD/target/render.png"` 保存结束后的对照帧，或设置 `FTERM_BURST=1` 取消限速。
+每个窗口复用一个按最大窗格字节数增长的 RGBA 读回缓冲区，按逆行序复制到各窗格独立持有的图像。在 [fterm](./) 运行 `sh build.sh bench --offline --locked --bench render`。基准使用临时本地工作区并禁用 tmux，每次分屏前等待对应 PTY 和窗格布局就绪。可设置 `FTERM_BENCH_FRAME="$PWD/target/render.png"` 保存结束后的对照帧，或设置 `FTERM_BURST=1` 取消限速。Wayland 窗口尺寸可能由合成器决定，比较时需核对实际帧尺寸和缩放比例。
 
 [基准](./benches/render.rs)使用四个独立 PTY，每个以每秒 120 批、每批 32 行输出 600 批彩色日志。四个终端均响应末尾光标位置查询后结束计时。CPU 按应用进程用户态和内核态总时间计算，单核为 100%，不含日志生产进程。FPS 和 P95 来自 WarpUI 绘制回调，不代表显示器实际呈现时间。
 
