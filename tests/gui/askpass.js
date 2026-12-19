@@ -9,6 +9,8 @@ run = function () {
     const dialog = passwordDialog('SSH test prompt');
     const { alert, eye, masked, revealed } = dialog;
     const window = alert.window;
+    expect(alert.icon.isEqual($.NSImage.imageNamed($.NSImageNameLockLockedTemplate)),
+        'The password prompt must show the system lock instead of the helper icon.');
     expect(masked.isKindOfClass($.NSSecureTextField) && !masked.isHidden && revealed.isHidden,
         'The prompt must start with secure input.');
     window.makeFirstResponder(masked);

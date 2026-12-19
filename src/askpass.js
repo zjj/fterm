@@ -66,6 +66,7 @@ ObjC.registerSubclass({
 
 function passwordDialog(prompt) {
     const alert = $.NSAlert.alloc.init;
+    alert.icon = $.NSImage.imageNamed($.NSImageNameLockLockedTemplate);
     alert.messageText = title;
     alert.informativeText = prompt;
     alert.addButtonWithTitle('OK');
