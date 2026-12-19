@@ -140,6 +140,20 @@ fn drag_and_release(
 }
 
 pub fn run() -> anyhow::Result<()> {
+    let askpass = std::process::Command::new("/usr/bin/osascript")
+        .args([
+            "-lJavaScript",
+            "-e",
+            include_str!("../../src/askpass.js"),
+            "-e",
+            include_str!("askpass.js"),
+        ])
+        .output()?;
+    anyhow::ensure!(
+        askpass.status.success(),
+        "SSH askpass GUI check failed: {}",
+        String::from_utf8_lossy(&askpass.stderr).trim()
+    );
     tty::setup_env();
     fterm::app_builder().run(|ctx|{
         let settings_dir=tempfile::Builder::new().prefix("fterm-test-").tempdir().unwrap();

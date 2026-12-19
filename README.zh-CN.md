@@ -45,7 +45,7 @@ macOS 按 **`⌘⇧J`**，Linux 按 **`Ctrl+Shift+J`**，可见的工作区、�
 
 ### 远程工作区（SSH）
 
-创建或打开远程工作区时，系统 OpenSSH 使用已有 SSH 配置、密钥和 Agent，需交互时才弹出认证框。macOS 提供内置备用对话框；Linux 请安装 SSH askpass 助手，必要时设置 `SSH_ASKPASS`。fterm 不保存密码或密钥口令。取消后可点击文件夹重试。
+创建或打开远程工作区时，系统 OpenSSH 使用已有 SSH 配置、密钥和 Agent，需交互时才弹出认证框。macOS 的内置认证框默认遮挡密码，可点眼睛显示或重新隐藏；若使用外部 `SSH_ASKPASS` 助手，则由助手决定界面。Linux 可按需安装 SSH askpass 助手。fterm 不保存密码或密钥口令。取消后可点击文件夹重试。
 
 同一个应用窗口内，工作区的普通终端和 tmux 共用 SSH 连接。fterm 启动时不主动连接 SSH；打开远程工作区后才建立连接或恢复会话。
 

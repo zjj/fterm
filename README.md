@@ -45,7 +45,7 @@ Right-click a workspace, terminal, or tmux session to move it up or down among i
 
 ### Remote (SSH)
 
-Creating or opening a remote workspace connects through system OpenSSH. It uses your SSH config, keys and agent. When input is needed, OpenSSH opens an authentication dialog. macOS includes a fallback dialog; on Linux install an SSH askpass helper and configure `SSH_ASKPASS` if necessary. Passwords and passphrases are not saved by fterm. Cancel and click the folder to retry.
+Creating or opening a remote workspace connects through system OpenSSH. It uses your SSH config, keys and agent. When input is needed, OpenSSH opens an authentication dialog. The built-in macOS dialog hides the password by default; click the eye to show or hide it. An external `SSH_ASKPASS` helper supplies its own dialog. On Linux, install one if needed. Passwords and passphrases are not saved by fterm. Cancel and click the folder to retry.
 
 Within an app window, plain terminals and tmux share the workspace's SSH connection. fterm does not connect over SSH at startup; open the remote workspace to connect or resume its saved session.
 

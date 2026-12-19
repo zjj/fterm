@@ -274,7 +274,7 @@ fn run(
     if std::env::var_os("SSH_ASKPASS").is_none() {
         use std::os::unix::fs::PermissionsExt;
         let helper = dir.path().join("askpass");
-        std::fs::write(&helper, include_str!("askpass.applescript"))?;
+        std::fs::write(&helper, include_str!("askpass.js"))?;
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))?;
         cmd.env("SSH_ASKPASS", helper);
     }
