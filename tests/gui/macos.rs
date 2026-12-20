@@ -2531,7 +2531,12 @@ pub fn run() -> anyhow::Result<()> {
                         assert!(ctx.element_position_by_id_at_last_frame(fallback, "pane_1").is_none());
                         assert!(ctx.element_position_by_id_at_last_frame(fallback, "pane_7").is_none());
                         let bounds = |name| ctx.element_position_by_id_at_last_frame(fallback, name).unwrap();
+                        let icon = bounds("error_icon");
+                        let message = bounds("error_message");
+                        assert!((icon.origin_x() - message.origin_x()).abs() < 1., "{icon:?} above {message:?}");
+                        assert!(icon.max_y() < message.origin_y());
                         let copy = bounds("error_copy");
+                        assert!(message.max_y() < copy.origin_y());
                         let cancel = bounds("cancel_retry");
                         let retry = bounds("retry_terminal");
                         assert!(copy.max_x() < cancel.origin_x() && cancel.max_x() < retry.origin_x());

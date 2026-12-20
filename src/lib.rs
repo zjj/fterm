@@ -70,6 +70,9 @@ impl AssetProvider for Assets {
         if path == "check.svg" {
             return Ok(Cow::Borrowed(include_bytes!("../assets/check.svg")));
         }
+        if path == "alert.svg" {
+            return Ok(Cow::Borrowed(include_bytes!("../assets/alert.svg")));
+        }
         macro_rules! icons {
             ($($name:literal),*)=>{match path {
                 $($name=>include_bytes!(concat!("../vendor/warp/app/assets/bundled/svg/",$name)) as &[u8],)*

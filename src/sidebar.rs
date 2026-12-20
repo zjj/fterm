@@ -3222,41 +3222,14 @@ impl Workspace {
     fn error_dialog(&self) -> Box<dyn Element> {
         let message = self.panel.current_error().expect("pending error");
         let colors = self.colors;
+        let icon = SavePosition::new(tinted_icon(colors.error_text, "alert.svg", 44.), "error_icon")
+            .for_single_frame()
+            .finish();
         let header = Flex::row()
-            .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_spacing(10.)
-            .with_child(
-                ConstrainedBox::new(
-                    Container::new(
-                        Flex::row()
-                            .with_main_axis_alignment(MainAxisAlignment::Center)
-                            .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                            .with_child(
-                                Text::new_inline("!", self.ui, 14.)
-                                    .with_color(colors.error_text)
-                                    .finish(),
-                            )
-                            .finish(),
-                    )
-                    .with_background_color(colors.overlay(36))
-                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(12.)))
-                    .finish(),
-                )
-                .with_width(24.)
-                .with_height(24.)
-                .finish(),
-            )
-            .with_child(
-                Flex::column()
-                    .with_main_axis_size(MainAxisSize::Min)
-                    .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
-                    .with_spacing(1.)
-                    .with_child(dialog_title(colors, self.ui, "Error"))
-                    .with_child(dialog_caption(colors, self.ui, "Details"))
-                    .finish(),
-            )
+            .with_child(Container::new(icon).with_padding_left(8.).finish())
             .finish();
         let detail = Text::new(message.to_owned(), self.ui, 13.)
+            .soft_wrap(true)
             .with_color(colors.fg)
             .with_selection_color(colors.selection)
             .copyable();
@@ -3275,10 +3248,7 @@ impl Workspace {
             .finish();
         let scroll = ClippedScrollable::vertical(
             self.panel.error_scroll.clone(),
-            Container::new(detail)
-                .with_horizontal_padding(10.)
-                .with_vertical_padding(8.)
-                .finish(),
+            Container::new(detail).with_horizontal_padding(8.).finish(),
             ScrollbarWidth::Custom(4.),
             Fill::Solid(colors.overlay(40)),
             Fill::Solid(colors.overlay(90)),
@@ -3316,18 +3286,12 @@ impl Workspace {
         let body = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
-            .with_spacing(12.)
+            .with_spacing(16.)
             .with_child(header)
             .with_child(
                 Shrinkable::new(
                     1.,
-                    region_frame(
-                        colors,
-                        ConstrainedBox::new(scroll).with_max_height(220.).finish(),
-                        8.,
-                    )
-                    .with_background_color(colors.overlay(12))
-                    .finish(),
+                    ConstrainedBox::new(scroll).with_max_height(220.).finish(),
                 )
                 .finish(),
             )
