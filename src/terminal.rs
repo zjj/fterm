@@ -988,29 +988,18 @@ mod tests {
     }
     #[test]
     fn right_click_respects_mouse_capture_and_shift() {
-        let (tx, rx) = async_channel::unbounded();
-        let session = Session::start(1, tx, GridSize(80,24,[8,18]), tty::Options {
-            shell: Some(tty::Shell::new("/bin/sh".into(), vec!["-c".into(),
-                "stty raw -echo; printf '\\033[?1000h\\033[?1006h\\033]2;ready\\007'; dd bs=1 count=9 2>/dev/null | od -An -tx1".into()])),
-            ..Default::default()
-        }).unwrap();
-        let start = std::time::Instant::now();
-        loop {
-            assert!(start.elapsed().as_secs() < 5, "missing mouse report");
-            match rx.try_recv() {
-                Ok((_, Event::Title(title))) if title == "ready" => {
-                    let position = pathfinder_geometry::vector::vec2f(8., 36.);
-                    let right = Pointer::Right(position);
-                    assert_eq!(
-                        session.pointer(8., 36., right, true),
-                        Some(PointerAction::ContextMenu(position, false))
-                    );
-                    assert_eq!(session.pointer(8., 36., right, false), None);
-                }
-                Ok((_, Event::Exit)) => break,
-                _ => std::thread::sleep(std::time::Duration::from_millis(5)),
-            }
-        }
+        let (session, rx) = command(
+            "stty raw -echo; printf '\\033[?1000h\\033[?1006h\\033]2;ready\\007'; dd bs=1 count=18 2>/dev/null | od -An -v -tx1; printf '\\033]2;done\\007'; read x",
+        );
+        wait_until(|| matches!(rx.try_recv(), Ok((_, Event::Title(title))) if title == "ready"));
+        let position = pathfinder_geometry::vector::vec2f(8., 36.);
+        let right = Pointer::Right(position);
+        assert_eq!(
+            session.pointer(8., 36., right, true),
+            Some(PointerAction::ContextMenu(position, false))
+        );
+        assert_eq!(session.pointer(8., 36., right, false), None);
+        wait_until(|| matches!(rx.try_recv(), Ok((_, Event::Title(title))) if title == "done"));
         let text: String = session
             .grid
             .lock()
@@ -1018,7 +1007,13 @@ mod tests {
             .display_iter
             .map(|c| c.c)
             .collect();
-        assert!(text.contains("1b 5b 3c 32 3b 32 3b 33 4d"), "{text}");
+        assert_eq!(
+            text.split_whitespace().collect::<Vec<_>>(),
+            [
+                "1b", "5b", "3c", "32", "3b", "32", "3b", "33", "4d", "1b", "5b", "3c", "32", "3b",
+                "32", "3b", "33", "6d",
+            ]
+        );
     }
     #[test]
     fn independent_pty_output_and_resize() {

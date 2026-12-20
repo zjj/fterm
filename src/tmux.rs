@@ -166,6 +166,16 @@ pub(super) fn list_sessions(
     Ok(discover(socket, remote)?.entries)
 }
 
+fn literal_format(field: &str) -> String {
+    // Older tmux escapes $HOME-like text when printing command replies.
+    // Protect every dollar with a suffix that can be removed unambiguously.
+    format!("#{{s/[$]/$-/:{field}}}")
+}
+
+fn decode_literal(value: &str) -> String {
+    value.replace("$-", "$")
+}
+
 pub(super) async fn remote_pane_directory(
     transport: &Transport,
     socket: &str,
@@ -177,7 +187,7 @@ pub(super) async fn remote_pane_directory(
         "-p",
         "-t",
         &format!("%{pane}"),
-        "#{pane_current_path}",
+        &literal_format("pane_current_path"),
     ]);
     let output = async_process::Command::from(transport.tmux(&tmux))
         .stdin(Stdio::null())
@@ -198,7 +208,7 @@ pub(super) async fn remote_pane_directory(
         path.starts_with('/') && !path.chars().any(char::is_control),
         "Invalid remote tmux pane directory"
     );
-    Ok(path.to_owned())
+    Ok(decode_literal(path))
 }
 
 pub(super) fn discover(socket: &str, remote: Option<&Transport>) -> Result<Sessions> {
@@ -313,10 +323,10 @@ pub(super) fn move_session(
     );
     Ok(())
 }
-const PANES: &str = concat!(
-    "list-panes -s -F \"#{window_id} #{window_active} #{pane_id} #{pane_active} ",
+const PANE_FIELDS: &str = concat!(
+    "#{window_id} #{window_active} #{pane_id} #{pane_active} ",
     "#{window_visible_layout} #{pane_width} #{pane_height} #{pane_pid} ",
-    "#{?FTERM_MANAGED_SOCKET,#{session_attached},1} #{automatic-rename}|#{window_name}\"",
+    "#{?FTERM_MANAGED_SOCKET,#{session_attached},1} #{automatic-rename}",
 );
 const SCREEN: &str = concat!(
     "#{cursor_x}|#{cursor_y}|#{alternate_on}|#{cursor_flag}|#{bracket_paste_flag}|",
@@ -1136,7 +1146,11 @@ fn drive(
             && !pending.iter().any(|r| matches!(r, Request::List))
             && !queued.iter().any(|(_, r)| matches!(r, Request::List))
         {
-            queued.push_front((PANES.into(), Request::List));
+            let title = literal_format("window_name");
+            queued.push_front((
+                format!("list-panes -s -F '{PANE_FIELDS}|{title}'"),
+                Request::List,
+            ));
             dirty = false;
         }
         while attached && pending.len() < MAX_IN_FLIGHT {
@@ -1339,7 +1353,7 @@ mod tests {
         }
         let home = tempfile::tempdir().unwrap();
         let home_path = home.path().canonicalize().unwrap();
-        let name = "work '\" #{pane_id} $HOME \\;";
+        let name = "work '\" #{pane_id} $HOME ${HOME} $- \\;";
         let updated = home_path.join(name);
         std::fs::create_dir(&updated).unwrap();
         let socket = Socket::new();
@@ -1364,13 +1378,13 @@ mod tests {
         let active = windows.iter().find(|window| window.active).unwrap();
         assert_eq!(active.title.text, "early window");
         assert_eq!(
-            socket.run(&[
+            decode_literal(&socket.run(&[
                 "list-windows",
                 "-t",
                 "=dev",
                 "-F",
-                "#{pane_current_path}",
-            ]),
+                &literal_format("pane_current_path"),
+            ])),
             format!("/\n{}\n", updated.display())
         );
         assert_eq!(
@@ -1959,7 +1973,7 @@ mod tests {
             &socket.0,
             Target::Open(DEFAULT_SESSION.into()),
             Some(
-                "stty raw -echo; printf '\\033[31mvisible %s\\n' '\\screen'; od -An -v -tx1 -N 6; exec sleep 120",
+                "stty raw -echo; printf '\\033[31mvisible %s\\n' '\\screen'; od -An -v -tx1 -N 6 | awk '{$1 = $1; print}'; exec sleep 120",
             ),
         );
         let commands = client.commands();
@@ -1979,7 +1993,7 @@ mod tests {
             _ => None,
         });
 
-        let title = "项目 | \"A\" $HOME #{pid};";
+        let title = r#"项目 | "'A'" $HOME ${HOME} $- #{pid};"#;
         commands
             .send(format!(
                 "new-window -a -t @{first_window} -n {}",
@@ -2071,6 +2085,8 @@ mod tests {
         let remaining = layout_when(&updates, |windows| windows[1].panes.len() == 2);
         assert!(remaining[1].panes.iter().all(|pane| pane.id != other));
         assert_eq!(remaining[0].panes[0].pid, pid);
+        // Keep the socket available for the client's final session check.
+        socket.run(&["set-option", "-s", "exit-empty", "off"]);
         socket.run(&["kill-session", "-t", "=fterm"]);
         until(&updates, |update| {
             matches!(update, Update::Ended).then_some(())
@@ -2181,7 +2197,7 @@ fn windows(lines: &[Vec<u8>]) -> Result<(bool, Vec<Window>)> {
                 layout: Layout::parse(layout)?,
                 encoded: (*layout).into(),
                 title: WindowTitle {
-                    text: title.into(),
+                    text: decode_literal(title),
                     automatic: *automatic == "1",
                 },
                 panes: vec![],
