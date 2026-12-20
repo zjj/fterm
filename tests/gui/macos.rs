@@ -1870,6 +1870,12 @@ pub fn run() -> anyhow::Result<()> {
                 ctx.window_ids().find(|w|!old.contains(w)).unwrap()
             });
             wait().await;
+            app.update(|ctx| {
+                assert!(ctx.element_position_by_id_at_last_frame(restored, "empty_workspace_action").is_some());
+                assert!(ctx.element_position_by_id_at_last_frame(restored, "pane_1").is_none());
+                choose(ctx, restored, "empty_workspace_action");
+            });
+            wait().await;
             app.update(|ctx|{
                 assert!(ctx.element_position_by_id_at_last_frame(restored,"pane_1").is_some());
                 assert!(ctx.element_position_by_id_at_last_frame(restored,"pane_2").is_none());
@@ -2412,6 +2418,21 @@ pub fn run() -> anyhow::Result<()> {
                     });
                     let other_pid = tmux_text(&["display-message", "-p", "-t", "%4", "#{pane_pid}"]);
                     assert_eq!(tmux_text(&["display-message", "-p", "-t", "%4", "#{session_name}"]).trim(), "project B");
+                    let other_session = tmux_text(&["display-message", "-p", "-t", "%4", "#{session_id}"]);
+                    tmux_text(&["set-option", "-t", other_session.trim(), "@fterm-order", "0"]);
+                    let panes = ["list-panes", "-a", "-F", "#{session_id} #{window_id} #{pane_pid}"];
+                    let before_launch = tmux_text(&panes);
+                    assert!(catalog()["windows"].as_array().unwrap().is_empty());
+                    let launched = app.update(|ctx| {
+                        fterm::reopen(ctx, false);
+                        ctx.window_ids().find(|&id| id != window).unwrap()
+                    });
+                    wait_until("startup attached to the first tmux session", || app.update(|ctx| {
+                        ctx.element_position_by_id_at_last_frame(launched, "pane_4").is_some()
+                    })).await;
+                    assert_eq!(tmux_text(&panes), before_launch, "launch created a tmux pane");
+                    app.update(|ctx| ctx.windows().close_window(launched, TerminationMode::ForceTerminate));
+                    tmux_text(&["set-option", "-u", "-t", other_session.trim(), "@fterm-order"]);
                     wait().await;
                     app.update(|ctx| choose(ctx, window, &session_a));
                     wait().await;

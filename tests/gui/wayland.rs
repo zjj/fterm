@@ -591,6 +591,11 @@ pub fn run() -> anyhow::Result<()> {
                     fterm::reopen(ctx, false);
                     ctx.window_ids().find(|&id| id != window_id).unwrap()
                 });
+                wait_for(|| app.update(|ctx| visible(ctx, reopened, "empty_workspace_action"))).await;
+                app.update(|ctx| {
+                    assert!(!visible(ctx, reopened, "pane_1"));
+                    click(ctx, reopened, "empty_workspace_action");
+                });
                 wait_for(|| app.update(|ctx| visible(ctx, reopened, "pane_1"))).await;
                 let cwd_file = dir.path().join("reopened-cwd");
                 app.update(|ctx| {

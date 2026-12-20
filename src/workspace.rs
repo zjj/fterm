@@ -1,4 +1,4 @@
-use super::{Menu, Store, Workspace, open, open_window, settings, tmux};
+use super::{Menu, Store, WindowStart, Workspace, open_window, settings, tmux};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -659,17 +659,21 @@ pub fn reopen(ctx: &mut AppContext, hold: bool) {
             for (workspace, name, hidden) in windows {
                 open_window(
                     ctx,
-                    None,
+                    WindowStart::Tmux(workspace, tmux::Target::Restore(name)),
                     hold,
                     hidden,
-                    Some((workspace, tmux::Target::Restore(name))),
                     Ok(snapshot.workspaces.clone()),
                 );
             }
             return;
         }
     }
-    open_window(ctx, None, hold, false, None, snapshot.map(|s| s.workspaces));
+    let start = if hold {
+        WindowStart::NewTerminal(None)
+    } else {
+        WindowStart::AttachFirstSession
+    };
+    open_window(ctx, start, hold, false, snapshot.map(|s| s.workspaces));
 }
 
 pub fn save(ctx: &AppContext) -> Result<()> {
@@ -788,7 +792,20 @@ pub(super) fn callbacks() -> AppCallbacks {
         on_become_active: Some(Box::new(crate::bell::activated)),
         #[cfg(target_os = "macos")]
         on_notification_clicked: Some(Box::new(crate::bell::clicked)),
-        on_new_window_requested: Some(Box::new(|ctx| open(ctx, None, false))),
+        on_new_window_requested: Some(Box::new(|ctx| {
+            if ctx.window_ids().next().is_none() {
+                reopen(ctx, false);
+            } else {
+                let workspaces = catalog(ctx, false);
+                open_window(
+                    ctx,
+                    WindowStart::AttachFirstSession,
+                    false,
+                    false,
+                    workspaces,
+                );
+            }
+        })),
         on_should_close_window: Some(Box::new(|id, ctx| approve(ctx, Some(id), false))),
         on_should_terminate_app: Some(Box::new(|source, ctx| {
             approve(ctx, None, source == TerminationRequestSource::System)

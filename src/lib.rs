@@ -387,6 +387,12 @@ struct TerminalView {
     active: u64,
 }
 
+enum WindowStart {
+    NewTerminal(Option<tty::Shell>),
+    AttachFirstSession,
+    Tmux(WorkspaceId, tmux::Target),
+}
+
 pub fn open(ctx: &mut AppContext, shell: Option<tty::Shell>, hold: bool) {
     ensure_settings(ctx);
     let catalog = if shell.is_some() {
@@ -394,7 +400,7 @@ pub fn open(ctx: &mut AppContext, shell: Option<tty::Shell>, hold: bool) {
     } else {
         workspace::catalog(ctx, false)
     };
-    open_window(ctx, shell, hold, false, None, catalog);
+    open_window(ctx, WindowStart::NewTerminal(shell), hold, false, catalog);
 }
 
 pub use workspace::{reopen, save as save_workspace};
@@ -407,10 +413,9 @@ fn ensure_settings(ctx: &mut AppContext) {
 
 fn open_window(
     ctx: &mut AppContext,
-    shell: Option<tty::Shell>,
+    start: WindowStart,
     hold: bool,
     hidden: bool,
-    target: Option<(WorkspaceId, tmux::Target)>,
     catalog: anyhow::Result<Vec<WorkspaceConfig>>,
 ) -> warpui::WindowId {
     ensure_settings(ctx);
@@ -480,7 +485,7 @@ fn open_window(
             },
         );
         let mut workspace = Workspace {
-            persistent: shell.is_none(),
+            persistent: !matches!(&start, WindowStart::NewTerminal(Some(_))),
             tmux: None,
             source: None,
             deferred_restore: None,
@@ -518,22 +523,27 @@ fn open_window(
         }
         match catalog {
             Ok(items) => {
-                let initial = target
-                    .as_ref()
-                    .map(|(id, _)| *id)
-                    .or_else(|| items.first().filter(|w| w.ssh.is_none()).map(|w| w.id));
+                let initial = match &start {
+                    WindowStart::Tmux(id, _) => Some(*id),
+                    _ => items.first().filter(|w| w.ssh.is_none()).map(|w| w.id),
+                };
                 workspace.panel.init_tree(items);
-                if let Some((id, tmux::Target::Restore(name))) = &target
+                if let WindowStart::Tmux(id, tmux::Target::Restore(name)) = &start
                     && workspace.panel.is_remote(*id)
                 {
                     workspace.panel.hidden = false;
                     workspace.deferred_restore = Some((*id, name.clone()));
                 } else if let Some(id) = initial {
-                    workspace.select_workspace(id, ctx);
-                    if let Some((_, target)) = target {
-                        workspace.switch_tmux(target, ctx);
-                    } else {
-                        workspace.add(shell, ctx);
+                    match start {
+                        WindowStart::AttachFirstSession => workspace.attach_first_session(id, ctx),
+                        WindowStart::NewTerminal(shell) => {
+                            workspace.select_workspace(id, ctx);
+                            workspace.add(shell, ctx);
+                        }
+                        WindowStart::Tmux(_, target) => {
+                            workspace.select_workspace(id, ctx);
+                            workspace.switch_tmux(target, ctx);
+                        }
                     }
                 }
             }
@@ -2889,10 +2899,9 @@ pub fn run() -> anyhow::Result<()> {
             let catalog = workspace::catalog(ctx, true);
             open_window(
                 ctx,
-                None,
+                WindowStart::Tmux(WorkspaceId::LEGACY_TMUX, tmux::Target::Open(name)),
                 false,
                 false,
-                Some((WorkspaceId::LEGACY_TMUX, tmux::Target::Open(name))),
                 catalog,
             );
         } else if shell.is_some() {

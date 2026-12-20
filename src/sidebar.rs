@@ -110,6 +110,12 @@ enum OptionMark {
     Shortcut(Binding),
 }
 
+enum SessionQuery {
+    Refresh,
+    AttachFirst,
+    Delete,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Field {
     Command,
@@ -1166,7 +1172,17 @@ impl Workspace {
         id: WorkspaceId,
         ctx: &mut warpui::ViewContext<Self>,
     ) {
-        self.query_sessions(id, false, ctx);
+        self.query_sessions(id, SessionQuery::Refresh, ctx);
+    }
+
+    pub(super) fn attach_first_session(
+        &mut self,
+        id: WorkspaceId,
+        ctx: &mut warpui::ViewContext<Self>,
+    ) {
+        self.panel.reveal_workspace(id);
+        self.select_workspace(id, ctx);
+        self.query_sessions(id, SessionQuery::AttachFirst, ctx);
     }
 
     pub(super) fn new_terminal(
@@ -1229,9 +1245,10 @@ impl Workspace {
     fn query_sessions(
         &mut self,
         id: WorkspaceId,
-        deleting: bool,
+        query: SessionQuery,
         ctx: &mut warpui::ViewContext<Self>,
     ) {
+        let deleting = matches!(query, SessionQuery::Delete);
         let remote = match self.panel.transport(id) {
             Ok(remote) => remote,
             Err(err) => {
@@ -1307,6 +1324,19 @@ impl Workspace {
                     } else {
                         workspace.panel.session_error = Some("Close all tmux sessions first.".into());
                     }
+                } else if matches!(query, SessionQuery::AttachFirst)
+                    && workspace.source == Some(Source::local(id))
+                    && workspace.tabs.is_empty()
+                    && workspace.panel.menu.is_none()
+                    && workspace.panel.edit.is_none()
+                {
+                    let session = workspace
+                        .sidebar_sessions(workspace.panel.folder(id))
+                        .next()
+                        .map(|session| session.id);
+                    if let Some(session) = session {
+                        workspace.switch_tmux(tmux::Target::Attach(session), ctx);
+                    }
                 }
                 ctx.notify();
             },
@@ -1336,7 +1366,7 @@ impl Workspace {
         if self.panel.folder(id).disconnected() {
             self.finish_workspace_deletion(id, ctx);
         } else {
-            self.query_sessions(id, true, ctx);
+            self.query_sessions(id, SessionQuery::Delete, ctx);
         }
     }
 
