@@ -1,4 +1,4 @@
-# fterm v0.6.0：Warp 界面 + Alacritty 终端
+# fterm v0.6.1：Warp 界面 + Alacritty 终端
 
 ## 目标
 
