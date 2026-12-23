@@ -36,7 +36,7 @@ alacritty = { path = "vendor/alacritty/alacritty", default-features = false }
 core-text = "20.1"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSAttributedString", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSWindow"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSString", "NSUserDefaults", "NSValue"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 alacritty = { path = "vendor/alacritty/alacritty", default-features = false, features = ["wayland"] }

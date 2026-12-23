@@ -2753,6 +2753,19 @@ impl TypedActionView for Workspace {
 }
 
 pub fn app_builder() -> platform::AppBuilder {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::{NSDictionary, NSNumber, NSString, NSUserDefaults};
+
+        // Prefer key repeat over AppKit's accent picker without overriding user preferences.
+        let defaults = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[&*NSString::from_str("ApplePressAndHoldEnabled")],
+            &[&NSNumber::new_bool(false)],
+        );
+        // SAFETY: The dictionary contains only property-list keys and values.
+        unsafe { NSUserDefaults::standardUserDefaults().registerDefaults(&defaults) };
+    }
     let builder = platform::AppBuilder::new(workspace::callbacks(), Box::new(Assets), None);
     #[cfg(target_os = "macos")]
     let builder = {
