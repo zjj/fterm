@@ -1,12 +1,12 @@
 [package]
 name = "fterm"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false
 
 [package.metadata.release]
-bundle-build = 8
+bundle-build = 9
 
 [dependencies]
 chrono = "0.4"
