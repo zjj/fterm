@@ -14,6 +14,7 @@ pub use settings::install as install_settings;
 #[path = "../vendor/alacritty/alacritty/src/macos/proc.rs"]
 mod proc;
 mod sftp;
+mod shell_integration;
 mod shortcuts;
 mod sidebar;
 mod ssh;
@@ -72,6 +73,9 @@ impl AssetProvider for Assets {
         }
         if path == "alert.svg" {
             return Ok(Cow::Borrowed(include_bytes!("../assets/alert.svg")));
+        }
+        if path == "terminal-command-failure.svg" {
+            return Ok(Cow::Borrowed(include_bytes!("../assets/terminal-command-failure.svg")));
         }
         macro_rules! icons {
             ($($name:literal),*)=>{match path {
@@ -197,6 +201,7 @@ struct Pane {
     branch_check: Option<std::time::Instant>,
     mouse: MouseStateHandle,
     pointer: MouseStateHandle,
+    command_hover: Rc<Cell<Option<usize>>>,
 }
 
 impl Pane {
@@ -322,6 +327,7 @@ struct Workspace {
     hint_targets: hints::Visible,
     prefs: Preferences,
     settings: SettingsPanel,
+    shell_integration: shell_integration::Integration,
     colors: Colors,
     tabs: Vec<Tab>,
     groups: Vec<Group>,
@@ -498,6 +504,7 @@ fn open_window(
             colors: prefs.theme.colors(),
             prefs,
             settings: SettingsPanel::default(),
+            shell_integration: Default::default(),
             tabs: vec![],
             groups: vec![],
             active: 0,
@@ -804,17 +811,59 @@ impl Workspace {
         self.control_tmux(|commands| commands.send(command))
     }
 
+    fn shell_decoration_env(
+        &mut self,
+        shell: Option<&tty::Shell>,
+    ) -> std::collections::BTreeMap<String, String> {
+        if !self.prefs.command_decorations {
+            return Default::default();
+        }
+        let result = match shell {
+            Some(shell) => self.shell_integration.environment(shell.program()),
+            None => tty::system_shell()
+                .map_err(anyhow::Error::from)
+                .and_then(|shell| self.shell_integration.environment(&shell)),
+        };
+        match result {
+            Ok(env) => env,
+            Err(error) => {
+                self.panel
+                    .report_error(format!("Cannot load terminal command decorations: {error:#}"));
+                Default::default()
+            }
+        }
+    }
+
     fn tmux_shell(&mut self) -> Option<String> {
-        let path = self.prefs.shell.as_deref()?;
-        if let Err(error) = self.prefs.apply_shell(&mut tty::Options::default()) {
+        let mut options = tty::Options::default();
+        if let Err(error) = self.prefs.apply_shell(&mut options) {
             self.panel.report_error(format!(
                 "{error}. Using system shell. Open Settings to fix."
             ));
-            return None;
         }
-        let path = ssh::quote(path);
-        let login = if self.prefs.login_shell { " -l" } else { "" };
-        Some(format!("exec /usr/bin/env SHELL={path} {path}{login}"))
+        let env = self.shell_decoration_env(options.shell.as_ref());
+        let (path, login) = if let Some(shell) = options.shell {
+            (shell.program().to_owned(), self.prefs.login_shell)
+        } else if !env.is_empty() {
+            match tty::system_shell() {
+                Ok(shell) => (shell, true),
+                Err(error) => {
+                    self.panel.report_error(format!(
+                        "Cannot find system shell for command decorations: {error}"
+                    ));
+                    return None;
+                }
+            }
+        } else {
+            return None;
+        };
+        let path = ssh::quote(&path);
+        let login = if login { " -l" } else { "" };
+        let env = env
+            .into_iter()
+            .map(|(key, value)| format!("{} ", ssh::quote(&format!("{key}={value}"))))
+            .collect::<String>();
+        Some(format!("exec /usr/bin/env SHELL={path} {env}{path}{login}"))
     }
 
     fn tmux_create(&mut self, mut command: String) {
@@ -1050,6 +1099,7 @@ impl Workspace {
                             branch_check: None,
                             mouse: Default::default(),
                             pointer: Default::default(),
+                            command_hover: Default::default(),
                         }
                     }
                 })
@@ -1482,6 +1532,9 @@ impl Workspace {
             self.panel
                 .report_error(format!("{err}. Using system shell. Open Settings to fix."));
         }
+        if remote.is_none() && !explicit_command {
+            options.env.extend(self.shell_decoration_env(options.shell.as_ref()));
+        }
         let tx = self.workspaces[&self.workspace_id()?].tx.clone();
         let session = match Session::start(id, tx, size, options) {
             Ok(mut session) => {
@@ -1507,6 +1560,7 @@ impl Workspace {
             branch_check: None,
             mouse: Default::default(),
             pointer: Default::default(),
+            command_hover: Default::default(),
         })
     }
     fn add(&mut self, shell: Option<tty::Shell>, ctx: &mut ViewContext<Self>) {
@@ -1777,6 +1831,7 @@ impl Workspace {
                 // Grid reads live PTY content during layout; reuse the existing view tree.
                 if visible
                     && !directory_changed
+                    && !(self.prefs.command_decorations && tab.command_hover.get().is_some())
                     && let Some(window) = ctx.windows().platform_window(ctx.window_id())
                 {
                     window.as_ctx().request_redraw();
@@ -1794,7 +1849,8 @@ impl Workspace {
                 tab.session.write(fmt(tab.session.size.get().window()))
             }
             Event::Exit if self.hold && !tab.session.is_tmux() && id == 1 => {
-                tab.title = "Exited".into()
+                tab.session.grid.lock().abandon_command();
+                tab.title = "Exited".into();
             }
             Event::Exit => self.close_pane(id, ctx, foreground),
             _ => return,
@@ -2156,6 +2212,7 @@ impl Workspace {
 
 const PANE_PADDING: f32 = 12.;
 const SIDEBAR_PANE_PADDING: f32 = 16.;
+const TERMINAL_FRAME_INSET: f32 = 8.;
 // Leave room for the native macOS window controls.
 const TITLE_HEIGHT: f32 = if cfg!(target_os = "macos") { 28. } else { 0. };
 
@@ -2211,7 +2268,7 @@ impl View for Workspace {
             );
         }
         if let Some(t) = self.current() {
-            let root = t.root.render(t, self);
+            let root = t.root.render(t, self, TERMINAL_FRAME_INSET);
             let root = if let Some(tmux) = &self.tmux {
                 grid::TmuxViewport {
                     child: root,
@@ -2229,7 +2286,7 @@ impl View for Workspace {
             right.add_child(Expanded::new(1., self.empty_workspace()).finish());
         }
         // Split the existing grid inset between the frame and its outer margin.
-        let inset = 8.;
+        let inset = TERMINAL_FRAME_INSET;
         let left = if self.panel.hidden {
             PANE_PADDING
         } else {

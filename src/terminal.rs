@@ -11,7 +11,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::search::RegexSearch;
-use alacritty_terminal::{Term, tty, vte::ansi};
+use alacritty_terminal::{Term, command::Processor, tty};
 use anyhow::{Result, ensure};
 use async_channel::Sender;
 use warpui::{elements::MouseStateHandle, keymap::Keystroke};
@@ -154,7 +154,7 @@ enum Backend {
         pid: i32,
         directory: RefCell<Option<PathBuf>>,
         commands: crate::tmux::Commands,
-        parser: Box<RefCell<ansi::Processor>>,
+        parser: Box<RefCell<Processor>>,
     },
 }
 
@@ -214,7 +214,7 @@ impl Session {
                 pid: pane.pid,
                 directory: RefCell::default(),
                 commands,
-                parser: Box::new(RefCell::new(ansi::Processor::new())),
+                parser: Box::default(),
             },
         }
     }
@@ -740,6 +740,125 @@ mod tests {
         )
         .unwrap();
         (session, rx)
+    }
+
+    #[test]
+    fn command_decorations_follow_history_and_keep_unknown_status() {
+        use alacritty_terminal::command::CommandStatus::*;
+        use alacritty_terminal::event::VoidListener;
+
+        let mut term = Term::new(Default::default(), &GridSize(10, 4, [8, 18]), VoidListener);
+        let mut parser = Processor::default();
+        parser.advance(&mut term, b"\x1b]13");
+        parser.advance(&mut term, b"3;A\x1b");
+        assert_eq!(term.command_status(0), None);
+        parser.advance(&mut term, b"\\$ false\r\n\x1b]133;C\x07");
+        assert_eq!(term.command_status(0), Some(Running));
+        parser.advance(&mut term, b"error\r\n\x1b]133;D;bad\x07");
+        assert_eq!(term.command_status(0), Some(Unknown));
+        parser.advance(
+            &mut term,
+            b"\x1b]133;A\x07$ true\r\n\x1b]133;C\x07\x1b]133;D;0\x07",
+        );
+        parser.advance(
+            &mut term,
+            b"\x1b]133;A\x07$ \r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ",
+        );
+        term.resize(GridSize(5, 4, [8, 18]));
+        term.scroll_display(Scroll::Top);
+        assert_eq!(term.command_status(0), Some(Unknown));
+        assert_eq!(term.command_status(3), Some(Exited(0)));
+        term.resize(GridSize(18, 5, [8, 18]));
+        term.scroll_display(Scroll::Top);
+        assert_eq!(
+            (0..5)
+                .filter_map(|row| term.command_status(row))
+                .collect::<Vec<_>>(),
+            vec![Unknown, Exited(0), Waiting]
+        );
+        parser.advance(
+            &mut term,
+            b"\x1b[?1049h\x1b]133;A\x07\x1b]133;C\x07\x1b]133;D;1\x07",
+        );
+        assert!((0..5).all(|row| term.command_status(row).is_none()));
+        parser.advance(&mut term, b"\x1b[?1049l");
+        term.scroll_display(Scroll::Top);
+        assert_eq!(term.command_status(0), Some(Unknown));
+    }
+
+    fn command_decoration_shell(shell: &str, args: Vec<String>) {
+        use alacritty_terminal::command::CommandStatus::*;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut integration = crate::shell_integration::Integration::default();
+        let (tx, _rx) = async_channel::unbounded();
+        let session = Session::start(
+            1,
+            tx,
+            GridSize(80, 24, [8, 18]),
+            tty::Options {
+                shell: Some(tty::Shell::new(shell.into(), args)),
+                env: integration
+                    .environment(shell)
+                    .unwrap()
+                    .into_iter()
+                    .chain([("HOME".into(), home.path().to_str().unwrap().into())])
+                    .collect(),
+                working_directory: Some(home.path().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let statuses = || {
+            let term = session.grid.lock();
+            (0..24)
+                .filter_map(|row| term.command_status(row).map(|status| (row, status)))
+                .collect::<Vec<_>>()
+        };
+        wait_until(|| {
+            statuses()
+                .last()
+                .is_some_and(|&(_, status)| status == Waiting)
+        });
+        let first = statuses()[0].0;
+        session.input("true\r".into());
+        wait_until(|| statuses().first() == Some(&(first, Exited(0))));
+        wait_until(|| {
+            statuses()
+                .last()
+                .is_some_and(|&(_, status)| status == Waiting)
+        });
+        let second = statuses().last().unwrap().0;
+        session.input("false\r".into());
+        wait_until(|| statuses().get(1) == Some(&(second, Exited(1))));
+        wait_until(|| {
+            statuses()
+                .last()
+                .is_some_and(|&(_, status)| status == Waiting)
+        });
+        let third = statuses().last().unwrap().0;
+        session.input("sleep 3\r".into());
+        wait_until(|| statuses().get(2) == Some(&(third, Running)));
+        wait_until(|| statuses().get(2) == Some(&(third, Exited(0))));
+    }
+
+    #[test]
+    fn command_decorations_bash_pty() {
+        command_decoration_shell(
+            "/bin/bash",
+            vec!["--noprofile".into(), "--norc".into(), "-i".into()],
+        );
+    }
+
+    #[test]
+    fn command_decorations_zsh_pty() {
+        if let Ok(shell) = std::env::var("FTERM_TEST_ZSH") {
+            command_decoration_shell(&shell, vec!["-i".into()]);
+        } else if Path::new("/bin/zsh").is_file() {
+            command_decoration_shell("/bin/zsh", vec!["-i".into()]);
+        } else {
+            eprintln!("Skipping Zsh PTY test: /bin/zsh is not installed");
+        }
     }
 
     #[test]

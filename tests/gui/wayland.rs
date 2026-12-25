@@ -102,6 +102,10 @@ fn wait_for(mut assertion: impl FnMut() -> bool) -> impl Future<Output = ()> {
     }
 }
 
+fn is_green_command_marker(p: &[u8]) -> bool {
+    p[1] > 120 && p[1] > p[0].saturating_add(35) && p[1] > p[2].saturating_add(35)
+}
+
 fn assert_glyphs_match(frame: &CapturedFrame, scale: f32) {
     let width = frame.width as usize;
     let pixels = frame.data.chunks_exact(4);
@@ -208,7 +212,7 @@ pub fn run() -> anyhow::Result<()> {
         let settings = dir.path().join("settings.json");
         std::fs::write(
             &settings,
-            br#"{"font_size":24,"line_spacing":6,"character_spacing":2,"session_persistence":"disabled"}"#,
+            br#"{"font_size":24,"line_spacing":6,"character_spacing":2,"session_persistence":"disabled","command_decorations":true}"#,
         )
         .unwrap();
         fterm::install_settings(ctx, settings);
@@ -220,9 +224,10 @@ pub fn run() -> anyhow::Result<()> {
             vec![
                 "-c".into(),
                 "until [ \"$(stty size | cut -d' ' -f2)\" -ge 8 ]; do sleep 0.05; done; \
-                 printf '\\033]8;;%s\\007' \"$2\"; \
+                 printf '\\033]133;A\\007\\033]133;C\\007\\033]8;;%s\\007' \"$2\"; \
                  printf '\\033[38;2;0;0;0;48;2;250;0;199m H │─── %s\\033[0m\\r\\n' '' '' '' ''; \
-                 printf '\\033]8;;\\007'; \
+                 printf '\\033]8;;\\007\\033]133;D;0\\007\\033]133;A\\007$ false\\r\\n\
+                         \\033]133;C\\007\\033]133;D;1\\007\\033]133;A\\007$ '; \
                  IFS= read -r line && printf '%s' \"$line\" > \"$1\"; read next"
                     .into(),
                 "fterm-gui".into(),
@@ -248,6 +253,7 @@ pub fn run() -> anyhow::Result<()> {
                         }));
                 };
                 let mut pending = false;
+                let mut command_dot = None;
                 wait_for(|| {
                     if pending {
                         let Ok(mut frame) = rx.try_recv() else {
@@ -260,7 +266,7 @@ pub fn run() -> anyhow::Result<()> {
                             .chunks_exact(4)
                             .any(|p| p[0] > 210 && p[1] < 45 && p[2] > 150)
                         {
-                            let scale = app.update(|ctx| {
+                            let Some(scale) = app.update(|ctx| {
                                 let scale = ctx.windows().platform_window(window_id).unwrap().as_ctx().backing_scale_factor();
                                 let bounds = |key| ctx.element_position_by_id_at_last_frame(window_id, key).unwrap();
                                 let gear = bounds("preferences");
@@ -275,8 +281,56 @@ pub fn run() -> anyhow::Result<()> {
                                 let start = ((left + 2.) * scale) as usize;
                                 let end = ((clock.origin().x() - 2.) * scale) as usize;
                                 assert!((start..end).all(|x| red(x).abs_diff(red(start)) <= 2), "unexpected clock divider");
-                                scale
-                            });
+                                let pane = bounds("pane_1").origin();
+                                let x = ((pane.x() - 4.) * scale) as usize;
+                                let first = (pane.y() * scale) as usize;
+                                let end = ((pane.y() + 42.) * scale) as usize;
+                                let pixel = |x, y| {
+                                    let px = (y * frame.width as usize + x) * 4;
+                                    &frame.data[px..px + 3]
+                                };
+                                let green_rows: Vec<_> = (first..end).filter(|&y| is_green_command_marker(pixel(x, y))).collect();
+                                assert!(green_rows.len() as f32 > 6. * scale, "green status dot should grow at 24 pt");
+                                let dot_y = (green_rows[0] + green_rows.last().unwrap() + 1) as f32 / 2.;
+                                let green_columns: Vec<_> = (((pane.x() - 8.) * scale) as usize..(pane.x() * scale) as usize)
+                                    .filter(|&x| is_green_command_marker(pixel(x, dot_y as usize))).collect();
+                                let dot_x = (green_columns[0] + green_columns.last().unwrap() + 1) as f32 / 2.;
+                                assert!((dot_x - (pane.x() - 4.) * scale).abs() <= 0.5, "dot is off-center in the gutter: x={dot_x}");
+                                let text_x = ((pane.x() + 18.) * scale) as usize;
+                                let ink_rows: Vec<_> = (first..end).filter(|&y| {
+                                    (text_x..text_x + (16. * scale) as usize)
+                                        .any(|x| pixel(x, y)[0] < 100)
+                                }).collect();
+                                let text_y = (ink_rows[0] + ink_rows.last().unwrap() + 1) as f32 / 2.;
+                                assert!((dot_y - text_y).abs() <= 2. * scale, "dot y={dot_y} is not aligned with text y={text_y}");
+                                let sample_x = (pane.x() * scale).ceil() as usize + 1;
+                                let row_pitch = (first..frame.height as usize)
+                                    .take_while(|&y| {
+                                        let p = pixel(sample_x, y);
+                                        p[0] > 210 && p[1] < 45 && p[2] > 150
+                                    }).count() as f32 / 4.;
+                                let failure_y = (dot_y + 4. * row_pitch) as usize;
+                                let waiting_y = (dot_y + 5. * row_pitch) as usize;
+                                let radius = (3. * scale).ceil() as usize;
+                                let red_rim = (x - radius..=x + radius).any(|x| {
+                                    let p = pixel(x, failure_y);
+                                    p[0] > 140 && p[0] > p[1].saturating_add(65)
+                                });
+                                if !red_rim {
+                                    return None;
+                                }
+                                let inner = x - (2.5 * scale).round() as usize;
+                                assert!(pixel(x, failure_y)[0] < 100 && pixel(inner, failure_y)[0] > 140,
+                                    "failure circle should have a cross cut out of its fill: center {:?}, inner {:?}",
+                                    pixel(x, failure_y), pixel(inner, failure_y));
+                                assert!(pixel(x, waiting_y)[0] < 100
+                                    && (x - radius..=x + radius).any(|x| pixel(x, waiting_y)[0] > 100),
+                                    "waiting marker should be a hollow ring");
+                                command_dot = Some(vec2f(dot_x / scale, dot_y / scale));
+                                Some(scale)
+                            }) else {
+                                return false;
+                            };
                             assert_glyphs_match(&frame, scale);
                             println!("Wayland frame: {}x{} at {scale}x", frame.width, frame.height);
                             return true;
@@ -295,12 +349,24 @@ pub fn run() -> anyhow::Result<()> {
                     false
                 })
                 .await;
+                wait_for(|| app.update(|ctx| {
+                    if visible(ctx, window_id, "terminal_command_status") {
+                        return true;
+                    }
+                    let event = Event::MouseMoved { position: command_dot.unwrap(), cmd: false, shift: false, is_synthetic: false };
+                    ctx.set_last_mouse_move_event(window_id, event.clone());
+                    ctx.simulate_window_event(event, window_id, ctx.presenter(window_id).unwrap());
+                    false
+                })).await;
                 let position = app.update(|ctx| {
                     let position = ctx.element_position_by_id_at_last_frame(window_id, "pane_1").unwrap().origin() + vec2f(26., 10.);
-                    ctx.simulate_window_event(Event::MouseMoved { position, cmd: false, shift: false, is_synthetic: false }, window_id, ctx.presenter(window_id).unwrap());
+                    let event = Event::MouseMoved { position, cmd: false, shift: false, is_synthetic: false };
+                    ctx.set_last_mouse_move_event(window_id, event.clone());
+                    ctx.simulate_window_event(event, window_id, ctx.presenter(window_id).unwrap());
                     position
                 });
                 wait_for(|| app.update(|ctx| visible(ctx, window_id, "terminal_link"))).await;
+                assert!(app.update(|ctx| !visible(ctx, window_id, "terminal_command_status")));
                 std::fs::remove_file(link_file).unwrap();
                 app.update(|ctx| {
                     let modifiers = warpui::event::ModifiersState { ctrl: true, ..Default::default() };
@@ -314,6 +380,42 @@ pub fn run() -> anyhow::Result<()> {
                 wait_for(|| app.update(|ctx| visible(ctx, window_id, "error_ok"))).await;
                 app.update(|ctx| click(ctx, window_id, "error_ok"));
                 wait_for(|| app.update(|ctx| !visible(ctx, window_id, "error_ok"))).await;
+                for (delta, small) in [(-560., true), (560., false)] {
+                    app.update(|ctx| {
+                        assert!(ctx.simulate_window_event(Event::ScrollWheel {
+                            position,
+                            delta: vec2f(0., delta),
+                            precise: true,
+                            modifiers: warpui::event::ModifiersState { ctrl: true, ..Default::default() },
+                        }, window_id, ctx.presenter(window_id).unwrap()));
+                    });
+                    wait_for(|| {
+                        if pending {
+                            let Ok(mut frame) = rx.try_recv() else { return false };
+                            pending = false;
+                            frame.ensure_rgba();
+                            let (pane, scale) = app.update(|ctx| (
+                                ctx.element_position_by_id_at_last_frame(window_id, "pane_1").unwrap().origin(),
+                                ctx.windows().platform_window(window_id).unwrap().as_ctx().backing_scale_factor(),
+                            ));
+                            let x = ((pane.x() - 4.) * scale) as usize;
+                            let height = ((pane.y() * scale) as usize..((pane.y() + 42.) * scale) as usize)
+                                .filter(|&y| {
+                                    let px = (y * frame.width as usize + x) * 4;
+                                    is_green_command_marker(&frame.data[px..px + 3])
+                                }).count() as f32 / scale;
+                            if if small { (2. ..=5.).contains(&height) } else { height > 6. } {
+                                return true;
+                            }
+                        }
+                        app.update(|ctx| {
+                            capture(ctx, window_id);
+                            ctx.invalidate_all_views();
+                        });
+                        pending = true;
+                        false
+                    }).await;
+                }
                 app.update(|ctx| click(ctx, window_id, "preferences"));
                 wait_for(|| app.update(|ctx| visible(ctx, window_id, "settings_done"))).await;
                 app.update(|ctx| click(ctx, window_id, "nav_window"));
@@ -328,6 +430,21 @@ pub fn run() -> anyhow::Result<()> {
                         let prefs: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
                         prefs["notify_on_bell"] == enabled && app.update(|ctx| {
                             ctx.element_position_by_id_at_last_frame(window_id, "notify_on_bell").is_some_and(|button| button.width() != before)
+                        })
+                    }).await;
+                }
+                app.update(|ctx| click(ctx, window_id, "nav_shell"));
+                wait_for(|| app.update(|ctx| visible(ctx, window_id, "command_decorations"))).await;
+                for enabled in [false, true] {
+                    let before = app.update(|ctx| {
+                        let button = ctx.element_position_by_id_at_last_frame(window_id, "command_decorations").unwrap();
+                        click(ctx, window_id, "command_decorations");
+                        button.width()
+                    });
+                    wait_for(|| {
+                        let prefs: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
+                        prefs["command_decorations"] == enabled && app.update(|ctx| {
+                            ctx.element_position_by_id_at_last_frame(window_id, "command_decorations").is_some_and(|button| button.width() != before)
                         })
                     }).await;
                 }

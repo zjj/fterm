@@ -378,6 +378,7 @@ fn validate_size([width, height]: [u16; 2]) -> Result<()> {
 const MAX_LINE_SPACING: i8 = 12;
 const MIN_LINE_ADJUSTMENT: i8 = -4;
 const MAX_CHARACTER_SPACING: u8 = 4;
+pub(super) const DEFAULT_FONT_SIZE: u8 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -461,6 +462,7 @@ pub struct Preferences {
     pub shell: Option<String>,
     pub login_shell: bool,
     pub session_persistence: SessionPersistence,
+    pub command_decorations: bool,
     pub notify_on_bell: bool,
 }
 impl Default for Preferences {
@@ -470,7 +472,7 @@ impl Default for Preferences {
             font_family: MONO_FONT.into(),
             #[cfg(target_os = "linux")]
             font_family: String::new(),
-            font_size: 13,
+            font_size: DEFAULT_FONT_SIZE,
             line_spacing: LineSpacing::AUTO,
             character_spacing: 0,
             cell: [8, 19],
@@ -481,6 +483,7 @@ impl Default for Preferences {
             shell: None,
             login_shell: true,
             session_persistence: SessionPersistence::Auto,
+            command_decorations: false,
             notify_on_bell: false,
         }
     }
@@ -626,6 +629,7 @@ impl Preferences {
                 shell: defaults.shell,
                 login_shell: defaults.login_shell,
                 session_persistence: defaults.session_persistence,
+                command_decorations: defaults.command_decorations,
                 ..self.clone()
             },
             Page::Shortcuts => Self {
@@ -755,6 +759,7 @@ pub struct SettingsPanel {
     themes: [MouseStateHandle; 8],
     shells: [MouseStateHandle; 5],
     session_persistence: [MouseStateHandle; 2],
+    command_decorations: MouseStateHandle,
     done: MouseStateHandle,
     reset: MouseStateHandle,
     login: MouseStateHandle,
@@ -1456,6 +1461,38 @@ impl Workspace {
                     );
                 }
                 col.add_child(
+                    Flex::row()
+                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                        .with_child(
+                            Expanded::new(1., text("Terminal Command Decorations", 14., c.fg))
+                                .finish(),
+                        )
+                        .with_child(item(
+                            &self.settings.command_decorations,
+                            "command_decorations",
+                            prefs.command_decorations,
+                            text(
+                                if prefs.command_decorations {
+                                    "✓  On"
+                                } else {
+                                    "Off"
+                                },
+                                13.,
+                                c.fg,
+                            ),
+                            Action::Apply(Preferences {
+                                command_decorations: !prefs.command_decorations,
+                                ..prefs.clone()
+                            }),
+                        ))
+                        .finish(),
+                );
+                col.add_child(text(
+                    "Show command status beside the prompt. Integration starts in new local Bash and Zsh shells.",
+                    13.,
+                    c.muted,
+                ));
+                col.add_child(
                     Flex::column()
                         .with_spacing(4.)
                         .with_child(text("Session Persistence", 17., c.fg))
@@ -1658,6 +1695,7 @@ mod tests {
             shell: Some("/bin/sh".into()),
             login_shell: false,
             session_persistence: SessionPersistence::Disabled,
+            command_decorations: true,
             hint_shortcut: warpui::keymap::Keystroke::parse("ctrl-shift-K")
                 .unwrap()
                 .try_into()
@@ -1681,7 +1719,12 @@ mod tests {
             (Page::Window, &["window_size", "notify_on_bell"]),
             (
                 Page::Shell,
-                &["shell", "login_shell", "session_persistence"],
+                &[
+                    "shell",
+                    "login_shell",
+                    "session_persistence",
+                    "command_decorations",
+                ],
             ),
             (Page::Shortcuts, &["hint_shortcut"]),
         ];

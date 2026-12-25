@@ -241,7 +241,7 @@ impl TerminalRenderer {
         background: Rgb,
         cells: impl Iterator<Item = RenderableCell>,
         cursor: Option<RenderableCursor>,
-    ) -> Result<Arc<StaticImage>> {
+    ) -> Result<(Arc<StaticImage>, f32)> {
         let [width, height] = dimensions;
         ensure!(
             width > 0 && height > 0 && scale > 0.,
@@ -301,11 +301,12 @@ impl TerminalRenderer {
         for row in readback.rchunks_exact(stride) {
             pixels.extend_from_slice(row);
         }
-        Ok(Arc::new(StaticImage::from_rgba(
-            width as u32,
-            height as u32,
-            pixels,
-        )))
+        // Alacritty positions the font line at the bottom of the cell; extra spacing is above it.
+        let text_center = (size.cell_height() - metrics.line_height as f32 / 2.) / scale;
+        Ok((
+            Arc::new(StaticImage::from_rgba(width as u32, height as u32, pixels)),
+            text_center,
+        ))
     }
 }
 

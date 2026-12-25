@@ -1,0 +1,14 @@
+# Restore the startup directory before loading the user's complete startup sequence.
+typeset -g __fterm_integration_dir=$ZDOTDIR
+if [[ -v FTERM_USER_ZDOTDIR ]]; then
+    ZDOTDIR=$FTERM_USER_ZDOTDIR
+else
+    unset ZDOTDIR
+fi
+unset FTERM_USER_ZDOTDIR
+
+if [[ -r ${ZDOTDIR-$HOME}/.zshenv ]]; then
+    source "${ZDOTDIR-$HOME}/.zshenv"
+fi
+source "$__fterm_integration_dir/zsh.sh"
+unset __fterm_integration_dir

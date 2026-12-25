@@ -191,6 +191,11 @@ fn default_shell_command(shell: &str, user: &str, home: &str) -> Command {
     login_command
 }
 
+/// Resolve the same system shell that will be used when no shell is configured.
+pub fn system_shell() -> Result<String> {
+    Ok(ShellUser::from_env()?.shell)
+}
+
 /// Create a new TTY and return a handle to interact with it.
 pub fn new(config: &Options, window_size: WindowSize, window_id: u64) -> Result<Pty> {
     let pty = openpty(None, Some(&window_size.to_winsize()))?;

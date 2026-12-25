@@ -103,6 +103,7 @@ Workspaces     +
 - **输入法和 TUI**：预编辑不写入 PTY；macOS UTF-16 或 Wayland UTF-8 偏移换算为终端列。支持 Kitty CSI-u 协商、修饰键、替代键及关联文本，WarpUI 不提供完整释放和重复事件。鼠标支持 SGR、传统和 UTF-8 上报、移动、拖动、多步滚轮；右键按下和释放成对上报。
 - **鼠标**：普通文本悬停显示 I 形指针。拖动按字符选取，双击按 Alacritty 语义边界选词，双击后拖动按词扩选。松开复制非空选区；中键粘贴。TUI 接管鼠标时优先上报，Shift 强制交回 fterm。终端右键把剪贴板和分屏分组：选区内有 **Copy**，其他位置有 **Select all**（含历史），均有 **Paste**。
 - **查找**：`⌘F` 按字面搜索当前窗格网格和历史，含大写时区分大小写。选中并滚动到最近命中，显示当前序号和非重叠命中总数。Return / `⌘G` 和 Shift+Return / `⌘⇧G` 双向循环，Esc 关闭；上一项、下一项、关闭按钮悬停显示快捷键。
+- **命令状态**：命令起始行左侧的标记随当前窗格字号缩放（13 pt 时直径为 6 个逻辑像素，最大不超过现有留白宽度），在留白内水平居中，纵向对齐文字行而非附加行距的中心。标记随终端历史滚动，不占文本列。等待输入、执行中或退出码不可用时为灰色空心圆；退出码 0 为绿色实心圆，其他退出码为红色带叉圆。悬停显示状态及可用的退出码。状态只来自 Shell 集成的 OSC 133 事件，不匹配输出文本；备用屏不显示标记，重连 tmux 时不补建历史标记。
 - **链接**：可见网格（含历史与备用屏）中支持 HTTP、HTTPS、mailto 及存在的本地路径。悬停显示手形、下划线和实际目标，提示与目录按钮共用圆角样式。`⌘` + 左键（Linux `Ctrl` + 左键）复核后由系统打开，即便 TUI 接管也不上报该点击；Shift 优先走本地选择。
 - **路径解析**：OSC 8 以实际 URI 为准，支持本地 `file:`；纯文本可跨软换行但不跨硬换行。路径相对窗格目录，支持 `~/`、带扩展名的文件名和 `:行[:列]` 后缀，只打开文件或目录。远程路径规则见 [SSH 文件传输](#ssh-文件传输)。
 - **本地拖放**：插入从文件管理器拖入的文件或文件夹的 Shell 转义绝对路径，多项以空格分隔。不回车，不改剪贴板。
@@ -185,6 +186,7 @@ Settings → Shell → **Session Persistence**（`session_persistence`）控制�
 
 - **Theme**：双列色卡预览前景、背景和八个 ANSI 基础色；当前项有勾选与强调色边框。即时更新所有窗口和窗格，保留程序显式指定的 RGB 色。主题及配置值为 fterm（`classic`）、Warp Dark/Light（`dark`/`light`）、Dracula（`dracula`）、Solarized Dark/Light（`solarized-dark`/`solarized-light`）、Gruvbox Dark/Light（`gruvbox-dark`/`gruvbox-light`）。
 - **Shell**：本地普通终端和 tmux 默认用系统 Shell（`shell: null`），可选已安装的 zsh、bash、sh 与常见位置的 fish。Custom 只接受绝对可执行路径，不解析参数或脚本命令行；Return 保存，Esc 取消。登录模式用 `-l`。只影响后续窗格，远程用远端 Shell，`-e` / `--command` 优先。已保存的 Shell 被移除时提示并回退到系统 Shell。持久化策略见[会话持久化](#会话持久化)。
+- **Shell → Terminal Command Decorations**（`command_decorations`）默认关闭。切换立即显示或隐藏已收到的标记；开启后，新建本地 Bash/Zsh 普通终端和从 fterm 新建的本地 tmux 窗格会加载集成。tmux 快照不含命令标记；若第一个提示符已在快照中，则从下一个实时提示符开始显示。已运行、SSH、其他 Shell 或替换了提示符钩子的自定义配置，只有实际发送 OSC 133 才显示标记。可在自定义 Bash/Zsh 启动配置的提示符设置之后加载 [bash.sh](./assets/shell-integration/bash.sh) 或 [zsh.sh](./assets/shell-integration/zsh.sh)。`-e` 不注入 Shell 钩子。
 - **Shortcuts**：按用途列出当前平台键位，不含 Shell 和 TUI 自身绑定。只有 **Show keyboard hints** 可改：点击后用 Ctrl+Shift 或 Ctrl+Alt 加英文字母（macOS 也支持含 ⌘ 的字母组合），立即保存并同步所有窗口。冲突时提示且保留旧值，Esc 取消，**Restore Default Shortcuts** 恢复默认。
 - **About**：无重置操作。显示图标、构建版本、许可与离线隐私，并借玛丽·雪莱的《科学怪人》介绍界面与终端核心的组合。macOS 的 fterm → About fterm 显示使用同一图标的原生窗口。两处的仓库和 **Report an issue** 链接仅在点击时打开。
 

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12">
+  <mask id="cross">
+    <rect width="12" height="12" fill="white"/>
+    <path d="M4 4l4 4m0-4L4 8" fill="none" stroke="black" stroke-width="2.4" stroke-linecap="round"/>
+  </mask>
+  <circle cx="6" cy="6" r="6" fill="white" mask="url(#cross)"/>
+</svg>

@@ -5,6 +5,7 @@ use crate::native::TerminalRenderer;
 use crate::terminal::{GridSize, Pointer, Session};
 use crate::{Action, is_app_shortcut};
 use alacritty::display::content::{RenderableCell, RenderableCellExtra, RenderableCursor};
+use alacritty_terminal::command::CommandStatus;
 use alacritty_terminal::term::{cell::Flags, color::Colors};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, Rgb};
 use icu_normalizer::properties::CanonicalCompositionBorrowed;
@@ -104,6 +105,7 @@ struct PaneImage {
     dimensions: [i32; 2],
     scale: f32,
     image: Arc<StaticImage>,
+    text_center: f32,
 }
 
 fn pixel_bounds(origin: Vector2F, size: Vector2F, scale: f32) -> RectF {
@@ -257,6 +259,8 @@ impl Element for TmuxViewport {
     }
 }
 
+const DEFAULT_COMMAND_DOT_DIAMETER: f32 = 6.;
+
 pub struct Grid {
     pub link: Option<crate::links::Hit>,
     prefs: crate::Preferences,
@@ -275,9 +279,19 @@ pub struct Grid {
     previous: Option<PaneImage>,
     cursor_offset: Vector2F,
     background: ColorU,
+    pub(super) command_hover: Option<Rc<Cell<Option<usize>>>>,
+    pub(super) command_gutter: f32,
+    command_dots: Vec<(usize, CommandStatus)>,
+    command_failure: Icon,
 }
 
 impl Grid {
+    fn command_dot_diameter(&self) -> f32 {
+        let font_scale =
+            f32::from(self.prefs.font_size) / f32::from(crate::settings::DEFAULT_FONT_SIZE);
+        (DEFAULT_COMMAND_DOT_DIAMETER * font_scale).min(self.command_gutter)
+    }
+
     pub fn new(
         prefs: crate::Preferences,
         id: u64,
@@ -287,9 +301,10 @@ impl Grid {
         terminal_input: bool,
         marked: (String, usize),
     ) -> Self {
+        let theme = prefs.theme.colors();
         Self {
             link: None,
-            theme: prefs.theme.colors(),
+            theme,
             prefs,
             id,
             session,
@@ -305,6 +320,13 @@ impl Grid {
             previous: None,
             cursor_offset: Vector2F::zero(),
             background: ColorU::black(),
+            command_hover: None,
+            command_gutter: 0.,
+            command_dots: Vec::new(),
+            command_failure: Icon::new(
+                "terminal-command-failure.svg",
+                ColorU::from_u32(theme.ansi[0][1]),
+            ),
         }
     }
 }
@@ -313,8 +335,8 @@ impl Element for Grid {
     fn layout(
         &mut self,
         constraint: SizeConstraint,
-        _: &mut LayoutContext,
-        _: &AppContext,
+        ctx: &mut LayoutContext,
+        app: &AppContext,
     ) -> Vector2F {
         let size = constraint.max;
         self.size = Some(size);
@@ -332,6 +354,18 @@ impl Element for Grid {
         self.scratch.reserve(cols * rows);
         let term = self.session.grid.lock();
         let screen = term.renderable_content();
+        self.command_dots.clear();
+        if self.command_hover.is_some() {
+            self.command_dots.extend(
+                (0..rows).filter_map(|row| term.command_status(row).map(|status| (row, status))),
+            );
+            let diameter = self.command_dot_diameter();
+            self.command_failure.layout(
+                SizeConstraint::strict(vec2f(diameter, diameter)),
+                ctx,
+                app,
+            );
+        }
         let p = screen.cursor.point;
         self.cursor_offset = vec2f(
             p.column.0 as f32 * width,
@@ -470,7 +504,7 @@ impl Element for Grid {
 
     fn after_layout(&mut self, _: &mut AfterLayoutContext, _: &AppContext) {}
 
-    fn paint(&mut self, origin: Vector2F, ctx: &mut PaintContext, _: &AppContext) {
+    fn paint(&mut self, origin: Vector2F, ctx: &mut PaintContext, app: &AppContext) {
         self.origin = Some(Point::from_vec2f(origin, ctx.scene.z_index()));
         let [width, height] = self.prefs.cell.map(f32::from);
         let cell = vec2f(width, height);
@@ -490,7 +524,7 @@ impl Element for Grid {
             .is_none_or(|p| p.dimensions != dimensions || p.scale != scale)
         {
             let mut renderer = self.renderer.borrow_mut();
-            let image = match renderer.draw(
+            let (image, text_center) = match renderer.draw(
                 dimensions,
                 scale,
                 &self.prefs,
@@ -508,12 +542,39 @@ impl Element for Grid {
                 dimensions,
                 scale,
                 image,
+                text_center,
             });
         }
-        let image = self.previous.as_ref().unwrap().image.clone();
+        let pane = self.previous.as_ref().unwrap();
+        let image_bounds = pixels * (1. / scale);
         // Match each GL texel to a device pixel, including fractional split positions.
         ctx.scene
-            .draw_image(pixels * (1. / scale), image, 1., Default::default());
+            .draw_image(image_bounds, pane.image.clone(), 1., Default::default());
+        let diameter = self.command_dot_diameter();
+        let radius = diameter / 2.;
+        for &(row, status) in &self.command_dots {
+            let top_left = vec2f(
+                origin.x() - self.command_gutter / 2. - radius,
+                image_bounds.origin_y() + row as f32 * height + pane.text_center - radius,
+            );
+            if matches!(status, CommandStatus::Exited(code) if code != 0) {
+                self.command_failure.paint(top_left, ctx, app);
+            } else {
+                let dot = ctx
+                    .scene
+                    .draw_rect_without_hit_recording(RectF::new(
+                        top_left,
+                        vec2f(diameter, diameter),
+                    ))
+                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(radius)));
+                if status == CommandStatus::Exited(0) {
+                    dot.with_background(ColorU::from_u32(self.theme.ansi[0][2]));
+                } else {
+                    let stroke = diameter / DEFAULT_COMMAND_DOT_DIAMETER;
+                    dot.with_border(Border::all(stroke).with_border_color(self.theme.muted));
+                }
+            }
+        }
     }
     fn size(&self) -> Option<Vector2F> {
         self.size
@@ -660,6 +721,28 @@ impl Grid {
                 let Some(bounds) = self.bounds() else {
                     return false;
                 };
+                if let Event::MouseMoved { position, .. } = other
+                    && let Some(hover) = &self.command_hover
+                {
+                    let local = *position - bounds.origin();
+                    let row = if (-self.command_gutter..0.).contains(&local.x())
+                        && (0. ..bounds.height()).contains(&local.y())
+                        && self
+                            .z_index()
+                            .is_some_and(|z| !ctx.is_covered(Point::from_vec2f(*position, z)))
+                    {
+                        let row = (local.y() / f32::from(self.prefs.cell[1])) as usize;
+                        self.command_dots
+                            .iter()
+                            .any(|&(marked, _)| marked == row)
+                            .then_some(row)
+                    } else {
+                        None
+                    };
+                    if hover.replace(row) != row {
+                        ctx.notify();
+                    }
+                }
                 if let Event::MouseMoved {
                     position,
                     is_synthetic,

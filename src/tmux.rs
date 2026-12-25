@@ -60,6 +60,10 @@ fn control_arg(value: &str) -> String {
     // Quote for the command parser without changing the tmux formats it passes through.
     let mut arg = String::from("\"");
     for ch in value.chars() {
+        if ch == '\n' {
+            arg.push_str("\\012");
+            continue;
+        }
         if matches!(ch, '"' | '\\' | '$') {
             arg.push('\\');
         }

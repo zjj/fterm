@@ -126,6 +126,8 @@ pub struct CellExtra {
     zerowidth: Vec<char>,
     underline_color: Option<Color>,
     hyperlink: Option<Hyperlink>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    command: Option<crate::command::Marker>,
 }
 
 /// Content and attributes of a single cell in the terminal grid.
@@ -153,6 +155,18 @@ impl Default for Cell {
 }
 
 impl Cell {
+    pub fn command_status(&self) -> Option<crate::command::CommandStatus> {
+        self.command_marker()?.status()
+    }
+
+    pub(crate) fn command_marker(&self) -> Option<&crate::command::Marker> {
+        self.extra.as_ref()?.command.as_ref()
+    }
+
+    pub(crate) fn set_command_marker(&mut self, marker: crate::command::Marker) {
+        Arc::make_mut(self.extra.get_or_insert_default()).command = Some(marker);
+    }
+
     /// Zerowidth characters stored in this cell.
     #[inline]
     pub fn zerowidth(&self) -> Option<&[char]> {
@@ -183,7 +197,9 @@ impl Cell {
             && self
                 .extra
                 .as_ref()
-                .is_none_or(|extra| extra.zerowidth.is_empty() && extra.hyperlink.is_none())
+                .is_none_or(|extra| {
+                    extra.zerowidth.is_empty() && extra.hyperlink.is_none() && extra.command.is_none()
+                })
         {
             self.extra = None;
         } else {
@@ -204,7 +220,11 @@ impl Cell {
             && self
                 .extra
                 .as_ref()
-                .is_none_or(|extra| extra.zerowidth.is_empty() && extra.underline_color.is_none());
+                .is_none_or(|extra| {
+                    extra.zerowidth.is_empty()
+                        && extra.underline_color.is_none()
+                        && extra.command.is_none()
+                });
 
         if should_drop {
             self.extra = None;
@@ -236,6 +256,7 @@ impl GridCell for Cell {
                     | Flags::LEADING_WIDE_CHAR_SPACER,
             )
             && self.extra.as_ref().map(|extra| extra.zerowidth.is_empty()) != Some(false)
+            && self.command_status().is_none()
     }
 
     #[inline]

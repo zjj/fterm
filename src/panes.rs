@@ -1,4 +1,5 @@
 use crate::{Action, Tab, Workspace, grid::Grid, tmux};
+use alacritty_terminal::command::CommandStatus;
 use pathfinder_geometry::vector::Vector2F;
 use std::eprintln as report_error;
 use warpui::{EntityId, ViewContext, elements::*, platform::Cursor};
@@ -130,7 +131,12 @@ impl PaneNode {
         }
     }
 
-    pub fn render(&self, tab: &Tab, workspace: &Workspace) -> Box<dyn Element> {
+    pub fn render(
+        &self,
+        tab: &Tab,
+        workspace: &Workspace,
+        leading_gutter: f32,
+    ) -> Box<dyn Element> {
         let content = match self {
             Self::Leaf(id) => {
                 let pane = tab.pane(*id);
@@ -158,6 +164,16 @@ impl PaneNode {
                     },
                 );
                 let pane_id = *id;
+                let decorations = workspace.prefs.command_decorations;
+                grid.command_hover = decorations.then(|| pane.command_hover.clone());
+                let bordered = workspace.tmux.is_none() && tab.panes.len() > 1;
+                let split_padding = 5.;
+                let split_border = 1.;
+                grid.command_gutter = if bordered {
+                    split_padding + split_border
+                } else {
+                    leading_gutter
+                };
                 let hit = workspace.link.hit.as_ref().filter(|h| {
                     h.pane == pane_id
                         && workspace.panel.menu.is_none()
@@ -165,7 +181,11 @@ impl PaneNode {
                 });
                 grid.link = hit.cloned();
                 let grid = Hoverable::new(pane.pointer.clone(), |_| {
-                    Clipped::new(grid.finish()).finish()
+                    if decorations {
+                        grid.finish()
+                    } else {
+                        Clipped::new(grid.finish()).finish()
+                    }
                 })
                 .on_hover(move |hovered, ctx, _, _| {
                     if !hovered {
@@ -175,25 +195,46 @@ impl PaneNode {
                 })
                 .with_propagate_drag()
                 .finish();
-                let grid = if let Some(hit) = hit
-                    && let Some(message) = workspace.link.tooltip()
-                {
+                let command_tooltip = if decorations && workspace.panel.menu.is_none() {
+                    pane.command_hover.get().and_then(|row| {
+                        let status = pane.session.grid.lock().command_status(row)?;
+                        let message = match status {
+                            CommandStatus::Waiting => "Waiting for input".into(),
+                            CommandStatus::Running => "Command running".into(),
+                            CommandStatus::Unknown => "Exit status unavailable".into(),
+                            CommandStatus::Exited(0) => "Succeeded (exit code 0)".into(),
+                            CommandStatus::Exited(code) => format!("Failed (exit code {code})"),
+                        };
+                        let y = (row + 1) as f32 * f32::from(pane.session.size.get().2[1]);
+                        Some((
+                            "terminal_command_status",
+                            message,
+                            Vector2F::new(0., y + 3.),
+                        ))
+                    })
+                } else {
+                    None
+                };
+                let tooltip = command_tooltip.or_else(|| {
+                    let hit = hit?;
+                    Some((
+                        if hit.valid {
+                            "terminal_link"
+                        } else {
+                            "terminal_link_status"
+                        },
+                        workspace.link.tooltip()?.into(),
+                        hit.position + Vector2F::new(0., f32::from(hit.size.2[1]) + 3.),
+                    ))
+                });
+                let grid = if let Some((id, message, position)) = tooltip {
                     let tooltip = crate::sidebar::tooltip(workspace.colors, workspace.ui, message);
                     Stack::new()
                         .with_child(grid)
                         .with_positioned_overlay_child(
-                            SavePosition::new(
-                                tooltip,
-                                if hit.valid {
-                                    "terminal_link"
-                                } else {
-                                    "terminal_link_status"
-                                },
-                            )
-                            .for_single_frame()
-                            .finish(),
+                            SavePosition::new(tooltip, id).for_single_frame().finish(),
                             OffsetPositioning::offset_from_parent(
-                                hit.position + Vector2F::new(0., f32::from(hit.size.2[1]) + 3.),
+                                position,
                                 ParentOffsetBounds::WindowByPosition,
                                 ParentAnchor::TopLeft,
                                 ChildAnchor::TopLeft,
@@ -203,7 +244,7 @@ impl PaneNode {
                 } else {
                     grid
                 };
-                let pane = if workspace.tmux.is_some() || tab.panes.len() == 1 {
+                let pane = if !bordered {
                     grid
                 } else {
                     let border = if focused {
@@ -212,8 +253,8 @@ impl PaneNode {
                         Fill::None
                     };
                     Container::new(grid)
-                        .with_uniform_padding(5.)
-                        .with_border(Border::all(1.).with_border_fill(border))
+                        .with_uniform_padding(split_padding)
+                        .with_border(Border::all(split_border).with_border_fill(border))
                         .finish()
                 };
                 if tab.panes.len() > 1 {
@@ -247,7 +288,14 @@ impl PaneNode {
                             workspace.colors,
                         ));
                     }
-                    flex.add_child(Expanded::new(weight.0, child.render(tab, workspace)).finish());
+                    let gutter = if i > 0 && branch.axis == SplitDirection::Horizontal {
+                        divider
+                    } else {
+                        leading_gutter
+                    };
+                    flex.add_child(
+                        Expanded::new(weight.0, child.render(tab, workspace, gutter)).finish(),
+                    );
                 }
                 flex.finish()
             }

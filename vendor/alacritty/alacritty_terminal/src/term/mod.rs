@@ -327,6 +327,7 @@ pub struct Term<T> {
 
     /// Config directly for the terminal.
     config: Config,
+    command: Option<crate::command::Marker>,
 }
 
 /// Configuration options for the [`Term`].
@@ -423,6 +424,7 @@ impl<T> Term<T> {
         let damage = TermDamageState::new(num_cols, num_lines);
 
         Term {
+            command: None,
             inactive_grid,
             scroll_region,
             event_proxy,
@@ -644,6 +646,52 @@ impl<T> Term<T> {
     /// Access to the raw grid data structure.
     pub fn grid(&self) -> &Grid<Cell> {
         &self.grid
+    }
+
+    pub fn command_status(&self, viewport_row: usize) -> Option<crate::command::CommandStatus> {
+        if self.mode.contains(TermMode::ALT_SCREEN) || viewport_row >= self.screen_lines() {
+            return None;
+        }
+        let line = Line(viewport_row as i32 - self.grid.display_offset() as i32);
+        (&self.grid[line]).into_iter().find_map(Cell::command_status)
+    }
+
+    pub fn abandon_command(&mut self) {
+        use crate::command::CommandStatus::*;
+        if let Some(marker) = self.command.take() {
+            marker.set((marker.status() == Some(Running)).then_some(Unknown));
+        }
+    }
+
+    pub(crate) fn command_boundary(&mut self, boundary: crate::command::Boundary) {
+        use crate::command::{Boundary, CommandStatus::*, Marker};
+
+        if self.mode.contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        match boundary {
+            Boundary::Prompt => {
+                self.abandon_command();
+                let marker = Marker::new();
+                let line = self.grid.cursor.point.line;
+                self.grid[line][Column(0)].set_command_marker(marker.clone());
+                self.command = Some(marker);
+            },
+            Boundary::Start => {
+                if let Some(marker) = &self.command
+                    && marker.status() == Some(Waiting)
+                {
+                    marker.set(Some(Running));
+                }
+            },
+            Boundary::Finish(code) => {
+                if self.command.as_ref().and_then(Marker::status) == Some(Running)
+                    && let Some(marker) = self.command.take()
+                {
+                    marker.set(Some(code.map_or(Unknown, Exited)));
+                }
+            },
+        }
     }
 
     /// Mutable access to the raw grid data structure.
@@ -1014,7 +1062,11 @@ impl<T> Term<T> {
         cursor_cell.fg = fg;
         cursor_cell.bg = bg;
         cursor_cell.flags = flags;
+        let marker = cursor_cell.command_marker().cloned();
         cursor_cell.extra = extra;
+        if let Some(marker) = marker {
+            cursor_cell.set_command_marker(marker);
+        }
     }
 
     #[inline]
@@ -1833,6 +1885,7 @@ impl<T: EventListener> Handler for Term<T> {
     /// Reset all important fields in the term struct.
     #[inline]
     fn reset_state(&mut self) {
+        self.command = None;
         if self.mode.contains(TermMode::ALT_SCREEN) {
             mem::swap(&mut self.grid, &mut self.inactive_grid);
         }
