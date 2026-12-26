@@ -1,4 +1,7 @@
 use alacritty_terminal::tty;
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSMenu};
+use objc2_foundation::NSString;
 use pathfinder_geometry::vector::vec2f;
 use std::time::Duration;
 use warpui::{
@@ -257,7 +260,54 @@ fn ssh_reconnect() -> anyhow::Result<()> {
     })
 }
 
+fn update_menu_index(menu: &NSMenu) -> isize {
+    let index_of = |title| menu.indexOfItemWithTitle(&NSString::from_str(title));
+    let about = index_of("About fterm");
+    let check = index_of("Check for Updates…");
+    let quit = index_of("Quit fterm");
+    assert!(
+        about >= 0 && about < check && check < quit,
+        "missing or misplaced update menu item"
+    );
+    check
+}
+
+fn check_update_menu() -> anyhow::Result<()> {
+    fterm::app_builder().run(|ctx| {
+        let dir = tempfile::tempdir().unwrap();
+        fterm::install_settings(ctx, dir.path().join("settings.json"));
+        let last_update = dir.path().join("last-update-check.json");
+        let weak = ctx.weak_app();
+        ctx.foreground_executor()
+            .spawn(async move {
+                let mut app = weak.upgrade().unwrap();
+                let native_app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+                let menu = native_app.mainMenu().unwrap().itemAtIndex(0).unwrap().submenu().unwrap();
+                let check = update_menu_index(&menu);
+                app.update(|ctx| assert_eq!(ctx.window_ids().count(), 0));
+                assert!(!last_update.exists());
+                menu.performActionForItemAtIndex(check);
+                wait_until("update check in About", || {
+                    app.update(|ctx| {
+                        ctx.window_ids().next().is_some_and(|window| {
+                            ctx.element_position_by_id_at_last_frame(window, "about_title")
+                                .is_some()
+                        })
+                    })
+                }).await;
+                wait_until("manual update check recorded", || last_update.is_file()).await;
+                dir.close().unwrap();
+                println!("Native update menu: order, reopen, and manual check passed");
+                app.update(|ctx| ctx.terminate_app(TerminationMode::ForceTerminate, Some(Ok(()))));
+            })
+            .detach();
+    })
+}
+
 pub fn run() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--update-menu") {
+        return check_update_menu();
+    }
     if std::env::var("FTERM_TEST_SSH_RECONNECT").as_deref() == Ok("1") {
         tty::setup_env();
         return ssh_reconnect();
@@ -2062,15 +2112,12 @@ pub fn run() -> anyhow::Result<()> {
             });
             #[cfg(target_os = "macos")]
             {
-                use objc2::MainThreadMarker;
-                use objc2_app_kit::NSApplication;
-                use objc2_foundation::NSString;
-
                 let native_app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
                 let menu = native_app.mainMenu().unwrap()
                     .itemAtIndex(0).unwrap()
                     .submenu().unwrap();
                 assert_eq!(menu.title().to_string(), "fterm");
+                update_menu_index(&menu);
                 if let Some(test_dir) = std::env::var_os("FTERM_TEST_TMUX_DIR") {
                     assert_eq!(std::env::var_os("TMUX_TMPDIR"), Some(test_dir.clone()));
                     assert!(std::path::Path::new(&test_dir).is_dir());
@@ -2770,7 +2817,6 @@ pub fn run() -> anyhow::Result<()> {
                     println!("Automatic persistence: edited directory, Bash, live restore, and empty recovery after tmux server loss passed");
                 }
                 let index = menu.indexOfItemWithTitle(&NSString::from_str("About fterm"));
-                assert!(index >= 0, "missing About fterm menu item");
                 let visible_before = native_app.windows().iter()
                     .filter(|window| window.isVisible()).count();
                 menu.performActionForItemAtIndex(index);

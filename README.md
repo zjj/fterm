@@ -158,7 +158,7 @@ On both platforms, press `Ctrl+B` followed by an arrow key to switch tmux panes,
 
 See **Settings → About**, or **fterm → About fterm** in the macOS menu bar, for the version, license, GitHub repository, and **Report an issue** link. For more details on behavior and implementation, see the [specification (in Chinese)](SPEC.md).
 
-In **Settings → About**, use **Check for Updates…** to check now. Turn on **Automatically check for updates** to check GitHub Releases in the background at most once every 24 hours. This is off by default. **View Release** opens GitHub so you can download and install the update yourself.
+Use **Check for Updates…** in **Settings → About** or in the macOS **fterm** menu. Either starts a manual check and shows the result in **Settings → About**. Turn on **Automatically check for updates** to check GitHub Releases in the background at most once every 24 hours. This is off by default. **View Release** opens GitHub so you can download and install the update yourself.
 
 ## License
 

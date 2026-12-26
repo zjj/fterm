@@ -1,6 +1,7 @@
 pub const ICON_PATH: &str = "fterm.png";
 pub const ICON_BYTES: &[u8] = include_bytes!("../assets/fterm.png");
 pub(super) const REPOSITORY_URL: &str = "https://github.com/zjj/fterm";
+pub(super) const CHECK_FOR_UPDATES_LABEL: &str = "Check for Updates…";
 #[cfg(target_os = "macos")]
 pub const DESCRIPTION: &str = "A local terminal workspace for macOS.";
 #[cfg(target_os = "linux")]
@@ -29,12 +30,13 @@ pub fn open_link(url: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn install_menu(builder: &mut warpui::platform::AppBuilder) {
+    use crate::workspace;
     use warpui::{
         keymap::Keystroke,
         platform::{
             TerminationMode,
             mac::AppExt,
-            menu::{CustomMenuItem, Menu, MenuBar, MenuItem},
+            menu::{CustomMenuItem, Menu, MenuBar, MenuItem, MenuItemPropertyChanges},
         },
     };
 
@@ -46,6 +48,15 @@ pub fn install_menu(builder: &mut warpui::platform::AppBuilder) {
                     "About fterm",
                     |_| show_panel(),
                     |_, _| Default::default(),
+                    None,
+                )),
+                MenuItem::Custom(CustomMenuItem::new(
+                    CHECK_FOR_UPDATES_LABEL,
+                    workspace::check_for_updates,
+                    |_, ctx| MenuItemPropertyChanges {
+                        disabled: Some(workspace::update_check_is_blocked(ctx)),
+                        ..Default::default()
+                    },
                     None,
                 )),
                 MenuItem::Separator,

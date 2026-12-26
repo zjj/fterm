@@ -156,7 +156,7 @@ SSH 断线等运行错误会弹窗提示。拖选文字后使用复制快捷键�
 
 从 **Settings → About** 或 macOS 菜单栏的 **fterm → About fterm** 可查看版本和许可证，也可打开 GitHub 仓库或通过 **Report an issue** 提交问题。更多交互与实现细节见 [SPEC.md](SPEC.md)。
 
-在 **Settings → About** 可点 **Check for Updates…** 手动检查。开启 **Automatically check for updates** 后，应用在后台最多每天查询一次 GitHub Releases，默认关闭。发现新版后点 **View Release** 打开 GitHub，下载和安装由用户完成。
+在 **Settings → About** 或 macOS 的 **fterm** 菜单中选择 **Check for Updates…** 可手动检查，结果显示在 **Settings → About**。开启 **Automatically check for updates** 后，应用在后台最多每天查询一次 GitHub Releases，默认关闭。发现新版后点 **View Release** 打开 GitHub，下载和安装由用户完成。
 
 ## 许可证
 

@@ -2,7 +2,7 @@
 mod ansi;
 
 use crate::{
-    Action, Workspace, shortcuts,
+    Action, Workspace, about, shortcuts,
     sidebar::{
         ButtonStyle, CopyableText, Menu, action_button, control_button, input_frame,
         validation_message,
@@ -1684,7 +1684,7 @@ impl Workspace {
                             if checking {
                                 "Checking…"
                             } else {
-                                "Check for Updates…"
+                                about::CHECK_FOR_UPDATES_LABEL
                             },
                             13.,
                             c.fg,

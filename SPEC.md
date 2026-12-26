@@ -190,6 +190,7 @@ Settings → Shell → **Session Persistence**（`session_persistence`）控制�
 - **Shortcuts**：按用途列出当前平台键位，不含 Shell 和 TUI 自身绑定。只有 **Show keyboard hints** 可改：点击后用 Ctrl+Shift 或 Ctrl+Alt 加英文字母（macOS 也支持含 ⌘ 的字母组合），立即保存并同步所有窗口。冲突时提示且保留旧值，Esc 取消，**Restore Default Shortcuts** 恢复默认。
 - **About**：无重置操作。显示图标、构建版本、许可与离线隐私，并借玛丽·雪莱的《科学怪人》介绍界面与终端核心的组合。macOS 的 fterm → About fterm 显示使用同一图标的原生窗口。两处的仓库和 **Report an issue** 链接仅在点击时打开。
 - **About → Check for Updates…** 查询 fterm 在 GitHub 上的最新正式 Release，不需要登录，不阻塞终端。**Automatically check for updates**（`auto_check_updates`）默认关闭；开启后整个应用在后台最多每 24 小时检查一次，尝试时间保存在配置目录的 `last-update-check.json`，重启或打开多个窗口不重复检查。手动检查不受间隔限制；进行中的检查不重复请求。后台失败记日志、不弹窗，检查结果及错误原因显示在 About 页。
+- macOS 的 fterm 菜单在 **About fterm** 和 **Quit fterm** 之间提供 **Check for Updates…**。点击会打开或重新打开工作区窗口中的 About 页，并立即手动检查；有其他阻塞对话框时不打断它。
 - 用 SemVer 比较 Release 标签和本机编译版本。只有新版含本平台已上传的安装包时，展开的侧栏才显示 **Update available**；点击进入 About，**View Release** 由浏览器打开该正式版本。没有合适安装包时在 About 说明，从不自动下载、安装或重启。发布时照常上传平台安装包，并把该正式 Release 设为 **Latest**。
 
 ### 窗口大小与后台响铃
@@ -225,7 +226,7 @@ Settings → Shell → **Session Persistence**（`session_persistence`）控制�
 - **启动与保存**：全新配置断网启动，无工作区、无 Shell。无恢复记录且首个工作区为本地时，连接该工作区侧栏中排第一的已有会话，不新增会话或标签；没有会话则在点击 **New Terminal** 前不启动 Shell。可创建两个并列工作区，不可嵌套。验证空名、重名、取消、文件损坏和写入失败，重启后 ID、名称不变。
 - **组织与隔离**：两窗口各开至少 12 个标签，验证滚动、重排、跨组拖拽、折叠、解组和快捷键顺序，收起再展开顺序不变。两工作区分别分组、查找、分屏，并持续输出不同标记；输出、标题、目录、焦点、滚动历史及后台退出不串。PTY 启动失败不留空标签；关闭一个标签不影响其他 Shell，普通空态可用键盘或按钮新建，退出能发现后台繁忙任务。
 - **隐私**：用干净 Shell 配置断网完成工作区创建、切换、分组及关闭；联网后保持自动检查关闭，观察启动、空闲、操作侧栏与退出，没有应用及辅助进程主动外连。用户主动执行的联网命令单独区分。
-- **更新检查**：用干净配置确认默认关闭，手动检查可用。启用后确认同时打开多个窗口或重启不会重复请求，断网时不弹窗。新版有本平台的包才显示侧栏提示，点击后由用户在 GitHub 页面下载。联网时可用 `sh build.sh test --locked --lib checks_the_live_release -- --ignored` 验证实际接口。
+- **更新检查**：用干净配置确认默认关闭，手动检查可用。macOS 可用 `sh build.sh test --locked --test gui -- --update-menu` 验证原生菜单顺序和手动检查入口，无需 GitHub 响应。启用自动检查后确认同时打开多个窗口或重启不会重复请求，断网时不弹窗。新版有本平台的包才显示侧栏提示，点击后由用户在 GitHub 页面下载。联网时可用 `sh build.sh test --locked --lib checks_the_live_release -- --ignored` 验证实际接口。
 
 ### 终端与持久化验收
 

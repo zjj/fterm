@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use warpui::{
-    AppContext, SingletonEntity, ViewContext, WindowId,
+    AppContext, SingletonEntity, ViewContext, ViewHandle, WindowId,
     platform::{
         AppCallbacks, TerminationMode,
         app::{ApproveTerminateResult, TerminationRequestSource},
@@ -676,6 +676,55 @@ pub fn reopen(ctx: &mut AppContext, hold: bool) {
     open_window(ctx, start, hold, false, snapshot.map(|s| s.workspaces));
 }
 
+fn frontmost_workspace(ctx: &AppContext) -> Option<ViewHandle<Workspace>> {
+    ctx.windows()
+        .active_window()
+        .into_iter()
+        .chain(ctx.windows().frontmost_window_id())
+        .chain(ctx.window_ids())
+        .find_map(|id| ctx.root_view::<Workspace>(id))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn update_check_is_blocked(ctx: &AppContext) -> bool {
+    frontmost_workspace(ctx).is_some_and(|view| {
+        let panel = &view.as_ref(ctx).panel;
+        panel.current_error().is_some()
+            || panel.picker.is_some()
+            || panel.naming()
+            || matches!(
+                panel.menu,
+                Some(Menu::Confirm(..) | Menu::CheckingDirectory(_) | Menu::DirectoryError(_))
+            )
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn check_for_updates(ctx: &mut AppContext) {
+    use super::Action;
+    use warpui::TypedActionView;
+
+    if update_check_is_blocked(ctx) {
+        eprintln!("Cannot show the update check while a dialog is open");
+        return;
+    }
+    let Some(view) = frontmost_workspace(ctx).or_else(|| {
+        reopen(ctx, false);
+        frontmost_workspace(ctx)
+    }) else {
+        eprintln!("Cannot show the update check: no fterm window");
+        return;
+    };
+    let id = view.window_id(ctx);
+    view.update(ctx, |workspace, ctx| {
+        workspace.handle_action(&Action::UpdateSettings, ctx);
+        workspace.handle_action(&Action::CheckForUpdates, ctx);
+    });
+    if ctx.windows().active_window() != Some(id) {
+        ctx.windows().show_window_and_focus_app(id);
+    }
+}
+
 pub fn save(ctx: &AppContext) -> Result<()> {
     let mut windows = vec![];
     let mut persistent = false;
@@ -751,15 +800,10 @@ fn approve(ctx: &mut AppContext, window: Option<WindowId>, system: bool) -> Appr
     if system || (!copying && busy == 0 && count <= 1 && save_error.is_none()) {
         return ApproveTerminateResult::Terminate;
     }
-    let active = ctx.windows().active_window();
     let owner = if let Some(id) = window {
         ctx.root_view::<Workspace>(id)
     } else {
-        active
-            .into_iter()
-            .chain(ctx.windows().frontmost_window_id())
-            .chain(ctx.window_ids())
-            .find_map(|id| ctx.root_view::<Workspace>(id))
+        frontmost_workspace(ctx)
     };
     if let Some(handle) = owner {
         #[cfg(target_os = "macos")]
@@ -777,7 +821,7 @@ fn approve(ctx: &mut AppContext, window: Option<WindowId>, system: bool) -> Appr
             ctx.notify();
         });
         #[cfg(target_os = "macos")]
-        if active != Some(id) && window.is_none() {
+        if window.is_none() && ctx.windows().active_window() != Some(id) {
             ctx.windows().show_window_and_focus_app(id);
         }
     } else {
