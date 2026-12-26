@@ -341,6 +341,7 @@ pub struct Panel {
     width: ResizableStateHandle,
     scroll: ClippedScrollStateHandle,
     controls: [MouseStateHandle; 5],
+    update_notice: MouseStateHandle,
     menu_items: [MouseStateHandle; 13],
     remove_mouse: MouseStateHandle,
 }
@@ -375,6 +376,7 @@ impl Default for Panel {
             width: resizable_state_handle(layout::PANEL_WIDTH),
             scroll: Default::default(),
             controls: Default::default(),
+            update_notice: Default::default(),
             menu_items: Default::default(),
             remove_mouse: Default::default(),
         }
@@ -2556,7 +2558,7 @@ impl Workspace {
         )
     }
 
-    fn sidebar_footer(&self) -> Box<dyn Element> {
+    fn sidebar_footer(&self, update_available: bool) -> Box<dyn Element> {
         let gear = button(
             self.colors,
             &self.panel.controls[3],
@@ -2586,7 +2588,7 @@ impl Workspace {
                     .finish(),
             )
             .finish();
-        let footer = Flex::column()
+        let mut footer = Flex::column()
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
             .with_child(
                 ConstrainedBox::new(
@@ -2596,10 +2598,25 @@ impl Workspace {
                 )
                 .with_height(1.)
                 .finish(),
-            )
-            .with_child(Container::new(row).with_vertical_padding(7.).finish())
-            .finish();
-        Container::new(footer).with_horizontal_padding(10.).finish()
+            );
+        if update_available {
+            footer.add_child(
+                Container::new(action_button(
+                    self.colors,
+                    self.ui,
+                    &self.panel.update_notice,
+                    "Update available",
+                    Action::UpdateSettings,
+                    ButtonStyle::Secondary,
+                ))
+                .with_padding_top(7.)
+                .finish(),
+            );
+        }
+        footer.add_child(Container::new(row).with_vertical_padding(7.).finish());
+        Container::new(footer.finish())
+            .with_horizontal_padding(10.)
+            .finish()
     }
     fn controls(&self) -> Box<dyn Element> {
         let colors = self.colors;
@@ -3679,7 +3696,11 @@ impl Workspace {
         .finish()
     }
 
-    pub fn with_menu(&self, content: Box<dyn Element>) -> Box<dyn Element> {
+    pub fn with_menu(
+        &self,
+        content: Box<dyn Element>,
+        update: &crate::updates::Status,
+    ) -> Box<dyn Element> {
         let colors = self.colors;
         // SavePosition records pane bounds only inside a Stack namespace.
         let mut stack = Stack::new().with_child(content);
@@ -3776,7 +3797,7 @@ impl Workspace {
                 ),
             ),
             Menu::Settings => (
-                self.preferences_panel(),
+                self.preferences_panel(update),
                 OffsetPositioning::offset_from_parent(
                     vec2f(0., 0.),
                     ParentOffsetBounds::WindowByPosition,
@@ -4082,7 +4103,7 @@ impl Workspace {
             .finish()
     }
 
-    pub fn sidebar(&self) -> Box<dyn Element> {
+    pub fn sidebar(&self, update_available: bool) -> Box<dyn Element> {
         let colors = self.colors;
         let scale = self.prefs.sidebar_size.factor();
         let active_workspace = self.workspace_id();
@@ -4304,7 +4325,7 @@ impl Workspace {
         let panel = Flex::column()
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
             .with_child(Expanded::new(1., content).finish())
-            .with_child(self.sidebar_footer())
+            .with_child(self.sidebar_footer(update_available))
             .finish();
         let inner = Container::new(panel).with_background_color(colors.surface());
         layout::resizable_panel(

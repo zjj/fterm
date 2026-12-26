@@ -22,6 +22,7 @@ mod ssh;
 mod tab_group;
 mod terminal;
 mod tmux;
+mod updates;
 
 use alacritty_terminal::{event::Event, tty};
 use input::{FormField, Input};
@@ -140,12 +141,14 @@ enum Action {
     SubmitName,
     ConfirmClose,
     Settings,
+    UpdateSettings,
+    CheckForUpdates,
     Apply(Preferences),
     RestorePageDefaults(settings::Page),
     EditSetting(settings::Field),
     ToggleFonts,
     SettingsPage(settings::Page),
-    OpenAboutLink(&'static str),
+    OpenAboutLink(Cow<'static, str>),
     Add,
     Split(Direction),
     Focus(u64),
@@ -461,6 +464,12 @@ fn open_window(
         let store = Store::as_ref(ctx);
         let prefs = store.prefs.clone();
         let settings_warning = store.error.clone().or_else(|| store.font_warning.clone());
+        ctx.observe(
+            &updates::Checker::handle(ctx),
+            |_: &mut Workspace, _, ctx| {
+                ctx.notify();
+            },
+        );
         ctx.subscribe_to_model(
             &Store::handle(ctx),
             |workspace: &mut Workspace, _, prefs, ctx| {
@@ -2246,9 +2255,10 @@ impl View for Workspace {
                 .into(),
         })
     }
-    fn render(&self, _: &AppContext) -> Box<dyn Element> {
+    fn render(&self, ctx: &AppContext) -> Box<dyn Element> {
+        let update = &updates::Checker::as_ref(ctx).status;
         let mut row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Stretch);
-        row.add_child(self.sidebar());
+        row.add_child(self.sidebar(matches!(update, updates::Status::Available { .. })));
         let mut right = Flex::column().with_cross_axis_alignment(CrossAxisAlignment::Stretch);
         if let Some(id) = self.panel.fallback_notice
             && self.workspace_id() == Some(id)
@@ -2312,7 +2322,7 @@ impl View for Workspace {
                 DispatchEventResult::PropagateToParent
             })
             .finish();
-        let content = self.with_menu(content);
+        let content = self.with_menu(content, update);
         grid::WorkspaceInput {
             child: content,
             empty: self.current().is_none(),
@@ -2571,15 +2581,21 @@ impl TypedActionView for Workspace {
                 self.select_workspace(id, ctx);
                 self.switch_tmux(tmux::Target::Restore(name.clone()), ctx);
             }
-            Action::Settings => {
+            Action::Settings | Action::UpdateSettings => {
                 self.find = None;
                 self.show_settings();
+                if matches!(action, Action::UpdateSettings) {
+                    self.select_settings_page(settings::Page::About);
+                }
+            }
+            Action::CheckForUpdates => {
+                updates::Checker::handle(ctx).update(ctx, updates::Checker::check_now);
             }
             Action::Apply(ref prefs) => self.save_preferences(prefs.clone(), ctx),
             Action::RestorePageDefaults(page) => self.restore_page_defaults(page, ctx),
             Action::ToggleFonts => self.toggle_fonts(),
             Action::SettingsPage(page) => self.select_settings_page(page),
-            Action::OpenAboutLink(url) => {
+            Action::OpenAboutLink(ref url) => {
                 if !about::open_link(url) {
                     self.panel.report_error(format!("Cannot open {url}"));
                 }

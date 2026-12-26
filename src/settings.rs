@@ -7,6 +7,7 @@ use crate::{
         ButtonStyle, CopyableText, Menu, action_button, control_button, input_frame,
         validation_message,
     },
+    updates,
 };
 use alacritty_terminal::tty;
 use anyhow::{Context, Result, ensure};
@@ -464,6 +465,7 @@ pub struct Preferences {
     pub session_persistence: SessionPersistence,
     pub command_decorations: bool,
     pub notify_on_bell: bool,
+    pub auto_check_updates: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -485,6 +487,7 @@ impl Default for Preferences {
             session_persistence: SessionPersistence::Auto,
             command_decorations: false,
             notify_on_bell: false,
+            auto_check_updates: false,
         }
     }
 }
@@ -696,7 +699,8 @@ fn resolve_font(prefs: &mut Preferences, default_mono: &str) -> Option<String> {
 }
 
 pub fn install(ctx: &mut AppContext, path: PathBuf) {
-    ctx.add_singleton_model(move |_| {
+    let update_path = path.with_file_name("last-update-check.json");
+    let store = ctx.add_singleton_model(move |_| {
         let (mut prefs, error) = match Preferences::load(&path) {
             Ok(prefs) => (prefs, None),
             Err(err) => (
@@ -719,6 +723,7 @@ pub fn install(ctx: &mut AppContext, path: PathBuf) {
             font_warning,
         }
     });
+    updates::install(ctx, &store, update_path);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -744,6 +749,9 @@ pub struct SettingsPanel {
     page: Page,
     navigation: [MouseStateHandle; 6],
     about_links: [MouseStateHandle; crate::about::LINKS.len()],
+    auto_check_updates: MouseStateHandle,
+    check_for_updates: MouseStateHandle,
+    view_release: MouseStateHandle,
     hint_shortcut: MouseStateHandle,
     fonts: Vec<(String, MouseStateHandle)>,
     pub choosing_font: bool,
@@ -876,7 +884,7 @@ impl Workspace {
             Err(e) => self.panel.report_error(format!("Not saved: {e:#}")),
         }
     }
-    pub fn preferences_panel(&self) -> Box<dyn Element> {
+    pub fn preferences_panel(&self, update: &updates::Status) -> Box<dyn Element> {
         let c = self.colors;
         let prefs = &self.prefs;
         let radius = |size| CornerRadius::with_all(Radius::Pixels(size));
@@ -1337,6 +1345,62 @@ impl Workspace {
                     13.,
                     c.muted,
                 ));
+                identity.add_child(
+                    Flex::row()
+                        .with_spacing(8.)
+                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                        .with_child(text("Automatically check for updates", 13., c.fg))
+                        .with_child(item(
+                            &self.settings.auto_check_updates,
+                            "auto_check_updates",
+                            prefs.auto_check_updates,
+                            text(
+                                if prefs.auto_check_updates {
+                                    "✓  On"
+                                } else {
+                                    "Off"
+                                },
+                                13.,
+                                c.fg,
+                            ),
+                            Action::Apply(Preferences {
+                                auto_check_updates: !prefs.auto_check_updates,
+                                ..prefs.clone()
+                            }),
+                        ))
+                        .finish(),
+                );
+                match update {
+                    updates::Status::Idle | updates::Status::Checking => {}
+                    updates::Status::Current => {
+                        identity.add_child(text("You're up to date.", 13., c.muted));
+                    }
+                    updates::Status::Available { version, .. } => {
+                        identity.add_child(text(
+                            &format!("Version {version} is available."),
+                            13.,
+                            c.fg,
+                        ));
+                    }
+                    updates::Status::NoPackage(version) => {
+                        identity.add_child(
+                            Text::new(
+                                format!("Version {version} has no download for this platform."),
+                                self.ui,
+                                13.,
+                            )
+                            .with_color(c.muted)
+                            .copyable(),
+                        );
+                    }
+                    updates::Status::Failed(err) => {
+                        identity.add_child(validation_message(
+                            c,
+                            self.ui,
+                            &format!("Could not check for updates: {err}"),
+                        ));
+                    }
+                }
                 let icon = Image::new(
                     AssetSource::Bundled {
                         path: crate::about::ICON_PATH,
@@ -1361,7 +1425,7 @@ impl Workspace {
                             .for_single_frame()
                             .finish(),
                         )
-                        .with_child(identity.finish())
+                        .with_child(Expanded::new(1., identity.finish()).finish())
                         .finish(),
                 );
                 col.add_child(text(crate::about::DESCRIPTION, 14., c.fg));
@@ -1377,10 +1441,15 @@ impl Workspace {
                         id,
                         false,
                         text(label, 13., c.accent),
-                        Action::OpenAboutLink(url),
+                        Action::OpenAboutLink(url.into()),
                     ));
                 }
                 col.add_child(links.finish());
+                col.add_child(text(
+                    "Checks GitHub at most once a day. Install updates manually.",
+                    12.,
+                    c.muted,
+                ));
             }
             Page::Shell => {
                 let mut shell_row = Flex::row()
@@ -1578,7 +1647,7 @@ impl Workspace {
         };
         let mut footer = Flex::row()
             .with_main_axis_size(MainAxisSize::Max)
-            .with_main_axis_alignment(if restore_label.is_some() {
+            .with_main_axis_alignment(if restore_label.is_some() || page == Page::About {
                 MainAxisAlignment::SpaceBetween
             } else {
                 MainAxisAlignment::End
@@ -1600,6 +1669,46 @@ impl Workspace {
                 .for_single_frame()
                 .finish(),
             );
+        }
+        if page == Page::About {
+            let checking = matches!(update, updates::Status::Checking);
+            let mut actions = Flex::row()
+                .with_spacing(8.)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center);
+            actions.add_child(
+                SavePosition::new(
+                    control_button(
+                        c,
+                        &self.settings.check_for_updates,
+                        text(
+                            if checking {
+                                "Checking…"
+                            } else {
+                                "Check for Updates…"
+                            },
+                            13.,
+                            c.fg,
+                        ),
+                        (!checking).then_some(Action::CheckForUpdates),
+                        ButtonStyle::Secondary,
+                        14.,
+                    ),
+                    "check_for_updates",
+                )
+                .for_single_frame()
+                .finish(),
+            );
+            if let updates::Status::Available { url, .. } = update {
+                actions.add_child(action_button(
+                    c,
+                    self.ui,
+                    &self.settings.view_release,
+                    "View Release",
+                    Action::OpenAboutLink(url.clone().into()),
+                    ButtonStyle::Secondary,
+                ));
+            }
+            footer.add_child(actions.finish());
         }
         footer.add_child(
             SavePosition::new(
@@ -1886,6 +1995,23 @@ mod tests {
             r#"{"session_persistence":false}"#,
         ] {
             assert!(serde_json::from_str::<Preferences>(json).is_err());
+        }
+    }
+
+    #[test]
+    fn automatic_update_checks_default_off_and_persist_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"theme":"dark"}"#).unwrap();
+        let mut prefs = Preferences::load(&path).unwrap();
+        assert!(!prefs.auto_check_updates);
+        for enabled in [true, false] {
+            prefs.auto_check_updates = enabled;
+            prefs.save(&path).unwrap();
+            assert_eq!(
+                Preferences::load(&path).unwrap().auto_check_updates,
+                enabled
+            );
         }
     }
 

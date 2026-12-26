@@ -1,5 +1,6 @@
 pub const ICON_PATH: &str = "fterm.png";
 pub const ICON_BYTES: &[u8] = include_bytes!("../assets/fterm.png");
+pub(super) const REPOSITORY_URL: &str = "https://github.com/zjj/fterm";
 #[cfg(target_os = "macos")]
 pub const DESCRIPTION: &str = "A local terminal workspace for macOS.";
 #[cfg(target_os = "linux")]
@@ -11,11 +12,7 @@ pub const DETAILS: &[&str] = &[
     "Works offline. No accounts, cloud services, or telemetry.",
 ];
 pub const LINKS: [(&str, &str, &str); 2] = [
-    (
-        "about_github",
-        "github.com/zjj/fterm",
-        "https://github.com/zjj/fterm",
-    ),
+    ("about_github", "github.com/zjj/fterm", REPOSITORY_URL),
     (
         "about_issue",
         "Report an issue",

@@ -280,6 +280,9 @@ pub fn run() -> anyhow::Result<()> {
     fterm::app_builder().run(|ctx|{
         let settings_dir=tempfile::Builder::new().prefix("fterm-test-").tempdir().unwrap();
         let settings_path=settings_dir.path().join("settings.json");
+        let last_update_path = settings_dir.path().join("last-update-check.json");
+        let last_update_time = serde_json::to_vec(&std::time::SystemTime::now()).unwrap();
+        std::fs::write(&last_update_path, &last_update_time).unwrap();
         fterm::install_settings(ctx,settings_path.clone());
         let dropped_file = settings_dir.path().join("drop file.txt");
         let dropped_folder = settings_dir.path().join("drop folder");
@@ -1713,6 +1716,7 @@ pub fn run() -> anyhow::Result<()> {
                 for link in ["about_github", "about_issue"] {
                     assert!(ctx.element_position_by_id_at_last_frame(size_window,link).is_some());
                 }
+                assert!(ctx.element_position_by_id_at_last_frame(size_window,"check_for_updates").is_some());
                 let platform=ctx.windows().platform_window(size_window).unwrap();
                 let native=platform.as_ctx();
                 native.request_frame_capture(Box::new(move |frame|tx.try_send(frame).unwrap()));
@@ -1729,6 +1733,14 @@ pub fn run() -> anyhow::Result<()> {
                 .flat_map(|row|row[left..right_edge].chunks_exact(4).map(|p|[p[0],p[1],p[2]]))
                 .collect::<std::collections::HashSet<_>>();
             assert!(colors.len()>32,"About icon did not render");
+            for enabled in [true, false] {
+                app.update(|ctx| choose(ctx, size_window, "auto_check_updates"));
+                wait().await;
+                let prefs: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+                assert_eq!(prefs["auto_check_updates"], enabled);
+            }
+            assert_eq!(std::fs::read(&last_update_path).unwrap(), last_update_time);
             app.update(|ctx|choose(ctx,size_window,"nav_theme"));
             assert_eq!(std::fs::read(&settings_path).unwrap(),before_zoom);
             wait().await;

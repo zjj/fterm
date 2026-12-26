@@ -158,6 +158,8 @@ On both platforms, press `Ctrl+B` followed by an arrow key to switch tmux panes,
 
 See **Settings → About**, or **fterm → About fterm** in the macOS menu bar, for the version, license, GitHub repository, and **Report an issue** link. For more details on behavior and implementation, see the [specification (in Chinese)](SPEC.md).
 
+In **Settings → About**, use **Check for Updates…** to check now. Turn on **Automatically check for updates** to check GitHub Releases in the background at most once every 24 hours. This is off by default. **View Release** opens GitHub so you can download and install the update yourself.
+
 ## License
 
 fterm is released under the [AGPL-3.0-only](LICENSE) license. It uses more than WarpUI: it also compiles the vertical tab layout, tab grouping, split tree, and ANSI palettes directly from the [Warp application source](vendor/warp/app/src/). The build includes dependencies such as [sum_tree](vendor/warp/crates/sum_tree/Cargo.toml) that inherit the [Warp workspace's AGPL-3.0-only license](vendor/warp/Cargo.toml). Although WarpUI itself is MIT-licensed, the complete app includes AGPL code and cannot be distributed under MIT alone. The `-only` suffix means version 3 applies, with no automatic option to use a later version.
